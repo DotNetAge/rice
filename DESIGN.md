@@ -23,7 +23,7 @@
 
 - 会话持久化、上下文压缩/滑动窗口、RAG 注入
 - 沙箱与权限策略（挂起机制提供挂起点，策略在宿主）
-- LLM 重试/退避/配对修复（包装自定义 `Llm` 即可）
+- LLM 重试/退避（包装自定义 `Llm` 即可；tool 配对规范化已内建，见 5.2）
 - 并发工具执行（对齐 goagent 当前串行语义）
 - Anthropic 原生协议、非 OpenAI 兼容协议
 - 内置会话/多 Agent 调度策略（只给 `subagent` 协议与工具）
@@ -255,7 +255,7 @@ let out = Agent::ask("把这个任务拆给子代理")
 | `.run_id(id)` | 自动 `rt-<16hex>` | `WithRuntimeID` | |
 | `.task_id(id)` | 等于 run_id | `WithTaskID` | |
 | `.cancel(tok)` | 无 | `ChatCtx(ctx)` | `Cancel` 令牌 |
-| `.run().await` | — | `Chat` / `ChatCtx` / `ChatStream*` | 返回 `Result<Outcome, Error>` |
+| `.run().await` | — | `Chat` / `ChatCtx` / `ChatStream*` | 返回 `Result<Outcome, Failure>` |
 
 环境变量（优先级低于 builder 方法）：`RICE_BASE_URL`、`RICE_API_KEY`、`RICE_MODEL`。
 
@@ -530,6 +530,23 @@ pub enum Error {
     State(String),                  // Registry ID 冲突 / 终态复用
 }
 
+/// 运行失败：错误本身 + 中断那一刻的上下文快照。
+/// `run()` / `exec_loop()` 的 Err 分支返回它，宿主据此落盘半截会话。
+#[derive(Debug)]
+pub struct Failure {
+    error: Error,
+    messages: Arc<[Message]>,
+}
+impl Failure {
+    pub fn new(error: Error, messages: Arc<[Message]>) -> Self;
+    pub fn error(&self) -> &Error;
+    pub fn messages(&self) -> &[Message];
+    pub fn into_parts(self) -> (Error, Arc<[Message]>);
+}
+impl fmt::Display for Failure;
+impl std::error::Error for Failure;      // source 指向内部 Error
+impl From<Failure> for Error;            // `?` 在 Result<_, Error> 里继续可用
+
 #[derive(Debug)]
 pub enum LlmError {
     Http { status: u16, body: String },
@@ -705,7 +722,7 @@ impl SubAgent {
 ### 5.1 流程（与 goagent 的 `execLoop` 同构）
 
 ```text
-run(self) -> Result<Outcome, Error>:
+run(self) -> Result<Outcome, Failure>:
   cx = RunCx { cancel, values, run_id, task_id }
   llm  = 注入的 Llm，或按配置构建 OpenAi（from_env + builder 覆盖）
   exec = 注入的 ToolExecutor，或 Toolbox(收集到的 .tool())
@@ -790,6 +807,8 @@ run(self) -> Result<Outcome, Error>:
 - **tool 配对规范化**：每次请求前对副本重排一次——每个 assistant 的 `tool_call` 后紧跟同 id 的 `role=tool` 结果，缺结果的补 `工具调用未执行: 会话在结果返回前中断`，无出处的 `tool` 消息丢弃。DeepSeek 一类严格端点对配对是硬校验，少一条或错位即整轮 400、会话作废；而错位是内核自己会造的（挂起在第 k 个工具提前返回、工具循环中途取消、钩子在工具执行前 `Append`）。只作用于请求副本，不改内核 `messages` 与 `message_appended` 流。线格式上 user/tool/system 即使 content 为空也 MUST 发出空字符串的 content 字段——省略整个字段会被严格端点当必填缺失处理；只有带 `tool_calls` 的 assistant 允许省略 content。
 - **工具数量上界**：单轮工具调用数上限 64（`MAX_TOOL_CALLS_PER_TURN`）。`ToolCallDelta.index` 来自模型输出、属于不可信输入，越界 MUST 以 `Error::Llm(LlmError::Protocol)` 终止本轮，不按 index 扩容、不静默丢弃。
 - **快照**：`Arc<[Message]>` 不可变、零拷贝（`Vec<Message>` 转 `Arc<[Message]>` 时一次分配）。发出后内核继续追加不影响快照。终局三态（Answer / Suspended / Aborted）各自的上下文只转换一次 `Arc`，`Complete` 与 `Outcome` 共用同一份。
+- **失败也带上下文**：`run()` 的 Err 分支返回 `Failure`，携带 `Error` 与中断时的 `Arc<[Message]>` 快照；配置阶段失败（未注入 `Llm`、`acquire` 冲突、历史构建失败）给空上下文。`Failure` 与收尾的 `Complete` 事件共用同一份 `Arc`，宿主一次落盘即可。
+- **事件按需构造**：所有事件经 `emit_with` 发出——没有 `on_event` 观察者时闭包根本不执行，事件与其中的 payload 都不构造，热路径不为无人订阅的事件付费。
 - **持久化**：`MessageAppended` 是唯一为 append-only 落盘设计的通路，每条消息一次、O(1)；`MessagesSnapshot` 每轮重发全量快照（`Vec` 深拷贝），只适合调试与全量消费者。宿主重放 `MessageAppended` 得到的序列与 `Outcome::messages()` 逐条相等。
 - **历史只追加**：内核只 `push` 消息，从不删改已有消息；`Outcome::messages` 与 `MessagesSnapshot` 是宿主下一轮 `history`/`resume` 的唯一来源。
 - **取消**：`Cancel` 令牌在每个迭代边界、每个工具调用前检查；在 `llm.stream()`、工具执行、超时等待处与 `cancelled()` 做 `select`；`Bash` 启动前也检查取消。取消路径以 `Error::Cancelled` 收尾并触发 Abort 钩子（`AbortReason::Error`）。
@@ -862,6 +881,7 @@ complete → (Abort 钩子 LIFO) → stop(finished | error | max_iterations)
 - 以 `:` 开头的行是注释，忽略；`data:` 去一个前导空格后收集；同一事件多行 `data:` 用 `\n` 连接；`event:`/`id:`/`retry:` 忽略（OpenAI 只用 `data:`）。
 - 跨 chunk 的不完整行留在缓冲区；按字节缓冲，完整行再解码 UTF-8，避免多字节字符被分片切断。
 - `data: [DONE]` 由 `OpenAi` 客户端识别为流结束。
+- 单行缓冲上限 1 MiB（`MAX_BUFFER`）：超限以 `LlmError::Protocol` 中止解码并置流为已结束，避免畸形端点把无界行读进内存；`push` / `finish` 因此返回 `Result`。
 
 ### 6.3 分片累积规则（与 gochat 一致）
 
@@ -869,7 +889,7 @@ complete → (Abort 钩子 LIFO) → stop(finished | error | max_iterations)
 - `choices[i].delta.tool_calls[]`：按 `index` 合并；`id` / `name` 非空时覆盖（不追加）；`arguments` 追加。结束后按 `index` 升序产出 `Vec<ToolCall>`。
 - `finish_reason`：取第一个非空值，后续空值不覆盖（`include_usage` 的尾帧 `choices` 为空）。
 - `usage`：取最后一次非空（`choices: []` 的尾帧携带）。
-- `error` 帧（`{"error": {"message": ...}}`）→ `LlmError::Protocol`；HTTP 非 2xx → `LlmError::Http { status, body }`（body 截断到 4KB）。
+- `error` 帧（`{"error": {"message": ...}}`）→ `LlmError::Protocol`；HTTP 非 2xx → `LlmError::Http { status, body }`（body 边读边丢、上限 4 KiB，`ERROR_BODY_LIMIT`）。
 - 流在未收到 `finish_reason` 时 EOF：按正常结束处理（`finish_reason` 为空串），与 gochat 行为一致。
 - 客户端把流归一化为 `Chunk`：`Content` / `Thinking` / `ToolCall` 逐个发出，结束时发一次 `Done { finish_reason, usage }`。
 
@@ -933,7 +953,15 @@ pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, LlmError>> 
 - wasm：`wasm-bindgen`、`wasm-bindgen-futures`、`js-sys`、`web-sys`（`Request`、`RequestInit`、`Response`、`ReadableStream`、`ReadableStreamDefaultReader`、`AbortController`、`AbortSignal`、`Headers`、`Window`）
 - dev：`tokio`（`rt-multi-thread`、`macros`、`time`、`io-util`、`net`）
 
-**feature 边界**：`default = ["openai"]`。`openai` 控制 `reqwest` 与 wasm 绑定（`wasm-bindgen` / `wasm-bindgen-futures` / `js-sys` / `web-sys`），关闭后不注入 `Llm` 时 `run()` 返回 `Error::Config`，`rice` 二进制因 `required-features` 不构建。`tokio` 不属于该 feature：Bash（`tokio::process`）与图片读取（`spawn_blocking`）依赖它，所以 native 侧始终存在。实测依赖规模（`cargo tree -e normal`）：默认 133 个 crate，`--no-default-features` 39 个，差额 94 个全部来自内置 HTTP 客户端。
+**feature 边界**：`default = ["openai", "control", "subagent"]`，三者互不隐含（`subagent = ["control"]`）。
+
+| feature | 打开后多出 | 关闭后消失 |
+|---|---|---|
+| `openai` | `reqwest`、wasm 绑定、`OpenAi` 客户端 | 传输层与内置客户端；不注入 `Llm` 时 `run()` 返回 `Error::Config`，`rice` 二进制因 `required-features` 不构建 |
+| `control` | `Registry` / `RunHandle` / `Status` 状态机、`Agent::registry()` | 控制平面类型与方法整体消失（`RunId` / `TaskId` 仍保留，事件与 `Outcome` 照常带 id） |
+| `subagent` | `subagent` 模块与 `SubAgent` 工具 | 子代理协议 |
+
+`tokio` 不属于任何 feature：Bash（`tokio::process`）与图片读取（`spawn_blocking`）依赖它，所以 native 侧始终存在。`tokio` 不属于该 feature：Bash（`tokio::process`）与图片读取（`spawn_blocking`）依赖它，所以 native 侧始终存在。实测依赖规模（`cargo tree -e normal`）：默认 133 个 crate，`--no-default-features` 39 个，差额 94 个全部来自内置 HTTP 客户端。
 - 不使用：tokio 全量、hyper、anyhow、thiserror、tracing、uuid（run id 用 `getrandom` 8 字节转 16 位 hex，与 goagent 格式一致）
 
 ## 八、模块结构
@@ -947,12 +975,12 @@ rice/
 │   ├── agent.rs        # Agent builder + run() 主循环
 │   ├── message.rs      # Message / Role / Part / ToolCall / ToolSpec / Usage
 │   ├── event.rs        # Event / StopReason
-│   ├── error.rs        # Error / LlmError / BoxError
+│   ├── error.rs        # Error / Failure / LlmError / BoxError
 │   ├── hook.rs         # LoopHook / HookResult / BeforeLlm / AfterLlm / AbortReason
 │   ├── tool.rs         # Tool / ToolOutcome / ToolExecutor / Toolbox
 │   ├── suspend.rs      # ExternalInputRequest
 │   ├── context.rs      # RunCx / Extensions / Cancel
-│   ├── runtime.rs      # Registry / RunHandle / Status / RunId / TaskId
+│   ├── runtime.rs      # Registry / RunHandle / Status（feature: control）/ RunId / TaskId
 │   ├── llm/
 │   │   ├── mod.rs      # Llm / ChatRequest / Chunk / LlmStream / OpenAi
 │   │   ├── openai.rs   # 线格式转换 + 累积器 + 请求构建
@@ -961,7 +989,7 @@ rice/
 │   │   ├── mod.rs      # Transport trait + cfg 选择
 │   │   ├── native.rs   # reqwest
 │   │   └── wasm.rs     # fetch + ReadableStream
-│   ├── subagent.rs     # SubAgentRequest / Receipt / Dispatcher / SubAgent 工具
+│   ├── subagent.rs     # SubAgentRequest / Receipt / Dispatcher / SubAgent 工具（feature: subagent）
 │   ├── tools/
 │   │   ├── mod.rs      # 导出 Bash
 │   │   └── bash.rs     # Bash 工具（native only）
@@ -988,10 +1016,10 @@ rice/
 
 ## 九、测试结构
 
-默认 `cargo test` 不触网，共 118 个测试（112 个库测试 + 3 个 CLI 单元测试 + 1 个 CLI 端到端测试 + 1 个未设 `RICE_BASE_URL` 时直接通过的 live 测试 + 1 个会话持久化集成测试）+ 1 个文档测试，按职责分布：
+默认 `cargo test` 不触网，共 122 个测试（116 个库测试 + 3 个 CLI 单元测试 + 1 个 CLI 端到端测试 + 1 个未设 `RICE_BASE_URL` 时直接通过的 live 测试 + 1 个会话持久化集成测试）+ 1 个文档测试，按职责分布：
 
 1. **协议层单元测试**（`llm/sse.rs`、`llm/openai.rs`）：
-   - `sse` 解码器：分片边界（跨 chunk 行、CRLF、多字节字符切断、注释行、`[DONE]`）。
+   - `sse` 解码器：分片边界（跨 chunk 行、CRLF、多字节字符切断、注释行、`[DONE]`）、单行超 1 MiB 被拒、上限内的长行仍可解码。
    - `openai` 累积器与请求构建：工具调用增量按 index 合并、`id/name` 覆盖、`arguments` 追加、`finish_reason` 不被尾帧清空、usage 尾帧、refusal、`reasoning_content` / `reasoning` 双字段、`enable_thinking` 开关、`echo_reasoning` 开关、消息线格式映射。
 2. **内核 golden 测试**（`agent.rs`）：mock `Llm` 返回脚本化 `Chunk` 序列（`futures::stream::iter`），断言：
    - 事件序列与 5.3 基线逐项一致；
@@ -999,7 +1027,7 @@ rice/
    - 工具错误文本、未注册工具文本、参数解析失败文本；
    - 钩子优先级/稳定排序/Append/Abort/Fail/LIFO Abort 触发条件；
    - 挂起时序与恢复（`resume` 补 tool 消息后跑完）；
-   - `max_iterations`、取消令牌、工具索引越界转协议错误、`resume` 带图片时另起 user 消息、等待者 drop 后摘除 waker、tool 配对规范化（补孤儿、丢无出处、钩子打断后归拢）、空 content 的线格式补空串、Registry 状态机（Pending/Running/Completed/Failed/Cancelled、`by_task` 优先级、`fail/complete` 仅 Pending、终态保留与复用报错）。
+   - `max_iterations`、取消令牌、工具索引越界转协议错误、`resume` 带图片时另起 user 消息、等待者 drop 后摘除 waker、tool 配对规范化（补孤儿、丢无出处、钩子打断后归拢）、空 content 的线格式补空串、Registry 状态机（Pending/Running/Completed/Failed/Cancelled、`by_task` 优先级、`fail/complete` 仅 Pending、终态保留与复用报错）、`Failure` 的 `messages` 角色序列与 `into_parts()`。
 3. **goagent 41 个测试的对应实现**（另含 Rust 侧补充测试：SSE EOF 刷新、工具间取消等）：`agent_test` → `agent.rs`、`events_test` → `event.rs`、`runtime_test` → `runtime.rs`、`runtimevalue_test` → `context.rs`、`subagent_test` → `subagent.rs`、`bash_test` → `tools/bash.rs`。
 4. **集成测试**：`tests/session_persistence.rs` 用脚本化 `Llm` 跑两轮会话，断言 JSONL 只增量落盘、system 不重复、`reasoning` 被剥离；`tests/cli.rs` 起本机回环 HTTP 服务，运行 `rice` 二进制并断言工作目录 `AGENTS.md` 被作为 `system` 消息注入；`tests/live.rs` 仅在设置了 `RICE_BASE_URL` 时请求真实 OpenAI 兼容端点并断言流式输出，未设置时直接跳过。
 5. **wasm 编译检查**：`cargo check --target wasm32-unknown-unknown --lib` 与 `examples/browser` 的 wasm check 保证传输层与内核在无 tokio 目标下可编译；浏览器内的真实网络行为属于外部环境验证，见第十一章。
@@ -1012,7 +1040,9 @@ rice/
 4. **CLI 以 `src/bin/rice.rs` 提供**（`[[bin]] name = "rice"`，可 `cargo install --path .` 安装），库本体保持最小；CLI 只依赖库的公开 API，启动时读取当前工作目录的 `AGENTS.md`（存在且非空时作为 system prompt）。
 5. **共享传输连接池**：native 传输用进程级 `OnceLock<reqwest::Client>` 复用连接与 TLS 会话。它是不可变句柄，不构成"全局可变状态"，与"无全局单例"的约束不冲突。
 6. **MSRV 1.88**：`rust-version` 取实测下限——`reqwest → url → icu_*` 的传递依赖要求 1.88，1.85 会在依赖解析阶段直接拒绝。
-7. **项目内技能与指南同源**：`.agents/skills/rice-usage`、`rice-tool-dev`、`rice-hook-dev` 的 `references/` 分别对应 `USAGE.md`、`TOOL_GUIDE.md`、`HOOK_GUIDE.md` 的裁剪版，随指南同步维护。
+7. **feature 分层而非拆包**：`openai` / `control` / `subagent` 用 `cfg` 裁剪同一 crate 的公开面，不拆子 crate——依赖方向保持单向、调用面保持平铺；下游要更小的体积只需 `default-features = false` 后按需打开。
+8. **失败即上下文**：错误类型不再只是标签，`Failure` 同时给出 `Error` 与中断时的快照，宿主不会因为一次失败丢掉整段会话；`From<Failure> for Error` 保留 `?` 的人体工学。
+9. **项目内技能与指南同源**：`.agents/skills/rice-usage`、`rice-tool-dev`、`rice-hook-dev` 的 `references/` 分别对应 `USAGE.md`、`TOOL_GUIDE.md`、`HOOK_GUIDE.md` 的裁剪版，随指南同步维护。
 
 ## 十一、已知边界与外部依赖
 

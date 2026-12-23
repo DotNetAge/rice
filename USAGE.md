@@ -17,6 +17,22 @@ futures = "0.3"      # 自定义 Llm 时构造流
 
 库本身不暴露 tokio 类型，核心只依赖 `futures`、`serde`、`serde_json`、`web-time`、`getrandom`。宿主使用任何异步运行时都可以驱动 `Agent::run()`。
 
+### feature 与裁剪
+
+| feature | 默认 | 作用 |
+|---|---|---|
+| `openai` | 开 | 内置 HTTP 客户端（含 wasm 绑定）；关闭后必须自己实现 `Llm` |
+| `control` | 开 | `Registry` / `RunHandle` / `Status` 控制平面与 `Agent::registry()` |
+| `subagent` | 开（隐含 `control`） | `subagent` 模块与 `SubAgent` 工具 |
+
+只要纯循环内核：
+
+```toml
+rice = { path = "../rice", default-features = false }
+```
+
+实测依赖规模（`cargo tree -e normal`）：默认 133 个 crate，`default-features = false` 39 个，差额全在内置 HTTP 栈。关闭 `control` 后 `RunId` / `TaskId` 仍在，事件与 `Outcome` 照常携带运行 ID。
+
 ## 二、最小可运行示例
 
 ```rust
@@ -84,7 +100,7 @@ cargo run --example usage_guide -- "请用 bash 查看当前目录下有哪些�
 | `.run_id(id)` | 指定本次运行实例 ID；默认自动生成 `rt-<16 位十六进制>` |
 | `.task_id(id)` | 指定任务归属 ID；默认等于 `run_id` |
 | `.cancel(token)` | 注入取消令牌 |
-| `.run()` | 执行完整循环，返回 `Result<Outcome, Error>` |
+| `.run()` | 执行完整循环，返回 `Result<Outcome, Failure>` |
 
 ### 3.3 Outcome 三态
 
@@ -122,9 +138,38 @@ pub enum Outcome {
 | `outcome.stop()` | `Suspended` 映射为 `StopReason::Suspended`；`Answer` 与 `Aborted` 均映射为 `StopReason::Finished` |
 | `outcome.suspended()` | 仅 `Suspended` 返回 `Some(&ExternalInputRequest)` |
 
-`MaxIterations` 与 `Error` 不是 `Outcome`，而是 `Err(Error)`。
+`MaxIterations`、取消、钩子失败等都不是 `Outcome`，而是 `Err(Failure)`。
 
-### 3.4 错误类型
+### 3.4 失败：`Failure`
+
+`Failure` 把错误和中断那一刻的上下文一起带回来，宿主不必因为一次失败丢掉整段会话：
+
+```rust
+pub struct Failure { /* error: Error, messages: Arc<[Message]> */ }
+
+impl Failure {
+    pub fn error(&self) -> &Error;                      // 具体错在哪
+    pub fn messages(&self) -> &[Message];               // 中断时的完整上下文
+    pub fn into_parts(self) -> (Error, Arc<[Message]>); // 两个都要时一次取走
+}
+```
+
+```rust
+match Agent::ask("…").tool(Bash::new()).run().await {
+    Ok(out) => { /* 三态处理 */ }
+    Err(failure) => {
+        // 半截会话照样可以落盘，下次接着聊
+        persist(failure.messages());
+        eprintln!("失败: {}（已保留 {} 条消息）", failure.error(), failure.messages().len());
+    }
+}
+```
+
+- 配置阶段失败（没注入 `Llm`、`Registry` ID 冲突、历史构建失败）时 `messages()` 为空。
+- `impl From<Failure> for Error`：函数签名仍写 `Result<_, Error>` 时用 `?` 可以直接传播，代价是丢上下文。
+- `Failure` 实现了 `Display` 与 `std::error::Error`，`source()` 指向内部 `Error`。
+
+### 3.5 错误类型
 
 | 变体 | 含义 | Display 文案 |
 |---|---|---|
@@ -136,7 +181,7 @@ pub enum Outcome {
 | `Error::Llm(LlmError::Protocol(..))` | 端点返回异常数据（SSE 解析失败、工具索引超出单轮上限 64） | 原始消息 |
 | `Error::State(String)` | 控制平面状态错误（ID 冲突、终态复用等） | 原始消息 |
 
-`LlmError` 四种：
+`LlmError` 四种（HTTP 错误体在传输层边读边丢，最多保留 4 KiB）：
 
 | 变体 | 含义 | Display 文案 |
 |---|---|---|

@@ -49,10 +49,9 @@ impl Transport for NativeTransport {
         };
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
             return Err(LlmError::Http {
                 status: status.as_u16(),
-                body: truncate(body, 4096),
+                body: read_error_body(resp).await,
             });
         }
         let stream = resp
@@ -68,6 +67,30 @@ fn map_err(e: reqwest::Error) -> LlmError {
     } else {
         LlmError::Transport(e.to_string())
     }
+}
+
+/// 错误体只读前 [`ERROR_BODY_LIMIT`] 字节。
+///
+/// 旧实现 `resp.text()` 先把整个 body 读进内存再截断——上限作用在读取之后，
+/// 一个返回 GB 级错误体的网关照样能把进程撑爆。这里改成边读边丢。
+const ERROR_BODY_LIMIT: usize = 4096;
+
+async fn read_error_body(resp: reqwest::Response) -> String {
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::with_capacity(ERROR_BODY_LIMIT);
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { break };
+        let room = ERROR_BODY_LIMIT.saturating_sub(buf.len());
+        if chunk.len() >= room {
+            buf.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+        if buf.len() == ERROR_BODY_LIMIT {
+            break;
+        }
+    }
+    truncate(String::from_utf8_lossy(&buf).into_owned(), ERROR_BODY_LIMIT)
 }
 
 fn truncate(mut s: String, max: usize) -> String {

@@ -18,6 +18,11 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! 失败时 `run()` 返回 [`Failure`]：错误与失败时刻的完整上下文绑在一起，
+//! 落盘会话不需要再自己订阅事件重放。
+
+#![warn(missing_docs)]
 
 pub mod agent;
 pub mod context;
@@ -27,6 +32,7 @@ pub mod hook;
 pub mod llm;
 pub mod message;
 pub mod runtime;
+#[cfg(feature = "subagent")]
 pub mod subagent;
 pub mod suspend;
 pub mod tool;
@@ -42,14 +48,17 @@ pub use agent::{
     DEFAULT_TEMPERATURE, DEFAULT_THINKING, DEFAULT_TIMEOUT, Outcome,
 };
 pub use context::{Cancel, Extensions, RunCx};
-pub use error::{BoxError, Error, LlmError};
+pub use error::{BoxError, Error, Failure, LlmError};
 pub use event::{Event, StopReason};
 pub use hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
 #[cfg(feature = "openai")]
 pub use llm::OpenAi;
 pub use llm::{ChatRequest, Chunk, Llm, LlmStream};
 pub use message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage};
-pub use runtime::{Registry, RunHandle, RunId, Status, TaskId, new_run_id};
+#[cfg(feature = "control")]
+pub use runtime::{Registry, RunHandle, Status};
+pub use runtime::{RunId, TaskId, new_run_id};
+#[cfg(feature = "subagent")]
 pub use subagent::{
     SUBAGENT_TOOL_NAME, SubAgent, SubAgentDispatcher, SubAgentReceipt, SubAgentRequest,
 };

@@ -243,13 +243,20 @@ mod tests {
 
     #[tokio::test]
     async fn normal_execute_returns_output() {
-        let out = run(&Bash::new(), "echo hello").await.unwrap();
+        let out = run(&Bash::new().timeout(Duration::from_secs(15)), "echo hello")
+            .await
+            .unwrap();
         assert!(out.contains("hello"), "输出应包含 hello，得到 {out:?}");
     }
 
     #[tokio::test]
     async fn stderr_is_merged_into_output() {
-        let out = run(&Bash::new(), "echo out; echo err 1>&2").await.unwrap();
+        let out = run(
+            &Bash::new().timeout(Duration::from_secs(15)),
+            "echo out; echo err 1>&2",
+        )
+        .await
+        .unwrap();
         assert!(out.contains("out"));
         assert!(out.contains("err"));
     }
@@ -257,7 +264,12 @@ mod tests {
     #[tokio::test]
     async fn work_dir_sets_current_directory() {
         let dir = std::env::temp_dir();
-        let out = run(&Bash::new().work_dir(&dir), "pwd").await.unwrap();
+        let out = run(
+            &Bash::new().work_dir(&dir).timeout(Duration::from_secs(15)),
+            "pwd",
+        )
+        .await
+        .unwrap();
         let canonical = std::fs::canonicalize(&dir).unwrap();
         assert_eq!(
             std::fs::canonicalize(out.trim()).unwrap(),
@@ -267,24 +279,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn output_is_truncated_with_marker() {
-        let bash = Bash::new().timeout(Duration::from_secs(60));
-        // 4 MiB 远超上限：读取必须边读边丢，不能先整段进内存再截断。
-        let out = run(&bash, "head -c 4194304 /dev/zero | tr '\\0' 'a'")
-            .await
-            .unwrap();
-        assert!(
-            out.len() <= BASH_OUTPUT_LIMIT + 200,
-            "输出应被截断到上限附近，得到 {} 字节",
-            out.len()
+    async fn read_capped_keeps_limit_and_counts_dropped() {
+        // 512 KiB（2 倍上限）：读取必须边读边丢，不能先整段进内存再截断。
+        // 直接喂内存 reader，不经子进程：该断言只考察读取层的截断与计数。
+        let payload = vec![b'a'; 512 * 1024];
+        let (kept, dropped) = read_capped(Some(&payload[..])).await;
+        assert_eq!(kept.len(), BASH_OUTPUT_LIMIT, "保留量应恰为上限");
+        assert_eq!(
+            dropped,
+            (512 * 1024 - BASH_OUTPUT_LIMIT) as u64,
+            "丢弃量应覆盖超出上限的全部字节"
         );
-        assert!(out.contains("已截断"), "截断输出应带标注");
-        assert!(out.contains("输出超过"));
-        let dropped = 4194304usize - BASH_OUTPUT_LIMIT;
+        let (text, dropped) = merge_output((kept, dropped), (Vec::new(), 0));
         assert!(
-            out.contains(&format!("丢弃 {dropped} 字节")),
-            "丢弃字节数应覆盖整段被丢弃的输出，得到尾部 {out:?}"
+            text.len() <= BASH_OUTPUT_LIMIT + 200,
+            "渲染后不得超上限太多"
         );
+        assert!(text.contains("已截断"), "截断输出应带标注");
+        assert!(text.contains("输出超过"));
+        assert!(
+            text.contains(&format!("丢弃 {dropped} 字节")),
+            "丢弃字节数应写进标注，得到尾部 {:?}",
+            &text[text.len().saturating_sub(80)..]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_capped_handles_no_stream_and_short_output() {
+        let (kept, dropped) = read_capped::<&[u8]>(None).await;
+        assert!(kept.is_empty() && dropped == 0);
+
+        let (kept, dropped) = read_capped(Some(&b"hello"[..])).await;
+        assert_eq!(kept, b"hello");
+        assert_eq!(dropped, 0, "未超上限时不得计入丢弃");
     }
 
     #[tokio::test]
@@ -302,8 +329,14 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_kills_process_group() {
+        let start = Instant::now();
         let bash = Bash::new().timeout(Duration::from_millis(500));
         let err = run(&bash, "sleep 60 & wait").await.unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "超时应约 500ms 内返回，实际 {:?}",
+            start.elapsed()
+        );
         assert!(err.contains("超时"), "超时命令应返回超时错误，得到 {err}");
         tokio::time::sleep(Duration::from_millis(200)).await;
         // 若只杀 bash 不杀进程组，后台 sleep 60 会驻留

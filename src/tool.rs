@@ -13,7 +13,9 @@ use crate::suspend::ExternalInputRequest;
 /// 工具执行结果：正常完成，或需要外部输入而挂起。
 #[derive(Debug)]
 pub enum ToolOutcome {
+    /// 执行完成，携带回传给模型的文本结果。
     Done(String),
+    /// 需要外部输入，循环就此挂起。
     Suspend(ExternalInputRequest),
 }
 
@@ -70,6 +72,7 @@ impl Toolbox {
     }
 
     /// 全部工具定义，按名称排序保证稳定。
+    #[must_use]
     pub fn specs(&self) -> Vec<ToolSpec> {
         let mut specs: Vec<ToolSpec> = self
             .tools

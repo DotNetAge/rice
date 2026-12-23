@@ -154,9 +154,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(e) => {
             println!("运行错误: {e}");
-            if let Error::HookFailed(msg) = &e {
+            if let Error::HookFailed(msg) = e.error() {
                 println!("钩子失败消息: {msg}");
             }
+            println!("失败时携带的消息条数: {}", e.messages().len());
         }
     }
 

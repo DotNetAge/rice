@@ -1,17 +1,26 @@
 //! 运行实例控制平面：`Registry`、`RunHandle`、`Status`、`RunId`、`TaskId`。
 
-use std::collections::HashMap;
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::task::{Context, Poll, Waker};
 
 use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "control")]
+use std::collections::HashMap;
+#[cfg(feature = "control")]
+use std::future::Future;
+#[cfg(feature = "control")]
+use std::pin::Pin;
+#[cfg(feature = "control")]
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+#[cfg(feature = "control")]
+use std::task::{Context, Poll, Waker};
+#[cfg(feature = "control")]
 use web_time::SystemTime;
 
+#[cfg(feature = "control")]
 use crate::context::Cancel;
+#[cfg(feature = "control")]
 use crate::error::Error;
 
 /// 运行实例 ID（`rt-` + 16 位十六进制）。
@@ -119,6 +128,7 @@ pub fn new_run_id() -> RunId {
     }
 }
 
+#[cfg(feature = "control")]
 /// 运行实例状态。唯一写者是内核循环（终态由内核结算），宿主只能 `cancel`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +145,7 @@ pub enum Status {
     Cancelled,
 }
 
+#[cfg(feature = "control")]
 impl Status {
     fn is_terminal(self) -> bool {
         matches!(self, Status::Completed | Status::Failed | Status::Cancelled)
@@ -151,6 +162,7 @@ impl Status {
     }
 }
 
+#[cfg(feature = "control")]
 struct Entry {
     id: RunId,
     task_id: OnceLock<TaskId>,
@@ -161,6 +173,7 @@ struct Entry {
     state: Mutex<State>,
 }
 
+#[cfg(feature = "control")]
 struct State {
     status: Status,
     started_at: Option<SystemTime>,
@@ -169,6 +182,7 @@ struct State {
     wakers: Vec<(u64, Waker)>,
 }
 
+#[cfg(feature = "control")]
 impl Entry {
     fn new(id: RunId) -> Self {
         Self {
@@ -192,6 +206,7 @@ impl Entry {
     }
 }
 
+#[cfg(feature = "control")]
 fn mark_terminal(state: &mut State, status: Status) -> Vec<(u64, Waker)> {
     if state.status.is_terminal() {
         return Vec::new();
@@ -202,18 +217,21 @@ fn mark_terminal(state: &mut State, status: Status) -> Vec<(u64, Waker)> {
     std::mem::take(&mut state.wakers)
 }
 
+#[cfg(feature = "control")]
 fn wake_all(wakers: Vec<(u64, Waker)>) {
     for (_, waker) in wakers {
         waker.wake();
     }
 }
 
+#[cfg(feature = "control")]
 /// 运行实例的控制视图：任何人可读，`cancel` 是唯一写操作。克隆即共享同一实例。
 #[derive(Clone)]
 pub struct RunHandle {
     entry: Arc<Entry>,
 }
 
+#[cfg(feature = "control")]
 impl RunHandle {
     /// 运行实例 ID。
     pub fn id(&self) -> &str {
@@ -302,6 +320,7 @@ impl RunHandle {
     }
 }
 
+#[cfg(feature = "control")]
 /// 单次等待的 future。drop 时按 `token` 摘除自己的 waker，否则反复丢弃
 /// 等待者（如 `select!`）会把已失效的 waker 一直堆在条目里。
 struct Done {
@@ -310,6 +329,7 @@ struct Done {
     registered: bool,
 }
 
+#[cfg(feature = "control")]
 impl Future for Done {
     type Output = ();
 
@@ -337,6 +357,7 @@ impl Future for Done {
     }
 }
 
+#[cfg(feature = "control")]
 impl Drop for Done {
     fn drop(&mut self) {
         if !self.registered {
@@ -347,6 +368,7 @@ impl Drop for Done {
     }
 }
 
+#[cfg(feature = "control")]
 /// 运行实例登记表。显式创建、克隆共享；内核永不自动移除条目。
 #[derive(Clone, Default)]
 pub struct Registry {
@@ -354,10 +376,12 @@ pub struct Registry {
 }
 
 #[derive(Default)]
+#[cfg(feature = "control")]
 struct RegistryInner {
     entries: Mutex<HashMap<String, Arc<Entry>>>,
 }
 
+#[cfg(feature = "control")]
 impl Registry {
     /// 创建空登记表。
     pub fn new() -> Self {
@@ -540,8 +564,10 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "control")]
     use std::time::Duration;
 
+    #[cfg(feature = "control")]
     fn acquire(reg: &Registry, id: &str, task: &str) -> RunHandle {
         reg.acquire(&RunId::from(id), &TaskId::from(task), Cancel::new())
             .unwrap()
@@ -557,6 +583,7 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn status_and_ids_serialize_as_expected() {
         use serde_json::json;
@@ -581,6 +608,7 @@ mod tests {
         assert_eq!(TaskId::from("task-1").to_string(), "task-1");
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn register_get_list_unregister() {
         let reg = Registry::new();
@@ -600,6 +628,7 @@ mod tests {
         reg.register("rt-1").unwrap();
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn register_same_id_idempotent_until_terminal() {
         let reg = Registry::new();
@@ -613,6 +642,7 @@ mod tests {
         assert!(matches!(reg.register("rt-1"), Err(Error::State(_))));
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn fail_and_complete_only_apply_to_pending() {
         let reg = Registry::new();
@@ -642,6 +672,7 @@ mod tests {
         reg.complete("rt-ghost", "x");
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn pending_cancel_maps_to_failed_with_reason_cancelled() {
         let reg = Registry::new();
@@ -656,6 +687,7 @@ mod tests {
         assert_eq!(h.reason(), Some("cancelled"));
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn acquire_moves_pending_to_running_and_rejects_conflicts() {
         let reg = Registry::new();
@@ -682,6 +714,7 @@ mod tests {
         assert!(err.to_string().contains("生命周期已结束"));
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn auto_created_entry_is_running() {
         let reg = Registry::new();
@@ -692,6 +725,7 @@ mod tests {
         assert_eq!(reg.list().len(), 1);
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn settle_priority_and_terminal_retention() {
         let reg = Registry::new();
@@ -714,6 +748,7 @@ mod tests {
         assert!(h.started_at().is_some());
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn cancel_on_running_triggers_token_and_terminal_is_noop() {
         let reg = Registry::new();
@@ -731,6 +766,7 @@ mod tests {
         assert_eq!(h.status(), Status::Cancelled);
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn by_task_prefers_active_then_latest_ended() {
         let reg = Registry::new();
@@ -760,6 +796,7 @@ mod tests {
         assert_eq!(reg.by_task("task-a").unwrap().id(), "rt-a-2");
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn dropped_done_is_unregistered() {
         let reg = Registry::new();
@@ -782,6 +819,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn done_resolves_immediately_when_terminal() {
         let reg = Registry::new();
@@ -792,6 +830,7 @@ mod tests {
         futures::executor::block_on(h.done());
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn done_wakes_blocked_waiter_on_fail() {
         let reg = Registry::new();
@@ -806,6 +845,7 @@ mod tests {
         assert_eq!(h.status(), Status::Failed);
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn registry_clones_share_state() {
         let reg = Registry::new();
@@ -816,6 +856,7 @@ mod tests {
         assert_eq!(h.status(), Status::Failed);
     }
 
+    #[cfg(feature = "control")]
     #[test]
     fn concurrent_access_is_safe() {
         let reg = Registry::new();

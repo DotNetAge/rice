@@ -1,5 +1,14 @@
 //! 纯同步 SSE 解码器：不依赖 IO 与运行时，可在宿主上直接单测。
 
+use crate::error::LlmError;
+
+/// 单行 / 单事件缓冲上限。
+///
+/// 一个正常 `data:` 行的体积是几十字节到几 KB（一个 delta 的 JSON）。缓冲只增不减
+/// 的唯一可能是端点持续输出不含换行的字节：没有上限的话，一个坏端点就能让解码器
+/// 吃到 OOM。超限转协议错误，把故障挡在内存之外。
+const MAX_BUFFER: usize = 1024 * 1024;
+
 /// 一个已分发的 SSE 事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SseEvent {
@@ -24,7 +33,10 @@ impl SseDecoder {
     }
 
     /// 喂入字节块，返回本块内已完整的事件。
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+    ///
+    /// 残留行（尚无 `\n`）超过 [`MAX_BUFFER`] 时返回 `LlmError::Protocol`，
+    /// 解码器状态不再可用。
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, LlmError> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         let mut start = 0;
@@ -39,13 +51,23 @@ impl SseDecoder {
             start = line_end + 1;
         }
         self.buf.drain(..start);
-        out
+        if self.buf.len() > MAX_BUFFER {
+            return Err(LlmError::Protocol(format!(
+                "SSE 单行超过 {MAX_BUFFER} 字节上限，解码器已中止"
+            )));
+        }
+        Ok(out)
     }
 
     /// 流结束：处理残留的最后一行并分发未完成事件。
-    pub fn finish(&mut self) -> Vec<SseEvent> {
+    pub fn finish(&mut self) -> Result<Vec<SseEvent>, LlmError> {
         let mut out = Vec::new();
         if !self.buf.is_empty() {
+            if self.buf.len() > MAX_BUFFER {
+                return Err(LlmError::Protocol(format!(
+                    "SSE 单行超过 {MAX_BUFFER} 字节上限，解码器已中止"
+                )));
+            }
             let mut line = std::mem::take(&mut self.buf);
             if line.last() == Some(&b'\r') {
                 line.pop();
@@ -54,7 +76,7 @@ impl SseDecoder {
             self.process_line(&line, &mut out);
         }
         self.dispatch(&mut out);
-        out
+        Ok(out)
     }
 
     fn process_line(&mut self, line: &str, out: &mut Vec<SseEvent>) {
@@ -102,7 +124,7 @@ mod tests {
     #[test]
     fn decodes_basic_events() {
         let mut d = SseDecoder::new();
-        let out = d.push(b"data: {\"a\":1}\n\ndata: [DONE]\n\n");
+        let out = d.push(b"data: {\"a\":1}\n\ndata: [DONE]\n\n").unwrap();
         assert_eq!(datas(out), vec!["{\"a\":1}", "[DONE]"]);
     }
 
@@ -110,10 +132,10 @@ mod tests {
     fn handles_chunk_boundaries_and_crlf() {
         let mut d = SseDecoder::new();
         let mut out = Vec::new();
-        out.extend(d.push(b"data: hel"));
-        out.extend(d.push(b"lo\r"));
-        out.extend(d.push(b"\n\r\ndata: wor"));
-        out.extend(d.push(b"ld\n\n"));
+        out.extend(d.push(b"data: hel").unwrap());
+        out.extend(d.push(b"lo\r").unwrap());
+        out.extend(d.push(b"\n\r\ndata: wor").unwrap());
+        out.extend(d.push(b"ld\n\n").unwrap());
         assert_eq!(datas(out), vec!["hello", "world"]);
     }
 
@@ -124,7 +146,7 @@ mod tests {
         let mut out = Vec::new();
         // 在 UTF-8 多字节字符中间切分
         for b in bytes {
-            out.extend(d.push(&[*b]));
+            out.extend(d.push(&[*b]).unwrap());
         }
         assert_eq!(datas(out), vec!["中文"]);
     }
@@ -132,7 +154,9 @@ mod tests {
     #[test]
     fn ignores_comments_and_joins_multiline_data() {
         let mut d = SseDecoder::new();
-        let out = d.push(b": keep-alive\nevent: message\ndata: line1\ndata: line2\n\n");
+        let out = d
+            .push(b": keep-alive\nevent: message\ndata: line1\ndata: line2\n\n")
+            .unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].event.as_deref(), Some("message"));
         assert_eq!(out[0].data, "line1\nline2");
@@ -141,8 +165,28 @@ mod tests {
     #[test]
     fn finish_flushes_trailing_data_without_blank_line() {
         let mut d = SseDecoder::new();
-        assert!(d.push(b"data: tail").is_empty());
-        let out = d.finish();
+        assert!(d.push(b"data: tail").unwrap().is_empty());
+        let out = d.finish().unwrap();
         assert_eq!(datas(out), vec!["tail"]);
+    }
+
+    #[test]
+    fn rejects_line_beyond_buffer_cap() {
+        let mut d = SseDecoder::new();
+        // 一次塞进超过上限且不含换行的数据：必须报协议错误而不是继续吃内存。
+        let huge = vec![b'a'; MAX_BUFFER + 1];
+        let err = d.push(&huge).unwrap_err();
+        assert!(matches!(err, LlmError::Protocol(msg) if msg.contains("上限")));
+    }
+
+    #[test]
+    fn long_line_within_cap_still_decodes() {
+        let mut d = SseDecoder::new();
+        let mut payload = b"data: ".to_vec();
+        payload.extend(std::iter::repeat_n(b'x', MAX_BUFFER / 2));
+        payload.extend_from_slice(b"\n\n");
+        let out = d.push(&payload).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data.len(), MAX_BUFFER / 2);
     }
 }

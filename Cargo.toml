@@ -6,6 +6,25 @@ edition = "2024"
 rust-version = "1.88"
 description = "最小化、可嵌入的 Agent Harness 库"
 license = "MIT"
+repository = "https://github.com/DotNetAge/rice"
+documentation = "https://docs.rs/rice"
+readme = "README.md"
+keywords = ["agent", "llm", "harness", "react", "openai"]
+categories = ["api-bindings", "asynchronous"]
+include = [
+    "src/**/*.rs",
+    "examples/*.rs",
+    "tests/*.rs",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "DESIGN.md",
+    "USAGE.md",
+    "TOOL_GUIDE.md",
+    "HOOK_GUIDE.md",
+    "CLI.md",
+    "AGENTS.md",
+]
 
 [lib]
 name = "rice"
@@ -16,8 +35,21 @@ name = "rice"
 path = "src/bin/rice.rs"
 required-features = ["openai"]
 
+[[example]]
+name = "subagent"
+required-features = ["subagent"]
+
+[[example]]
+name = "usage_guide"
+required-features = ["control"]
+
 [features]
-default = ["openai"]
+default = ["openai", "control", "subagent"]
+# 控制平面：`Registry` / `RunHandle` / `Status` 与 `Agent::registry`。
+# 关掉后内核只有一次性 `run()`，不再提供跨任务登记、查询与取消。
+control = []
+# 子代理派发协议，依赖控制平面（回执里带任务跟踪句柄）。
+subagent = ["control"]
 # 内置 OpenAI 兼容客户端。关掉后内核只剩 futures/serde，零 HTTP 依赖，
 # 宿主必须用 .llm(...) 注入自己的实现。
 openai = [

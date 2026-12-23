@@ -11,6 +11,7 @@ pub const KIND_ASK_USER: &str = "ask_user";
 /// 工具挂起时向宿主要求外部输入的请求。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalInputRequest {
+    /// 发起挂起的工具名。
     pub tool_name: String,
     /// 对应的 tool_call.id，内核回填。
     pub tool_call_id: String,

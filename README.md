@@ -22,11 +22,11 @@
 - 可取消：`Cancel` 令牌贯穿模型请求、工具执行与轮次之间
 - 环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL` 零配置起步（默认指向本机 Ollama）
 - 命令行 `rice`：流式打印思考与回答、工具执行起止、默认 `Bash` 工具，自动加载工作目录 `AGENTS.md` 作为系统提示
-- 示例与开发指南配套：`examples/` 下 7 个可运行示例 + 浏览器 wasm 示例
+- 示例与开发指南配套：`examples/` 下 8 个可运行示例（含会话持久化落盘）+ 浏览器 wasm 示例
 
 **Rust 原生 · 性能 · 轻量**
 
-- **全零拷贝共享上下文**：上下文以 `Arc<[Message]>` 不可变快照在事件与 `Outcome` 间流转，每轮只递增引用计数，不做深拷贝
+- **上下文按快照共享**：`Outcome`、`Failure` 与收尾事件里的 `messages` 是同一个 `Arc<[Message]>`，只递增引用计数；循环内累积的历史仍是 `Vec<Message>`，每轮按需重建请求（19 条消息 / 788 KB 的一次全量克隆实测 32 μs，比一次模型调用低三个数量级）
 - **小体积热路径**：`Part::Image` 的 base64 数据用 `Arc<str>` 承载，复制消息只搬指针；工具流式读数边读边丢，超过 256KB 不整段进内存
 - **无全局状态**：`Registry`、`Cancel`、`Extensions` 全部显式注入，多实例互不干扰，可并行跑在任意线程与运行时上
 - **无 tokio 公开类型**：内核的公开 API 不出现 tokio 类型，不绑定执行器；时间与取消统一走 `web-time` 与 `AtomicBool + Waker`。内核自身依赖 `futures` / `serde` / `serde_json` / `async-trait` / `web-time` / `getrandom`；内置 HTTP 客户端与 wasm 绑定由默认开启的 `openai` feature 控制，`default-features = false` 时连同 `reqwest` 一起移出依赖图（实测 133 → 39 个 crate）
@@ -34,6 +34,10 @@
 - **单一流式路径**：不维护两套模型代码，SSE 增量事件总是发出，调用方按需订阅
 - **可裁剪到 WASM**：`reqwest`、`tokio`、`libc` 仅在 native 引入；wasm 目标用 `fetch` + `ReadableStream` 读字节流，`AbortController` 负责超时与取消；`Bash` 仅在 native 存在
 - **单 crate 平铺重导出**：无宏、无子 crate，调用面全部在根部 `use rice::{…}`
+- **失败也带上下文**：`run()` 返回 `Result<Outcome, Failure>`；`Failure` 同时带 `Error` 与中断那一刻的 `messages`，`impl From<Failure> for Error` 让 `?` 的常见写法照旧编译
+- **能力可裁剪**：`openai`（HTTP 客户端与 wasm 绑定）、`control`（`Registry` / `RunHandle` 控制平面）、`subagent`（子代理协议）三个 feature，默认全开；`--no-default-features` 只剩纯循环内核，依赖 133 → 39 个 crate
+- **边界都有上限**：SSE 单行 1 MiB、HTTP 错误体 4 KiB、工具输出 256 KiB，超限即中止解码或边读边丢并计数，不会把无界流读进内存
+- **文档到字段级**：`#![warn(missing_docs)]` 常开，公开类型、枚举变体与结构体字段全部有文档
 
 ## 文档
 
@@ -124,6 +128,7 @@ echo "当前目录下有哪些文件？" | rice                    # 标准输�
 | `examples/hooks.rs` | 钩子基础示例 | `cargo run --example hooks -- "问题"` |
 | `examples/hook_guide.rs` | 《钩子开发指南》配套：优先级、Append、审计、Abort/Fail、LIFO | `cargo run --example hook_guide -- --abort` |
 | `examples/subagent.rs` | SubAgent 工具 + 宿主 Dispatcher 后台跑子 Agent | `cargo run --example subagent` |
+| `examples/session.rs` | 会话持久化：订阅 `MessageAppended` 逐条落 JSONL，下次从文件重放恢复上下文 | `cargo run --example session -- /tmp/chat.jsonl 你好` |
 | `examples/browser/` | 浏览器 wasm 示例（流式写 DOM） | 见下方 WASM 节 |
 
 ## 模块地图
@@ -133,7 +138,7 @@ echo "当前目录下有哪些文件？" | rice                    # 标准输�
 | 主循环与 builder | `agent.rs` | `Agent::ask/resume` + 23 个 builder 方法 + `Outcome` |
 | 消息 | `message.rs` | `Message` / `Role` / `Part` / `ToolCall` / `ToolSpec` / `Usage` |
 | 事件 | `event.rs` | `Event`（14 种）/ `StopReason`（5 种） |
-| 错误 | `error.rs` | `Error` / `LlmError` / `BoxError` |
+| 错误 | `error.rs` | `Error` / `Failure`（错误 + 中断时的上下文）/ `LlmError` / `BoxError` |
 | 工具 | `tool.rs`、`tools/bash.rs` | `Tool` / `ToolOutcome` / `ToolExecutor` / `Toolbox` / `Bash` |
 | 钩子 | `hook.rs` | `LoopHook`（priority 升序，Abort LIFO）/ `HookResult` |
 | 挂起 | `suspend.rs` | `ExternalInputRequest::permission / ask_user` |
@@ -161,7 +166,7 @@ cargo check --target wasm32-unknown-unknown --lib
 cargo test
 ```
 
-119 个测试（112 库 + 1 文档 + 3 CLI 单测 + 1 CLI 端到端 + 1 live 跳过占位 + 1 会话持久化），默认不触网：内核 golden 事件序列、流式累积与 EOF 残留事件刷新、工具错误与未注册工具文案、参数解析失败、钩子优先级/Append/Abort/Fail/LIFO、挂起时序与恢复、`max_iterations`、取消（含工具间取消）、Registry 状态机与 `by_task`、SubAgent 协议与嵌套派发、Bash 超时/进程组/流式截断/失败保留输出/工作目录、SSE 解码与 OpenAI 分片归一化（含 `echo_reasoning` 开关）、`message_appended` 重放与终局上下文逐条相等、工具索引越界转协议错误、`resume` 带图片另起 user 消息、等待者 drop 摘除 waker、tool 配对规范化、空 content 线格式补空串、CLI 自动加载 `AGENTS.md`（端到端验证 system 消息注入）。
+123 个测试（116 库 + 1 文档 + 3 CLI 单测 + 1 CLI 端到端 + 1 live 跳过占位 + 1 会话持久化），默认不触网：内核 golden 事件序列、流式累积与 EOF 残留事件刷新、工具错误与未注册工具文案、参数解析失败、钩子优先级/Append/Abort/Fail/LIFO、挂起时序与恢复、`max_iterations`、取消（含工具间取消）、Registry 状态机与 `by_task`、SubAgent 协议与嵌套派发、Bash 超时/进程组/流式截断/失败保留输出/工作目录、SSE 解码与 OpenAI 分片归一化（含 `echo_reasoning` 开关）、`message_appended` 重放与终局上下文逐条相等、工具索引越界转协议错误、`resume` 带图片另起 user 消息、等待者 drop 摘除 waker、tool 配对规范化、空 content 线格式补空串、CLI 自动加载 `AGENTS.md`（端到端验证 system 消息注入）。
 
 真实端点联调不进入默认测试：
 

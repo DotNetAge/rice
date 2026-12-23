@@ -140,7 +140,13 @@ impl Llm for OpenAi {
                         return Some((Err(e), st));
                     }
                     Some(Ok(bytes)) => {
-                        let events = st.decoder.push(&bytes);
+                        let events = match st.decoder.push(&bytes) {
+                            Ok(events) => events,
+                            Err(e) => {
+                                st.done = true;
+                                return Some((Err(e), st));
+                            }
+                        };
                         if let Err(e) = st.handle_events(events) {
                             st.done = true;
                             return Some((Err(e), st));
@@ -176,7 +182,7 @@ impl StreamState {
 
     /// 字节流结束：处理解码器残留行与未分发事件，再补一次 `Done`。
     fn finish_stream(&mut self) -> Result<(), LlmError> {
-        let events = self.decoder.finish();
+        let events = self.decoder.finish()?;
         self.handle_events(events)?;
         self.push_done();
         Ok(())
@@ -755,9 +761,11 @@ mod tests {
     #[test]
     fn finish_stream_flushes_trailing_event_without_newline() {
         let mut st = StreamState::new(Box::pin(futures::stream::empty()));
-        st.decoder.push(
-            b"data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"}]}",
-        );
+        st.decoder
+            .push(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"}]}",
+            )
+            .unwrap();
         st.finish_stream().unwrap();
         let chunks: Vec<Chunk> = st.pending.drain(..).collect();
         assert!(matches!(&chunks[0], Chunk::Content(s) if s == "tail"));

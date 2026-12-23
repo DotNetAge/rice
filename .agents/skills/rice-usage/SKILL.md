@@ -233,7 +233,8 @@ registry.unregister("run-1");
 
 - 禁止改写、删除、重排已有消息；库只允许在尾部追加（钩子 `Append`）或由宿主补 `tool` 消息。
 - 禁止在挂起恢复时跳过 `Message::tool(&request.tool_call_id, ...)`，否则模型看到不完整的工具调用序列。
-- 禁止把 `Outcome::Aborted`、工具 `Err`、`Outcome::Suspended` 误判为运行错误；按 `Result<Outcome, Error>` 与三态匹配处理。
+- 禁止把 `Outcome::Aborted`、工具 `Err`、`Outcome::Suspended` 误判为运行错误；`run()` 返回 `Result<Outcome, Failure>`，按三态与 `Failure::error()` 匹配处理。
+- 禁止在 `Err` 分支直接丢弃历史：`Failure::messages()` 就是中断时的完整上下文，落盘或续聊都靠它。
 - 禁止在 `.executor(...)` 模式下依赖 `.tool(...)` 注册的工具。
 - 禁止在事件回调中阻塞或执行长时间同步 IO；需要异步处理时发到 channel。
 - 禁止在未核对源码的情况下引用默认值、错误文案或事件顺序；以 `src/` 与 `references/usage-guide.md` 为准。
@@ -248,3 +249,5 @@ registry.unregister("run-1");
 | 挂起恢复无进展 | 未补对应 `tool_call_id` 的 `tool` 消息 | 追加 `Message::tool(&request.tool_call_id, decision)` 后 `Agent::resume` |
 | 取消后拿不到 `Outcome` | 取消是 `Err(Error::Cancelled)` | 匹配 `Err` 分支，不按 `Outcome` 处理 |
 | `Error::State` 生命周期已结束 | `Registry` 复用终态 ID | 生成新 `run_id`，旧条目 `unregister` |
+| 运行失败后会话丢了 | 只处理了 `Ok` 分支 | 用 `Err(Failure)` 的 `failure.messages()` 落盘；配置阶段失败时它为空 |
+| 依赖太重 / 只想用循环内核 | 默认 feature 全开 | `default-features = false` 后按需开 `openai` / `control` / `subagent` |

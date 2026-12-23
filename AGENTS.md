@@ -16,7 +16,8 @@
 - 单一 `Message` 贯穿全链路；只内置 OpenAI 兼容 HTTP SSE 一种协议；流式是唯一 LLM 路径，自定义 `Llm` MUST 产出 `Chunk::Done`。
 - NEVER 引入可变全局状态、哨兵错误、`any` 载荷、tokio 公开类型。允许的例外只有两类，且 MUST 就地注释说明为何不构成可变全局状态：不可变的进程级缓存（`transport::native` 的 `OnceLock<Client>`、`subagent` 的 `OnceLock<Value>` schema）、无副作用的原子计数（`runtime` 的 run id 兜底序号）。
 - 核心依赖仅 `futures` / `serde` / `serde_json` / `async-trait` / `web-time` / `getrandom`；新增依赖 MUST 同步 `DESIGN.md` 7.3。
-- `openai`（默认开启）MUST 覆盖且仅覆盖 `reqwest` 与 wasm 绑定；`tokio` NEVER 进该 feature（Bash 与图片读取必需）。关闭 `openai` MUST 仍可通过 `cargo clippy --no-default-features` 与 wasm check，且 `run()` 未注入 `Llm` 时返回 `Error::Config`（不得静默降级）。
+- 三个 feature 及其边界（`default = ["openai", "control", "subagent"]`，`subagent = ["control"]`）：`openai` 只覆盖 `reqwest` 与 wasm 绑定；`control` 只覆盖 `Registry` / `RunHandle` / `Status` / `Agent::registry()`；`subagent` 只覆盖 `subagent` 模块与 `SubAgent` 工具。`tokio` NEVER 进任何 feature（Bash 与图片读取必需）。任何 feature 组合（`""` / `control` / `subagent` / `openai` / 全开）MUST 编译零 error 零 warning，关闭 `openai` 时 `run()` 未注入 `Llm` MUST 返回 `Error::Config`（不得静默降级）。
+- 事件 MUST 经 `emit_with` 按需构造：没有 `on_event` 观察者时闭包不执行、事件不构造。NEVER 先把事件与 payload 克隆好再判断有没有观察者。
 - native 专属 MUST `cfg` 隔离（`tools::Bash` 仅 native）；改动后 wasm 目标 MUST 可编译。
 
 ## 3. 行为契约（逐字固定，禁止擅改）
@@ -24,14 +25,16 @@
 - 事件：14 种变体（13 种对齐 goagent + 1 种 rice 扩展 `MessageAppended`）、`StopReason`、事件顺序以 `DESIGN.md` 5.3 为基线（正常轮 / 最终轮 / 挂起 / 错误四条路径）。
 - 文案逐字：`工具执行失败: <err>`；`rice: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`工具调用未执行: 会话在结果返回前中断`；`命令退出码 <code>`（Bash 首行，其后换行附上完整输出）；SubAgent 回执与 `派发被拒绝：` / `派发失败：`。
 - 默认值：`base_url=http://localhost:11434/v1`、`model=minicpm-v4.6:latest`、`api_key=ollama`、`temperature=0.7`、`timeout=600s`、`max_iterations=30`、`thinking=true`、`echo_reasoning=true`；Bash `timeout=120s`、输出上限 `262144` 字节。
+- 硬上限常量：SSE 单行 `MAX_BUFFER = 1 MiB`（超限 `LlmError::Protocol` 并中止解码）、HTTP 错误体 `ERROR_BODY_LIMIT = 4 KiB`（边读边丢）、单轮工具调用 `MAX_TOOL_CALLS_PER_TURN = 64`。三者都不可放宽成「读完整段再截断」。
 - 配置优先级：builder > 环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL`（空串视为未设置）> 默认值。
 - 注入 `OpenAi`：模型名取 `ChatRequest.model`；`enable_thinking` 取 `OpenAi` 自身 `.thinking()`；`reasoning_content` 回传取 `.echo_reasoning()`（默认开启）。
-- `Outcome` 三态、`ToolOutcome::{Done,Suspend}`、`Error` 变体、`StopReason` 语义禁止随意增删；`Outcome::Aborted` 的 `stop()` 是 `Finished`。
+- `Outcome` 三态、`ToolOutcome::{Done,Suspend}`、`Error` 变体、`Failure` 的 `error()` / `messages()` / `into_parts()` 语义、`StopReason` 语义禁止随意增删；`Outcome::Aborted` 的 `stop()` 是 `Finished`。
+- 失败 MUST 携带上下文：`run()` / `exec_loop()` 的 Err 类型是 `Failure`（`Error` + 中断时的 `Arc<[Message]>`），收尾路径 MUST 与 `Event::Complete` 共用同一份 `Arc`；配置阶段失败给空上下文。`impl From<Failure> for Error` MUST 保留，否则下游 `?` 全线编译失败。
 - **tool 配对**：每次请求前 MUST 调 `normalize_tool_pairs` 重排副本（assistant 后紧跟同 id 的 tool 结果、缺结果补 `工具调用未执行: 会话在结果返回前中断`、无出处 tool 消息丢弃）。删掉这一步，DeepSeek 一类严格端点会以 400 让整个会话作废。该函数 MUST 只作用于请求副本，NEVER 改写内核 `messages` 或 `message_appended` 流。
 - **工具索引上界**：`ToolCallDelta.index` 属于不可信输入，单轮工具调用数上限 `MAX_TOOL_CALLS_PER_TURN = 64`；越界 MUST 转成 `Error::Llm(LlmError::Protocol)`，NEVER 静默丢弃或按 index 扩容。
 - **图片归属**：`.image()` 必须落在 user 消息上——末尾是 user 就并入，否则另起一条 user；NEVER 追加到 assistant / tool 消息。
 - `on_event` 同步执行，NEVER 阻塞或做长同步 IO；重复调用只保留最后一个。
-- **会话持久化**：内核不存会话。宿主落盘 MUST 只订阅 `Event::MessageAppended`（append-only），NEVER 每轮重写 `messages_snapshot`。失败路径（`Err`）没有 `messages` 载荷，上下文唯一来源是 `Event::Complete`；示例、指南、技能 NEVER 示范"只看 `run()` 返回值"的会话实现。
+- **会话持久化**：内核不存会话。宿主落盘 MUST 只订阅 `Event::MessageAppended`（append-only），NEVER 每轮重写 `messages_snapshot`。成功路径 `Outcome::messages()` 与失败路径 `Failure::messages()` 都能拿到上下文，二者与 `Event::Complete` 是同一份快照；示例、指南、技能 NEVER 示范「只在成功分支落盘、失败即丢历史」的会话实现。
 - **上下文重建**：重放 `message_appended` MUST 与 `Outcome::messages()` 逐条相等（`agent::tests::message_appended_stream_rebuilds_exact_context` 守护）。历史首条为 `system` 时宿主 MUST NOT 再调 `.system(...)`；落盘 MUST 清空 `reasoning`，或宿主全局设 `.echo_reasoning(false)`。
 - `message_appended` 覆盖起始上下文（`system?` + 历史 + 首问）；挂起路径不为其补发，`role=tool` 消息由宿主恢复调用补入。
 - **增量落盘**：起始上下文会重新广播已落盘的历史，宿主恢复时 MUST 按已落盘条数跳过（示例用 `AtomicUsize` 递减计数），NEVER 让同一批历史被二次写入。行为判据见 `tests/session_persistence.rs`。
@@ -72,12 +75,17 @@ cd examples/browser && cargo check --target wasm32-unknown-unknown
 # 改动 Cargo feature、reqwest/tokio/wasm 绑定或依赖清单时追加：
 cargo clippy --all-targets --no-default-features -- -D warnings
 cargo check --target wasm32-unknown-unknown --lib --no-default-features
+# 改动 feature 门控、新增/移动带 cfg 的类型或测试时追加（5 种组合全绿才算完）：
+for f in "" control subagent openai "openai,control,subagent"; do
+  cargo test --no-default-features ${f:+--features $f} --no-run
+done
 ```
 
 - 同一套门由 `.github/workflows/ci.yml` 在 push / PR 上自动执行（fmt / test / clippy / wasm / MSRV 1.88）；本地绿了不等于 CI 绿，CI 红必须修到绿再推。macOS 任务为信号不作阻塞门（GitHub hosted runner 容量问题与代码无关）。
 - 改指南或技能：`.agents/skills/rice-*/references/` 与对应指南保持同步，重新生成其目录索引，并确认技能校验通过（`ok=true`、`issues=0`）。
 - 改公开 API / 文案 / 默认值 / 事件顺序：按序同步 `src/` → 测试 → `DESIGN.md` → `USAGE.md`/`TOOL_GUIDE.md`/`HOOK_GUIDE.md` → `.agents/skills/rice-*/references/` → `examples/`，缺一即失败。
 - 真实端点验证仅在显式设置 `RICE_BASE_URL` 时执行（`cargo test --test live`、示例），NEVER 写入默认测试。
+- 测试 NEVER 依赖子进程吞吐或并发时序：截断/上限类断言 MUST 直接喂内存 reader（如 `read_capped(Some(&payload[..]))`）。端到端 shell 测试的 `timeout` MUST 显式设为秒级（15s 量级），出现「吃满 timeout 值」的耗时必须当成 bug 追，不得调大上限掩盖。
 
 ## 8. 任务路由
 

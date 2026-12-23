@@ -39,25 +39,40 @@ pub enum Event {
     ThinkingDone,
     /// 每次 LLM 调用完成后发射。data：单轮 token 消耗与耗时。
     TokenUsage {
+        /// 第几轮（从 0 起）。
         iteration: usize,
+        /// 该轮用量；端点未返回 `usage` 时为 `None`。
         usage: Option<Usage>,
+        /// 该轮请求耗时。
         duration: Duration,
     },
     /// 一轮完整 Think-Act 循环结束。data：迭代号。
-    LoopEnd { iteration: usize },
+    LoopEnd {
+        /// 第几轮（从 0 起）。
+        iteration: usize,
+    },
     /// 工具开始执行。
     ToolExecStart {
+        /// 工具名。
         name: String,
+        /// 本次调用的 ID（与 `role=tool` 消息配对用）。
         call_id: String,
+        /// 解析后的参数；参数解析失败时为 `null`。
         args: Value,
     },
     /// 工具执行完成（挂起路径不发）。
     ToolExecEnd {
+        /// 工具名。
         name: String,
+        /// 本次调用的 ID。
         call_id: String,
+        /// 工具执行耗时。
         duration: Duration,
+        /// 是否成功。
         success: bool,
+        /// 成功时的完整文本结果；失败时为空串。
         result: String,
+        /// 失败原因；成功时为 `None`。
         error: Option<String>,
     },
     /// 单条消息进入上下文。data：该 `Message`。

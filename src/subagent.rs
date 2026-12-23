@@ -28,6 +28,7 @@ pub struct SubAgentRequest {
 /// 受理回执：`submit` 同步返回，模型依赖它获得跟踪句柄或立即纠错。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubAgentReceipt {
+    /// 是否受理。
     pub accepted: bool,
     /// 受理后的任务跟踪句柄（轮内临时）。
     pub task_id: String,

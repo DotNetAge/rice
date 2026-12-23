@@ -2,33 +2,34 @@
 updated: 2026-12-23
 ---
 ## 目录
-
-- 一、引入 [L39-L51]
-- 二、最小可运行示例 [L52-L82]
-- 三、调用面速查 [L83-L181]
-  - 3.1 入口 [L87-L93]
-  - 3.2 Builder 方法 [L94-L120]
-  - 3.3 Outcome 三态 [L121-L158]
-  - 3.4 错误类型 [L159-L181]
-- 四、消息与上下文构造 [L182-L220]
-- 五、模型配置 [L221-L302]
-  - 5.1 默认值与环境变量 [L223-L236]
-  - 5.2 内置 OpenAI 兼容客户端 [L237-L268]
-  - 5.3 自定义模型客户端 [L269-L302]
-- 六、工具接入 [L303-L320]
-- 七、事件与流式输出 [L321-L427]
-  - 7.1 14 种事件（13 种对齐 goagent + 1 种 rice 扩展） [L325-L345]
-  - 7.2 事件顺序基线 [L346-L398]
-  - 7.3 会话持久化（宿主职责） [L399-L427]
-- 八、挂起与恢复 [L428-L474]
-- 九、取消 [L475-L508]
-- 十、控制平面 Registry [L509-L561]
-  - 10.1 状态机 [L532-L548]
-  - 10.2 RunHandle 方法 [L549-L561]
-- 十一、子代理 SubAgent [L562-L610]
-- 十二、WASM 目标 [L611-L618]
-- 十三、常见坑 [L619-L635]
-- 十四、配套示例 [L636-L648]
+- 一、引入 [L40-L52]
+  - feature 与裁剪 [L53-L68]
+- 二、最小可运行示例 [L69-L99]
+- 三、调用面速查 [L100-L103]
+  - 3.1 入口 [L104-L110]
+  - 3.2 Builder 方法 [L111-L137]
+  - 3.3 Outcome 三态 [L138-L175]
+  - 3.4 失败：Failure [L176-L204]
+  - 3.5 错误类型 [L205-L227]
+- 四、消息与上下文构造 [L228-L266]
+- 五、模型配置 [L267-L268]
+  - 5.1 默认值与环境变量 [L269-L282]
+  - 5.2 内置 OpenAI 兼容客户端 [L283-L314]
+  - 5.3 自定义模型客户端 [L315-L348]
+- 六、工具接入 [L349-L366]
+- 七、事件与流式输出 [L367-L370]
+  - 7.1 14 种事件（13 种对齐 goagent + 1 种 rice 扩展） [L371-L391]
+  - 7.2 事件顺序基线 [L392-L444]
+  - 7.3 会话持久化（宿主职责） [L445-L473]
+- 八、挂起与恢复 [L474-L520]
+- 九、取消 [L521-L554]
+- 十、控制平面 Registry [L555-L577]
+  - 10.1 状态机 [L578-L594]
+  - 10.2 RunHandle 方法 [L595-L607]
+- 十一、子代理 SubAgent [L608-L656]
+- 十二、WASM 目标 [L657-L664]
+- 十三、常见坑 [L665-L681]
+- 十四、配套示例 [L682-L694]
 
 # Rice 使用指南
 
@@ -48,6 +49,22 @@ futures = "0.3"      # 自定义 Llm 时构造流
 ```
 
 库本身不暴露 tokio 类型，核心只依赖 `futures`、`serde`、`serde_json`、`web-time`、`getrandom`。宿主使用任何异步运行时都可以驱动 `Agent::run()`。
+
+### feature 与裁剪
+
+| feature | 默认 | 作用 |
+|---|---|---|
+| `openai` | 开 | 内置 HTTP 客户端（含 wasm 绑定）；关闭后必须自己实现 `Llm` |
+| `control` | 开 | `Registry` / `RunHandle` / `Status` 控制平面与 `Agent::registry()` |
+| `subagent` | 开（隐含 `control`） | `subagent` 模块与 `SubAgent` 工具 |
+
+只要纯循环内核：
+
+```toml
+rice = { path = "../rice", default-features = false }
+```
+
+实测依赖规模（`cargo tree -e normal`）：默认 133 个 crate，`default-features = false` 39 个，差额全在内置 HTTP 栈。关闭 `control` 后 `RunId` / `TaskId` 仍在，事件与 `Outcome` 照常携带运行 ID。
 
 ## 二、最小可运行示例
 
@@ -116,7 +133,7 @@ cargo run --example usage_guide -- "请用 bash 查看当前目录下有哪些�
 | `.run_id(id)` | 指定本次运行实例 ID；默认自动生成 `rt-<16 位十六进制>` |
 | `.task_id(id)` | 指定任务归属 ID；默认等于 `run_id` |
 | `.cancel(token)` | 注入取消令牌 |
-| `.run()` | 执行完整循环，返回 `Result<Outcome, Error>` |
+| `.run()` | 执行完整循环，返回 `Result<Outcome, Failure>` |
 
 ### 3.3 Outcome 三态
 
@@ -154,9 +171,38 @@ pub enum Outcome {
 | `outcome.stop()` | `Suspended` 映射为 `StopReason::Suspended`；`Answer` 与 `Aborted` 均映射为 `StopReason::Finished` |
 | `outcome.suspended()` | 仅 `Suspended` 返回 `Some(&ExternalInputRequest)` |
 
-`MaxIterations` 与 `Error` 不是 `Outcome`，而是 `Err(Error)`。
+`MaxIterations`、取消、钩子失败等都不是 `Outcome`，而是 `Err(Failure)`。
 
-### 3.4 错误类型
+### 3.4 失败：`Failure`
+
+`Failure` 把错误和中断那一刻的上下文一起带回来，宿主不必因为一次失败丢掉整段会话：
+
+```rust
+pub struct Failure { /* error: Error, messages: Arc<[Message]> */ }
+
+impl Failure {
+    pub fn error(&self) -> &Error;                      // 具体错在哪
+    pub fn messages(&self) -> &[Message];               // 中断时的完整上下文
+    pub fn into_parts(self) -> (Error, Arc<[Message]>); // 两个都要时一次取走
+}
+```
+
+```rust
+match Agent::ask("…").tool(Bash::new()).run().await {
+    Ok(out) => { /* 三态处理 */ }
+    Err(failure) => {
+        // 半截会话照样可以落盘，下次接着聊
+        persist(failure.messages());
+        eprintln!("失败: {}（已保留 {} 条消息）", failure.error(), failure.messages().len());
+    }
+}
+```
+
+- 配置阶段失败（没注入 `Llm`、`Registry` ID 冲突、历史构建失败）时 `messages()` 为空。
+- `impl From<Failure> for Error`：函数签名仍写 `Result<_, Error>` 时用 `?` 可以直接传播，代价是丢上下文。
+- `Failure` 实现了 `Display` 与 `std::error::Error`，`source()` 指向内部 `Error`。
+
+### 3.5 错误类型
 
 | 变体 | 含义 | Display 文案 |
 |---|---|---|
@@ -168,7 +214,7 @@ pub enum Outcome {
 | `Error::Llm(LlmError::Protocol(..))` | 端点返回异常数据（SSE 解析失败、工具索引超出单轮上限 64） | 原始消息 |
 | `Error::State(String)` | 控制平面状态错误（ID 冲突、终态复用等） | 原始消息 |
 
-`LlmError` 四种：
+`LlmError` 四种（HTTP 错误体在传输层边读边丢，最多保留 4 KiB）：
 
 | 变体 | 含义 | Display 文案 |
 |---|---|---|

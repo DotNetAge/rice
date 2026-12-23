@@ -82,6 +82,9 @@ impl Transport for WasmTransport {
         };
         let status = resp.status();
         if !(200..300).contains(&status) {
+            // 与 native 差一处：这里仍先取完整 `text()` 再截 4096 字符。
+            // 浏览器自己会限制响应体规模，且 wasm 端拿不到字节流式读取的廉价路径；
+            // native 侧已改为边读边丢（见 `read_error_body`）。
             let text = SendFuture::new(JsFuture::from(resp.text().map_err(js_err)?))
                 .await
                 .map_err(js_err)?;
