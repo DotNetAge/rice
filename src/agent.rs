@@ -1,0 +1,2908 @@
+//! `Agent`：消费式 builder 与 ReAct 主循环。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::future::{Either, select};
+use serde_json::Value;
+use web_time::Instant;
+
+use crate::context::{Cancel, Extensions, RunCx};
+use crate::error::{BoxError, Error};
+use crate::event::{Event, StopReason};
+use crate::hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
+use crate::llm::{ChatRequest, Chunk, Llm, OpenAi};
+use crate::message::{Message, Part, ToolCallDelta, ToolSpec, Usage};
+use crate::runtime::{Registry, RunId, TaskId, new_run_id};
+use crate::suspend::ExternalInputRequest;
+use crate::tool::{Tool, ToolExecutor, ToolOutcome, Toolbox};
+
+/// 默认端点：本机 Ollama 的 OpenAI 兼容端点。
+pub const DEFAULT_BASE_URL: &str = "http://localhost:11434/v1";
+/// 默认模型。
+pub const DEFAULT_MODEL: &str = "minicpm-v4.6:latest";
+/// 默认 API 密钥（Ollama 任意占位）。
+pub const DEFAULT_API_KEY: &str = "ollama";
+/// 默认采样温度。
+pub const DEFAULT_TEMPERATURE: f32 = 0.7;
+/// 默认单次模型请求超时。
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+/// 默认最大思考轮数。
+pub const DEFAULT_MAX_ITERATIONS: usize = 30;
+/// 默认开启模型思考（请求体发送 `enable_thinking`）。
+pub const DEFAULT_THINKING: bool = true;
+/// 默认把历史里的思考内容回传给模型（`reasoning_content`）。
+pub const DEFAULT_ECHO_REASONING: bool = true;
+
+type EventFn = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// 一次运行的终局结果。
+#[derive(Clone, Debug)]
+pub enum Outcome {
+    /// 正常答完：`text` 一定存在。
+    Answer {
+        text: String,
+        messages: Arc<[Message]>,
+        usage: Usage,
+        run_id: RunId,
+    },
+    /// 工具挂起：带挂起请求与挂起前完整上下文。
+    Suspended {
+        request: ExternalInputRequest,
+        messages: Arc<[Message]>,
+        usage: Usage,
+        run_id: RunId,
+    },
+    /// 钩子正常中止。
+    Aborted {
+        reason: String,
+        messages: Arc<[Message]>,
+        usage: Usage,
+        run_id: RunId,
+    },
+}
+
+impl Outcome {
+    /// 最终答案文本；仅 `Answer` 有值。
+    pub fn answer(&self) -> Option<&str> {
+        match self {
+            Outcome::Answer { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// 完整对话上下文（任何终局都有）。
+    pub fn messages(&self) -> &Arc<[Message]> {
+        match self {
+            Outcome::Answer { messages, .. }
+            | Outcome::Suspended { messages, .. }
+            | Outcome::Aborted { messages, .. } => messages,
+        }
+    }
+
+    /// 累计 token 消耗。
+    pub fn usage(&self) -> Usage {
+        match self {
+            Outcome::Answer { usage, .. }
+            | Outcome::Suspended { usage, .. }
+            | Outcome::Aborted { usage, .. } => *usage,
+        }
+    }
+
+    /// 本次运行的实例 ID。
+    pub fn run_id(&self) -> &RunId {
+        match self {
+            Outcome::Answer { run_id, .. }
+            | Outcome::Suspended { run_id, .. }
+            | Outcome::Aborted { run_id, .. } => run_id,
+        }
+    }
+
+    /// 停止原因；`Aborted` 映射为 `Finished`（对齐 goagent）。
+    pub fn stop(&self) -> StopReason {
+        match self {
+            Outcome::Suspended { .. } => StopReason::Suspended,
+            Outcome::Answer { .. } | Outcome::Aborted { .. } => StopReason::Finished,
+        }
+    }
+
+    /// 挂起请求；仅 `Suspended` 有值。
+    pub fn suspended(&self) -> Option<&ExternalInputRequest> {
+        match self {
+            Outcome::Suspended { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+}
+
+/// Agent：消费式 builder，`run()` 消费实例发起一次运行。
+pub struct Agent {
+    system: Option<String>,
+    question: Option<String>,
+    history: Vec<Message>,
+    images: Vec<PathBuf>,
+    raw_tools: Vec<Box<dyn Tool>>,
+
+    model: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    temperature: f32,
+    timeout: Duration,
+    max_iterations: usize,
+    thinking: bool,
+    echo_reasoning: bool,
+
+    llm: Option<Box<dyn Llm>>,
+    executor: Option<Box<dyn ToolExecutor>>,
+    hooks: Vec<Box<dyn LoopHook>>,
+    on_event: Option<EventFn>,
+    values: Extensions,
+    registry: Option<Registry>,
+    run_id: Option<RunId>,
+    task_id: Option<TaskId>,
+    cancel: Option<Cancel>,
+}
+
+impl Agent {
+    /// 开始一次新对话，`question` 为首轮用户问题。
+    pub fn ask(question: impl Into<String>) -> Self {
+        let mut agent = Self::base();
+        agent.question = Some(question.into());
+        agent
+    }
+
+    /// 从已有上下文续跑（挂起恢复 / 多轮续跑），不追加新用户消息。
+    pub fn resume(messages: impl IntoIterator<Item = Message>) -> Self {
+        let mut agent = Self::base();
+        agent.history = messages.into_iter().collect();
+        agent
+    }
+
+    fn base() -> Self {
+        Self {
+            system: None,
+            question: None,
+            history: Vec::new(),
+            images: Vec::new(),
+            raw_tools: Vec::new(),
+            model: None,
+            base_url: None,
+            api_key: None,
+            temperature: DEFAULT_TEMPERATURE,
+            timeout: DEFAULT_TIMEOUT,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+            thinking: DEFAULT_THINKING,
+            echo_reasoning: DEFAULT_ECHO_REASONING,
+            llm: None,
+            executor: None,
+            hooks: Vec::new(),
+            on_event: None,
+            values: Extensions::new(),
+            registry: None,
+            run_id: None,
+            task_id: None,
+            cancel: None,
+        }
+    }
+
+    /// 设置系统提示词，作为第一条 `system` 消息进入上下文。
+    pub fn system(mut self, system: impl Into<String>) -> Self {
+        self.system = Some(system.into());
+        self
+    }
+
+    /// 注册工具；可重复调用。
+    pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
+        self.raw_tools.push(Box::new(tool));
+        self
+    }
+
+    /// 附加图片输入（本地文件路径）；可重复调用，run 时读取并附到最后一条历史消息。
+    pub fn image(mut self, path: impl Into<PathBuf>) -> Self {
+        self.images.push(path.into());
+        self
+    }
+
+    /// 注入历史消息，置于当前问题之前。
+    pub fn history(mut self, messages: impl IntoIterator<Item = Message>) -> Self {
+        let mut all: Vec<Message> = messages.into_iter().collect();
+        all.extend(std::mem::take(&mut self.history));
+        self.history = all;
+        self
+    }
+
+    /// 设置模型名称。
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// 设置端点基础地址。
+    pub fn base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = Some(url.into());
+        self
+    }
+
+    /// 设置 API 密钥。
+    pub fn api_key(mut self, key: impl Into<String>) -> Self {
+        self.api_key = Some(key.into());
+        self
+    }
+
+    /// 设置采样温度。
+    pub fn temperature(mut self, temperature: f32) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
+    /// 设置单次模型请求超时。
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// 设置最大思考轮数。
+    pub fn max_iterations(mut self, max: usize) -> Self {
+        self.max_iterations = max;
+        self
+    }
+
+    /// 设置是否开启模型思考（`enable_thinking`）。
+    pub fn thinking(mut self, on: bool) -> Self {
+        self.thinking = on;
+        self
+    }
+
+    /// 设置是否把历史中的思考内容回传给模型（`reasoning_content`）。
+    ///
+    /// 默认开启，兼容 Ollama / DeepSeek / Qwen 等接受该字段的端点。
+    /// 严格遵循 OpenAI 规范的端点会对未知消息字段返回 400，此时关闭即可。
+    pub fn echo_reasoning(mut self, on: bool) -> Self {
+        self.echo_reasoning = on;
+        self
+    }
+
+    /// 注入自定义模型客户端，跳过内置 OpenAI 兼容客户端。
+    pub fn llm(mut self, llm: impl Llm + 'static) -> Self {
+        self.llm = Some(Box::new(llm));
+        self
+    }
+
+    /// 注入自定义工具执行器，跳过内置 `Toolbox`。
+    pub fn executor(mut self, executor: impl ToolExecutor + 'static) -> Self {
+        self.executor = Some(Box::new(executor));
+        self
+    }
+
+    /// 注册循环钩子；可重复调用，按 `priority()` 稳定升序执行。
+    pub fn hook(mut self, hook: impl LoopHook + 'static) -> Self {
+        self.hooks.push(Box::new(hook));
+        self
+    }
+
+    /// 注册事件回调：流式增量、工具执行、挂起、快照、停止等全部经此发出。
+    pub fn on_event(mut self, f: impl Fn(Event) + Send + Sync + 'static) -> Self {
+        self.on_event = Some(Arc::new(f));
+        self
+    }
+
+    /// 注入运行时上下文值（按类型为键；同类型后注入覆盖）。
+    pub fn value<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.values.insert(value);
+        self
+    }
+
+    /// 注入控制平面登记表；不注入则纯本地运行、不登记。
+    pub fn registry(mut self, registry: Registry) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    /// 指定本次运行的实例 ID；默认自动生成 `rt-<16hex>`。
+    pub fn run_id(mut self, id: impl Into<RunId>) -> Self {
+        self.run_id = Some(id.into());
+        self
+    }
+
+    /// 指定任务归属 ID；默认等于 run_id。
+    pub fn task_id(mut self, id: impl Into<TaskId>) -> Self {
+        self.task_id = Some(id.into());
+        self
+    }
+
+    /// 注入取消令牌。
+    pub fn cancel(mut self, cancel: Cancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// 执行完整的多轮思考-工具循环。
+    pub async fn run(self) -> Result<Outcome, Error> {
+        let Agent {
+            system,
+            question,
+            history,
+            images,
+            raw_tools,
+            model,
+            base_url,
+            api_key,
+            temperature,
+            timeout,
+            max_iterations,
+            thinking,
+            echo_reasoning,
+            llm,
+            executor,
+            hooks,
+            on_event,
+            values,
+            registry,
+            run_id,
+            task_id,
+            cancel,
+        } = self;
+
+        let model = model.unwrap_or_else(default_model);
+        let run_id = run_id.unwrap_or_else(new_run_id);
+        let task_id = task_id.unwrap_or_else(|| TaskId::from(run_id.as_str()));
+        let cancel = cancel.unwrap_or_default();
+
+        let llm: Box<dyn Llm> = match llm {
+            Some(llm) => llm,
+            None => {
+                let base = base_url.unwrap_or_else(|| env_or("RICE_BASE_URL", DEFAULT_BASE_URL));
+                let key = api_key.unwrap_or_else(|| env_or("RICE_API_KEY", DEFAULT_API_KEY));
+                Box::new(
+                    OpenAi::new(model.clone())
+                        .base_url(base)
+                        .api_key(key)
+                        .timeout(timeout)
+                        .thinking(thinking)
+                        .echo_reasoning(echo_reasoning),
+                )
+            }
+        };
+        let exec: Box<dyn ToolExecutor> = match executor {
+            Some(exec) => exec,
+            None => {
+                let mut toolbox = Toolbox::new();
+                for tool in raw_tools {
+                    toolbox.register_boxed(tool);
+                }
+                Box::new(toolbox)
+            }
+        };
+
+        let cx = RunCx::new(cancel.clone(), values, run_id.clone(), task_id.clone());
+        let entry = match &registry {
+            Some(reg) => Some(reg.acquire(&run_id, &task_id, cancel.clone())?),
+            None => None,
+        };
+
+        let cfg = RunCfg {
+            system,
+            question,
+            history,
+            images,
+            model,
+            temperature,
+            max_iterations,
+            thinking,
+            hooks: sort_hooks(hooks),
+            on_event,
+        };
+        let result = exec_loop(&cfg, llm.as_ref(), exec.as_ref(), &cx).await;
+
+        if let Some(handle) = &entry {
+            handle.settle(cx.is_cancelled(), result.is_err());
+        }
+        result
+    }
+}
+
+struct RunCfg {
+    system: Option<String>,
+    question: Option<String>,
+    history: Vec<Message>,
+    images: Vec<PathBuf>,
+    model: String,
+    temperature: f32,
+    max_iterations: usize,
+    thinking: bool,
+    hooks: Vec<Box<dyn LoopHook>>,
+    on_event: Option<EventFn>,
+}
+
+fn emit(on_event: &Option<EventFn>, event: Event) {
+    if let Some(f) = on_event {
+        f(event);
+    }
+}
+
+fn sort_hooks(hooks: Vec<Box<dyn LoopHook>>) -> Vec<Box<dyn LoopHook>> {
+    let mut hooks = hooks;
+    hooks.sort_by_key(|h| h.priority());
+    hooks
+}
+
+async fn exec_loop(
+    cfg: &RunCfg,
+    llm: &dyn Llm,
+    exec: &dyn ToolExecutor,
+    cx: &RunCx,
+) -> Result<Outcome, Error> {
+    let mut messages = build_messages(cfg).await?;
+    let tools: Vec<ToolSpec> = exec.tools();
+    let mut usage = Usage::default();
+    let mut last_abort: Option<String> = None;
+    let mut loop_err: Option<Error> = None;
+
+    'outer: for iteration in 0..cfg.max_iterations {
+        if cx.is_cancelled() {
+            loop_err = Some(Error::Cancelled);
+            break;
+        }
+
+        // ── BeforeLLM ──
+        for hook in &cfg.hooks {
+            let input = BeforeLlm {
+                iteration,
+                messages: &messages,
+                tools: &tools,
+            };
+            match hook.before_llm(cx, &input).await {
+                HookResult::Continue => {}
+                HookResult::Append(extra) => messages.extend(extra),
+                HookResult::Abort(reason) => {
+                    last_abort = Some(reason);
+                    break 'outer;
+                }
+                HookResult::Fail(e) => {
+                    loop_err = Some(Error::HookFailed(e.to_string()));
+                    break 'outer;
+                }
+            }
+        }
+
+        // ── 与模型交互一轮 ──
+        let round_start = Instant::now();
+        let (msg, finish_reason, round_usage) =
+            match round(cfg, cx, llm, &messages, &tools).await {
+                Ok(ok) => ok,
+                Err(e) => {
+                    loop_err = Some(e);
+                    break;
+                }
+            };
+        emit(
+            &cfg.on_event,
+            Event::TokenUsage {
+                iteration,
+                usage: round_usage,
+                duration: round_start.elapsed(),
+            },
+        );
+        if let Some(u) = round_usage {
+            usage += u;
+        }
+        messages.push(msg.clone());
+
+        // ── AfterLLM ──
+        {
+            let text = msg.text();
+            let input = AfterLlm {
+                iteration,
+                content: &text,
+                reasoning: msg.reasoning.as_deref().unwrap_or(""),
+                finish_reason: &finish_reason,
+                tool_calls: &msg.tool_calls,
+            };
+            for hook in &cfg.hooks {
+                match hook.after_llm(cx, &input).await {
+                    HookResult::Continue => {}
+                    HookResult::Append(extra) => messages.extend(extra),
+                    HookResult::Abort(reason) => {
+                        last_abort = Some(reason);
+                        break 'outer;
+                    }
+                    HookResult::Fail(e) => {
+                        loop_err = Some(Error::HookFailed(e.to_string()));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        // ── 无工具调用：终局 ──
+        if msg.tool_calls.is_empty() {
+            let answer = msg.text();
+            emit(&cfg.on_event, Event::FinalAnswer(answer.clone()));
+            emit(&cfg.on_event, Event::Complete(Arc::from(messages.clone())));
+            emit(&cfg.on_event, Event::Stop(StopReason::Finished));
+            return Ok(Outcome::Answer {
+                text: answer,
+                messages: Arc::from(messages),
+                usage,
+                run_id: cx.run_id().clone(),
+            });
+        }
+
+        // ── 工具串行执行 ──
+        if cx.is_cancelled() {
+            loop_err = Some(Error::Cancelled);
+            break 'outer;
+        }
+        emit(&cfg.on_event, Event::Stop(StopReason::ToolLoop));
+        for call in &msg.tool_calls {
+            if cx.is_cancelled() {
+                loop_err = Some(Error::Cancelled);
+                break 'outer;
+            }
+            let parsed = parse_args(&call.arguments);
+            let args_for_event = parsed.as_ref().cloned().unwrap_or(Value::Null);
+            emit(
+                &cfg.on_event,
+                Event::ToolExecStart {
+                    name: call.name.clone(),
+                    call_id: call.id.clone(),
+                    args: args_for_event,
+                },
+            );
+            let tool_start = Instant::now();
+            let outcome: Result<ToolOutcome, BoxError> = match &parsed {
+                Err(e) => Err(format!("参数解析失败: {e}").into()),
+                Ok(args) => {
+                    let fut = exec.execute(cx, &call.name, args.clone());
+                    let cancel_fut = Box::pin(cx.cancelled());
+                    match select(fut, cancel_fut).await {
+                        Either::Left((res, _)) => res,
+                        Either::Right(_) => {
+                            loop_err = Some(Error::Cancelled);
+                            break 'outer;
+                        }
+                    }
+                }
+            };
+            match outcome {
+                Ok(ToolOutcome::Done(text)) => {
+                    emit(
+                        &cfg.on_event,
+                        Event::ToolExecEnd {
+                            name: call.name.clone(),
+                            call_id: call.id.clone(),
+                            duration: tool_start.elapsed(),
+                            success: true,
+                            result: text.clone(),
+                            error: None,
+                        },
+                    );
+                    messages.push(Message::tool(&call.id, text));
+                }
+                Ok(ToolOutcome::Suspend(mut req)) => {
+                    req.tool_call_id = call.id.clone();
+                    emit(
+                        &cfg.on_event,
+                        Event::MessagesSnapshot(Arc::from(messages.clone())),
+                    );
+                    emit(&cfg.on_event, Event::Suspend(req.clone()));
+                    emit(&cfg.on_event, Event::Complete(Arc::from(messages.clone())));
+                    emit(&cfg.on_event, Event::Stop(StopReason::Suspended));
+                    return Ok(Outcome::Suspended {
+                        request: req,
+                        messages: Arc::from(messages),
+                        usage,
+                        run_id: cx.run_id().clone(),
+                    });
+                }
+                Err(e) => {
+                    let err_text = e.to_string();
+                    emit(
+                        &cfg.on_event,
+                        Event::ToolExecEnd {
+                            name: call.name.clone(),
+                            call_id: call.id.clone(),
+                            duration: tool_start.elapsed(),
+                            success: false,
+                            result: String::new(),
+                            error: Some(err_text.clone()),
+                        },
+                    );
+                    messages.push(Message::tool(&call.id, format!("工具执行失败: {err_text}")));
+                }
+            }
+        }
+        emit(&cfg.on_event, Event::LoopEnd { iteration });
+        emit(
+            &cfg.on_event,
+            Event::MessagesSnapshot(Arc::from(messages.clone())),
+        );
+    }
+
+    // ── 收尾：Complete → Abort 钩子（LIFO）→ Stop ──
+    emit(&cfg.on_event, Event::Complete(Arc::from(messages.clone())));
+    let (abort_reason, result) = if let Some(err) = loop_err {
+        (AbortReason::Error(err.to_string()), Err(err))
+    } else if let Some(reason) = last_abort {
+        (
+            AbortReason::HookAbort(reason.clone()),
+            Ok(Outcome::Aborted {
+                reason,
+                messages: Arc::from(messages.clone()),
+                usage,
+                run_id: cx.run_id().clone(),
+            }),
+        )
+    } else {
+        (AbortReason::MaxIterations, Err(Error::MaxIterations))
+    };
+    for hook in cfg.hooks.iter().rev() {
+        hook.abort(cx, abort_reason.clone()).await;
+    }
+    let stop = match &result {
+        Ok(_) => StopReason::Finished,
+        Err(Error::MaxIterations) => StopReason::MaxIterations,
+        Err(_) => StopReason::Error,
+    };
+    emit(&cfg.on_event, Event::Stop(stop));
+    result
+}
+
+async fn round(
+    cfg: &RunCfg,
+    cx: &RunCx,
+    llm: &dyn Llm,
+    messages: &[Message],
+    tools: &[ToolSpec],
+) -> Result<(Message, String, Option<Usage>), Error> {
+    let req = ChatRequest {
+        model: cfg.model.clone(),
+        messages: messages.to_vec(),
+        tools: tools.to_vec(),
+        temperature: cfg.temperature,
+        thinking: cfg.thinking,
+    };
+    let stream_fut = llm.stream(cx, req);
+    let mut stream = match select(stream_fut, Box::pin(cx.cancelled())).await {
+        Either::Left((res, _)) => res.map_err(|e| {
+            if cx.is_cancelled() {
+                Error::Cancelled
+            } else {
+                Error::Llm(e)
+            }
+        })?,
+        Either::Right(_) => return Err(Error::Cancelled),
+    };
+
+    let mut acc = MessageAcc::default();
+    let mut finish_reason = String::new();
+    let mut usage: Option<Usage> = None;
+    loop {
+        let next = stream.next();
+        futures::pin_mut!(next);
+        let item = match select(next, Box::pin(cx.cancelled())).await {
+            Either::Left((item, _)) => item,
+            Either::Right(_) => return Err(Error::Cancelled),
+        };
+        let Some(chunk) = item else {
+            break;
+        };
+        let chunk = chunk.map_err(|e| {
+            if cx.is_cancelled() {
+                Error::Cancelled
+            } else {
+                Error::Llm(e)
+            }
+        })?;
+        match chunk {
+            Chunk::Content(s) => {
+                acc.push_content(&s);
+                emit(&cfg.on_event, Event::ContentDelta(s));
+            }
+            Chunk::Thinking(s) => {
+                acc.push_reasoning(&s);
+                emit(&cfg.on_event, Event::ThinkingDelta(s));
+            }
+            Chunk::ToolCall(delta) => {
+                emit(&cfg.on_event, Event::ToolUseDelta(delta.clone()));
+                acc.merge_tool_delta(delta);
+            }
+            Chunk::Done {
+                finish_reason: fr,
+                usage: u,
+            } => {
+                finish_reason = fr;
+                usage = u;
+            }
+        }
+    }
+    emit(&cfg.on_event, Event::ThinkingDone);
+    Ok((acc.finish(), finish_reason, usage))
+}
+
+#[derive(Default)]
+struct MessageAcc {
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<Option<ToolCallAcc>>,
+}
+
+#[derive(Default)]
+struct ToolCallAcc {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl MessageAcc {
+    fn push_content(&mut self, s: &str) {
+        self.content.push_str(s);
+    }
+
+    fn push_reasoning(&mut self, s: &str) {
+        self.reasoning.push_str(s);
+    }
+
+    fn merge_tool_delta(&mut self, delta: ToolCallDelta) {
+        if self.tool_calls.len() <= delta.index {
+            self.tool_calls.resize_with(delta.index + 1, || None);
+        }
+        let slot = self.tool_calls[delta.index].get_or_insert_with(ToolCallAcc::default);
+        if let Some(id) = delta.id
+            && !id.is_empty()
+        {
+            slot.id = id;
+        }
+        if let Some(name) = delta.name
+            && !name.is_empty()
+        {
+            slot.name = name;
+        }
+        if let Some(arguments) = delta.arguments
+            && !arguments.is_empty()
+        {
+            slot.arguments.push_str(&arguments);
+        }
+    }
+
+    fn finish(self) -> Message {
+        let tool_calls = self
+            .tool_calls
+            .into_iter()
+            .flatten()
+            .map(|t| crate::message::ToolCall {
+                id: t.id,
+                name: t.name,
+                arguments: t.arguments,
+            })
+            .collect();
+        Message {
+            role: crate::message::Role::Assistant,
+            content: if self.content.is_empty() {
+                Vec::new()
+            } else {
+                vec![Part::Text {
+                    text: self.content,
+                }]
+            },
+            reasoning: if self.reasoning.is_empty() {
+                None
+            } else {
+                Some(self.reasoning)
+            },
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+}
+
+async fn build_messages(cfg: &RunCfg) -> Result<Vec<Message>, Error> {
+    let mut messages = Vec::new();
+    if let Some(system) = &cfg.system
+        && !system.is_empty()
+    {
+        messages.push(Message::system(system.clone()));
+    }
+    messages.extend(cfg.history.iter().cloned());
+    if let Some(question) = &cfg.question {
+        messages.push(Message::user(question.clone()));
+    }
+    if !cfg.images.is_empty()
+        && let Some(last) = messages.last_mut()
+    {
+        for path in &cfg.images {
+            let part = read_image_part(path).await?;
+            last.content.push(part);
+        }
+    }
+    Ok(messages)
+}
+
+/// 读取并编码图片。native 下走阻塞线程池：图片可达数兆，在 async 线程上做
+/// 文件 IO 会阻塞执行器（CLI 用的就是单线程运行时）。
+async fn read_image_part(path: &std::path::Path) -> Result<Part, Error> {
+    let mime = mime_by_ext(path).to_string();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let owned = path.to_path_buf();
+        let display = path.display().to_string();
+        let data = tokio::task::spawn_blocking(move || {
+            std::fs::read(&owned).map(|bytes| base64_encode(&bytes))
+        })
+        .await
+        .map_err(|e| Error::Config(format!("读取图片 {display} 失败: {e}")))?
+        .map_err(|e| Error::Config(format!("读取图片 {display} 失败: {e}")))?;
+        Ok(Part::Image {
+            mime,
+            data: data.into(),
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let data = std::fs::read(path)
+            .map_err(|e| Error::Config(format!("读取图片 {} 失败: {e}", path.display())))?;
+        Ok(Part::Image {
+            mime,
+            data: base64_encode(&data).into(),
+        })
+    }
+}
+
+fn parse_args(raw: &str) -> Result<Value, serde_json::Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    serde_json::from_str(trimmed)
+}
+
+fn mime_by_ext(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        _ => "image/jpeg",
+    }
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn default_model() -> String {
+    env_or("RICE_MODEL", DEFAULT_MODEL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use serde_json::json;
+
+    use crate::context::Cancel;
+    use crate::error::LlmError;
+    use crate::llm::LlmStream;
+    use crate::hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
+    use crate::message::{Role, ToolCallDelta};
+    use crate::runtime::{RunHandle, Status};
+    use crate::subagent::{SUBAGENT_TOOL_NAME, SubAgent, SubAgentDispatcher, SubAgentReceipt, SubAgentRequest};
+    use crate::suspend::KIND_PERMISSION;
+    use crate::tool::{ToolOutcome};
+    use crate::tools::Bash;
+
+    // ── mock 基础设施 ──
+
+    type Callback = Arc<dyn Fn(usize, &ChatRequest) + Send + Sync>;
+
+    struct MockInner {
+        rounds: VecDeque<Vec<Result<Chunk, LlmError>>>,
+        requests: Vec<ChatRequest>,
+        on_call: Option<Callback>,
+    }
+
+    #[derive(Clone)]
+    struct MockLlm {
+        inner: Arc<Mutex<MockInner>>,
+    }
+
+    impl MockLlm {
+        fn new(rounds: Vec<Vec<Chunk>>) -> Self {
+            Self::from_results(
+                rounds
+                    .into_iter()
+                    .map(|r| r.into_iter().map(Ok).collect())
+                    .collect(),
+            )
+        }
+
+        fn from_results(rounds: Vec<Vec<Result<Chunk, LlmError>>>) -> Self {
+            Self {
+                inner: Arc::new(Mutex::new(MockInner {
+                    rounds: rounds.into(),
+                    requests: Vec::new(),
+                    on_call: None,
+                })),
+            }
+        }
+
+        fn on_call(self, f: impl Fn(usize, &ChatRequest) + Send + Sync + 'static) -> Self {
+            self.inner.lock().unwrap().on_call = Some(Arc::new(f));
+            self
+        }
+
+        fn requests(&self) -> Vec<ChatRequest> {
+            self.inner.lock().unwrap().requests.clone()
+        }
+
+        fn call_count(&self) -> usize {
+            self.inner.lock().unwrap().requests.len()
+        }
+    }
+
+    #[async_trait]
+    impl Llm for MockLlm {
+        async fn stream(&self, _cx: &RunCx, req: ChatRequest) -> Result<LlmStream, LlmError> {
+            let (round, idx, cb) = {
+                let mut st = self.inner.lock().unwrap();
+                let idx = st.requests.len();
+                st.requests.push(req.clone());
+                let round = st.rounds.pop_front();
+                let cb = st.on_call.clone();
+                (round, idx, cb)
+            };
+            if let Some(f) = cb {
+                f(idx, &req);
+            }
+            match round {
+                Some(round) => Ok(Box::pin(futures::stream::iter(round))),
+                None => Err(LlmError::Protocol("mock 脚本已耗尽".into())),
+            }
+        }
+    }
+
+    /// 发起请求后流永不产出（模拟长时间等待模型）。
+    #[derive(Clone)]
+    struct PendingLlm {
+        started: Arc<tokio::sync::Notify>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl PendingLlm {
+        fn new() -> Self {
+            Self {
+                started: Arc::new(tokio::sync::Notify::new()),
+                calls: Arc::new(Mutex::new(0)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Llm for PendingLlm {
+        async fn stream(&self, _cx: &RunCx, _req: ChatRequest) -> Result<LlmStream, LlmError> {
+            *self.calls.lock().unwrap() += 1;
+            self.started.notify_one();
+            Ok(Box::pin(futures::stream::pending()))
+        }
+    }
+
+    /// 请求进入后等待闸门放行，再返回固定答案（用于观察运行中状态）。
+    #[derive(Clone)]
+    struct GateLlm {
+        gate: Arc<tokio::sync::Semaphore>,
+        started: Arc<tokio::sync::Notify>,
+        text: &'static str,
+    }
+
+    #[async_trait]
+    impl Llm for GateLlm {
+        async fn stream(&self, _cx: &RunCx, _req: ChatRequest) -> Result<LlmStream, LlmError> {
+            self.started.notify_one();
+            let _permit = self
+                .gate
+                .acquire()
+                .await
+                .map_err(|e| LlmError::Transport(e.to_string()))?;
+            Ok(Box::pin(futures::stream::iter(
+                content_chunks(self.text).into_iter().map(Ok),
+            )))
+        }
+    }
+
+    fn content_chunks(text: &str) -> Vec<Chunk> {
+        vec![
+            Chunk::Content(text.to_string()),
+            Chunk::Done {
+                finish_reason: "stop".into(),
+                usage: None,
+            },
+        ]
+    }
+
+    fn tool_chunks(id: &str, name: &str, args: &str) -> Vec<Chunk> {
+        vec![
+            Chunk::ToolCall(ToolCallDelta {
+                index: 0,
+                id: Some(id.into()),
+                name: Some(name.into()),
+                arguments: Some(args.into()),
+            }),
+            Chunk::Done {
+                finish_reason: "tool_calls".into(),
+                usage: None,
+            },
+        ]
+    }
+
+    fn ev_kind(ev: &Event) -> &'static str {
+        match ev {
+            Event::ThinkingDelta(_) => "thinking_delta",
+            Event::ContentDelta(_) => "content_delta",
+            Event::ToolUseDelta(_) => "tool_use_delta",
+            Event::ThinkingDone => "thinking_done",
+            Event::TokenUsage { .. } => "token_usage",
+            Event::LoopEnd { .. } => "loop_end",
+            Event::ToolExecStart { .. } => "tool_exec_start",
+            Event::ToolExecEnd { .. } => "tool_exec_end",
+            Event::MessagesSnapshot(_) => "messages_snapshot",
+            Event::Suspend(_) => "suspend",
+            Event::FinalAnswer(_) => "final_answer",
+            Event::Stop(_) => "stop",
+            Event::Complete(_) => "complete",
+        }
+    }
+
+    fn ev_kinds(events: &[Event]) -> Vec<&'static str> {
+        events.iter().map(ev_kind).collect()
+    }
+
+    type EventSink = Arc<Mutex<Vec<Event>>>;
+
+    fn recorder() -> (EventSink, impl Fn(Event) + Send + Sync + 'static) {
+        let events: EventSink = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        (events, move |ev| sink.lock().unwrap().push(ev))
+    }
+
+    struct EchoTool {
+        called: Arc<Mutex<Option<String>>>,
+    }
+
+    impl EchoTool {
+        fn new() -> (Self, Arc<Mutex<Option<String>>>) {
+            let called = Arc::new(Mutex::new(None));
+            (
+                Self {
+                    called: called.clone(),
+                },
+                called,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl Tool for EchoTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "回显文本"
+        }
+        fn parameters(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"]
+            })
+        }
+        async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            *self.called.lock().unwrap() = Some(text.clone());
+            Ok(ToolOutcome::Done(text))
+        }
+    }
+
+    struct FailTool;
+
+    #[async_trait]
+    impl Tool for FailTool {
+        fn name(&self) -> &str {
+            "fail"
+        }
+        fn description(&self) -> &str {
+            "总是失败"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        async fn execute(&self, _cx: &RunCx, _args: Value) -> Result<ToolOutcome, BoxError> {
+            Err("命令退出码 3".into())
+        }
+    }
+
+    struct SuspendTool;
+
+    #[async_trait]
+    impl Tool for SuspendTool {
+        fn name(&self) -> &str {
+            "ask_permission"
+        }
+        fn description(&self) -> &str {
+            "触发安全授权挂起"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object", "properties": {"action": {"type": "string"}}})
+        }
+        async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
+            Ok(ToolOutcome::Suspend(ExternalInputRequest::permission(
+                "ask_permission",
+                args,
+                json!({"scope": "sandbox"}),
+            )))
+        }
+    }
+
+    type BeforeFn = Arc<dyn for<'a> Fn(usize, &BeforeLlm<'a>) -> HookResult + Send + Sync>;
+    type AfterFn = Arc<dyn for<'a> Fn(usize, &AfterLlm<'a>) -> HookResult + Send + Sync>;
+    type AbortFn = Arc<dyn Fn(&RunCx, AbortReason) + Send + Sync>;
+
+    struct FnHook {
+        tag: &'static str,
+        prio: i32,
+        log: Arc<Mutex<Vec<String>>>,
+        before_f: Option<BeforeFn>,
+        after_f: Option<AfterFn>,
+        abort_f: Option<AbortFn>,
+    }
+
+    impl FnHook {
+        fn new(tag: &'static str, prio: i32, log: Arc<Mutex<Vec<String>>>) -> Self {
+            Self {
+                tag,
+                prio,
+                log,
+                before_f: None,
+                after_f: None,
+                abort_f: None,
+            }
+        }
+
+        fn before(
+            mut self,
+            f: impl for<'a> Fn(usize, &BeforeLlm<'a>) -> HookResult + Send + Sync + 'static,
+        ) -> Self {
+            self.before_f = Some(Arc::new(f));
+            self
+        }
+
+        fn after(
+            mut self,
+            f: impl for<'a> Fn(usize, &AfterLlm<'a>) -> HookResult + Send + Sync + 'static,
+        ) -> Self {
+            self.after_f = Some(Arc::new(f));
+            self
+        }
+
+        fn on_abort(mut self, f: impl Fn(&RunCx, AbortReason) + Send + Sync + 'static) -> Self {
+            self.abort_f = Some(Arc::new(f));
+            self
+        }
+    }
+
+    #[async_trait]
+    impl LoopHook for FnHook {
+        fn priority(&self) -> i32 {
+            self.prio
+        }
+
+        async fn before_llm(&self, _cx: &RunCx, input: &BeforeLlm<'_>) -> HookResult {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("before:{}:{}", self.tag, input.iteration));
+            match &self.before_f {
+                Some(f) => f(input.iteration, input),
+                None => HookResult::Continue,
+            }
+        }
+
+        async fn after_llm(&self, _cx: &RunCx, input: &AfterLlm<'_>) -> HookResult {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("after:{}:{}", self.tag, input.iteration));
+            match &self.after_f {
+                Some(f) => f(input.iteration, input),
+                None => HookResult::Continue,
+            }
+        }
+
+        async fn abort(&self, cx: &RunCx, reason: AbortReason) {
+            self.log.lock().unwrap().push(format!("abort:{}", self.tag));
+            if let Some(f) = &self.abort_f {
+                f(cx, reason);
+            }
+        }
+    }
+
+    async fn wait_status(handle: &RunHandle, want: Status) {
+        for _ in 0..500 {
+            if handle.status() == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("等待状态 {want:?} 超时，当前 {:?}", handle.status());
+    }
+
+    fn full_texts(msgs: &[Message]) -> Vec<(Role, String)> {
+        msgs.iter().map(|m| (m.role, m.text())).collect()
+    }
+
+    // ── 事件序列基线（DESIGN.md 5.3）──
+
+    #[tokio::test]
+    async fn golden_tool_loop_event_sequence() {
+        let (echo, called) = EchoTool::new();
+        let mock = MockLlm::new(vec![
+            tool_chunks("call_1", "echo", r#"{"text":"hi"}"#),
+            content_chunks("done"),
+        ]);
+        let (events, sink) = recorder();
+        let out = Agent::ask("hello")
+            .system("sys")
+            .tool(echo)
+            .llm(mock.clone())
+            .max_iterations(3)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+
+        assert_eq!(out.answer(), Some("done"));
+        assert_eq!(out.stop(), StopReason::Finished);
+        assert!(out.suspended().is_none());
+        assert_eq!(*called.lock().unwrap(), Some("hi".to_string()));
+        assert_eq!(mock.call_count(), 2);
+
+        let events = events.lock().unwrap();
+        assert_eq!(
+            ev_kinds(&events),
+            vec![
+                "tool_use_delta",
+                "thinking_done",
+                "token_usage",
+                "stop",
+                "tool_exec_start",
+                "tool_exec_end",
+                "loop_end",
+                "messages_snapshot",
+                "content_delta",
+                "thinking_done",
+                "token_usage",
+                "final_answer",
+                "complete",
+                "stop",
+            ]
+        );
+        assert!(matches!(events[3], Event::Stop(StopReason::ToolLoop)));
+        assert!(matches!(&events[11], Event::FinalAnswer(t) if t == "done"));
+        assert!(matches!(events[13], Event::Stop(StopReason::Finished)));
+        match &events[4] {
+            Event::ToolExecStart { name, call_id, args } => {
+                assert_eq!(name, "echo");
+                assert_eq!(call_id, "call_1");
+                assert_eq!(args, &json!({"text": "hi"}));
+            }
+            other => panic!("意外事件: {other:?}"),
+        }
+        match &events[5] {
+            Event::ToolExecEnd {
+                name,
+                call_id,
+                success,
+                result,
+                error,
+                ..
+            } => {
+                assert_eq!(name, "echo");
+                assert_eq!(call_id, "call_1");
+                assert!(*success);
+                assert_eq!(result, "hi");
+                assert!(error.is_none());
+            }
+            other => panic!("意外事件: {other:?}"),
+        }
+        match &events[7] {
+            Event::MessagesSnapshot(ms) => {
+                assert_eq!(full_texts(ms), vec![
+                    (Role::System, "sys".to_string()),
+                    (Role::User, "hello".to_string()),
+                    (Role::Assistant, String::new()),
+                    (Role::Tool, "hi".to_string()),
+                ]);
+            }
+            other => panic!("意外事件: {other:?}"),
+        }
+        match &events[12] {
+            Event::Complete(ms) => {
+                assert_eq!(ms.len(), 5);
+                assert_eq!(ms, out.messages());
+            }
+            other => panic!("意外事件: {other:?}"),
+        }
+
+        // 请求内容：第 1 轮带工具定义；第 2 轮带 assistant 工具调用与配对 tool 结果
+        let reqs = mock.requests();
+        assert_eq!(reqs[0].messages.len(), 2);
+        assert_eq!(full_texts(&reqs[0].messages), vec![
+            (Role::System, "sys".to_string()),
+            (Role::User, "hello".to_string()),
+        ]);
+        assert_eq!(reqs[0].tools.len(), 1);
+        assert_eq!(reqs[0].tools[0].name, "echo");
+        assert_eq!(reqs[1].messages.len(), 4);
+        assert_eq!(reqs[1].messages[2].role, Role::Assistant);
+        assert_eq!(reqs[1].messages[2].tool_calls.len(), 1);
+        assert_eq!(reqs[1].messages[2].tool_calls[0].id, "call_1");
+        assert_eq!(reqs[1].messages[2].tool_calls[0].name, "echo");
+        assert_eq!(reqs[1].messages[2].tool_calls[0].arguments, r#"{"text":"hi"}"#);
+        assert_eq!(reqs[1].messages[3].role, Role::Tool);
+        assert_eq!(reqs[1].messages[3].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(reqs[1].messages[3].text(), "hi");
+    }
+
+    #[tokio::test]
+    async fn golden_baseline_matches_design_5_3() {
+        let (echo, _) = EchoTool::new();
+        let mock = MockLlm::new(vec![
+            tool_chunks("call_1", "echo", r#"{"text":"hi"}"#),
+            content_chunks("done"),
+        ]);
+        let (events, sink) = recorder();
+        Agent::ask("hello")
+            .tool(echo)
+            .llm(mock)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+        let events = events.lock().unwrap();
+        // 剔除流式增量与 thinking_done，剩余序列与 DESIGN.md 5.3 基线逐项一致
+        let baseline: Vec<&str> = ev_kinds(&events)
+            .into_iter()
+            .filter(|k| {
+                !matches!(
+                    *k,
+                    "thinking_done" | "thinking_delta" | "content_delta" | "tool_use_delta"
+                )
+            })
+            .collect();
+        assert_eq!(
+            baseline,
+            vec![
+                "token_usage",
+                "stop",
+                "tool_exec_start",
+                "tool_exec_end",
+                "loop_end",
+                "messages_snapshot",
+                "token_usage",
+                "final_answer",
+                "complete",
+                "stop",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn golden_streaming_tail_and_accumulation() {
+        let usage = Usage {
+            prompt_tokens: 10,
+            completion_tokens: 2,
+            total_tokens: 12,
+        };
+        let mock = MockLlm::new(vec![vec![
+            Chunk::Content("hel".into()),
+            Chunk::Thinking("think".into()),
+            Chunk::Content("lo".into()),
+            Chunk::Done {
+                finish_reason: "stop".into(),
+                usage: Some(usage),
+            },
+        ]]);
+        let (events, sink) = recorder();
+        let out = Agent::ask("hi")
+            .llm(mock)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+
+        assert_eq!(out.answer(), Some("hello"));
+        assert_eq!(out.usage(), usage);
+        let events = events.lock().unwrap();
+        assert_eq!(
+            ev_kinds(&events),
+            vec![
+                "content_delta",
+                "thinking_delta",
+                "content_delta",
+                "thinking_done",
+                "token_usage",
+                "final_answer",
+                "complete",
+                "stop",
+            ]
+        );
+        match &events[1] {
+            Event::ThinkingDelta(t) => assert_eq!(t, "think"),
+            other => panic!("意外事件: {other:?}"),
+        }
+        match &events[4] {
+            Event::TokenUsage {
+                iteration, usage: u, ..
+            } => {
+                assert_eq!(*iteration, 0);
+                assert_eq!(*u, Some(usage));
+            }
+            other => panic!("意外事件: {other:?}"),
+        }
+        let msgs = out.messages();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].role, Role::Assistant);
+        assert_eq!(msgs[1].text(), "hello");
+        assert_eq!(msgs[1].reasoning.as_deref(), Some("think"));
+    }
+
+    #[tokio::test]
+    async fn tool_call_deltas_merge_by_index() {
+        let mock = MockLlm::new(vec![
+            vec![
+                Chunk::ToolCall(ToolCallDelta {
+                    index: 0,
+                    id: Some("call_a".into()),
+                    name: Some("echo".into()),
+                    arguments: Some(r#"{"text":"#.into()),
+                }),
+                Chunk::ToolCall(ToolCallDelta {
+                    index: 0,
+                    id: None,
+                    name: None,
+                    arguments: Some(r#""a"}"#.into()),
+                }),
+                Chunk::ToolCall(ToolCallDelta {
+                    index: 1,
+                    id: Some("call_b".into()),
+                    name: Some("echo".into()),
+                    arguments: Some(r#"{"text":"b"}"#.into()),
+                }),
+                Chunk::Done {
+                    finish_reason: "tool_calls".into(),
+                    usage: None,
+                },
+            ],
+            content_chunks("done"),
+        ]);
+        let (echo, called) = EchoTool::new();
+        let (events, sink) = recorder();
+        let out = Agent::ask("hi")
+            .tool(echo)
+            .llm(mock.clone())
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out.answer(), Some("done"));
+        assert_eq!(*called.lock().unwrap(), Some("b".to_string()));
+
+        let reqs = mock.requests();
+        let calls = &reqs[1].messages[1].tool_calls;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].arguments, r#"{"text":"a"}"#);
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].arguments, r#"{"text":"b"}"#);
+        assert_eq!(reqs[1].messages[2].tool_call_id.as_deref(), Some("call_a"));
+        assert_eq!(reqs[1].messages[2].text(), "a");
+        assert_eq!(reqs[1].messages[3].tool_call_id.as_deref(), Some("call_b"));
+        assert_eq!(reqs[1].messages[3].text(), "b");
+
+        let events = events.lock().unwrap();
+        let deltas = ev_kinds(&events)
+            .into_iter()
+            .filter(|k| *k == "tool_use_delta")
+            .count();
+        assert_eq!(deltas, 3);
+    }
+
+    // ── 输入构造：system / images / history / resume ──
+
+    #[tokio::test]
+    async fn system_images_and_tool_specs() {
+        let img = std::env::temp_dir().join(format!("rice-test-{}.png", new_run_id()));
+        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0];
+        std::fs::write(&img, &png).unwrap();
+
+        let mock = MockLlm::new(vec![content_chunks("ok")]);
+        let out = Agent::ask("看图说话")
+            .system("你是测试助手")
+            .tool(Bash::new())
+            .image(img.clone())
+            .llm(mock.clone())
+            .model("m")
+            .temperature(0.2)
+            .thinking(false)
+            .run()
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&img);
+
+        assert_eq!(out.answer(), Some("ok"));
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].model, "m");
+        assert_eq!(reqs[0].temperature, 0.2);
+        assert!(!reqs[0].thinking);
+
+        let msgs = &reqs[0].messages;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, Role::System);
+        // 系统提示词只含用户自定义内容，工具清单走 tools 协议字段
+        assert_eq!(msgs[0].text(), "你是测试助手");
+        assert_eq!(msgs[1].role, Role::User);
+        assert_eq!(msgs[1].content.len(), 2);
+        match &msgs[1].content[1] {
+            Part::Image { mime, data } => {
+                assert_eq!(mime, "image/png");
+                assert_eq!(data.as_ref(), base64_encode(&png));
+            }
+            other => panic!("意外内容片段: {other:?}"),
+        }
+        let tools = &reqs[0].tools;
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "bash");
+        assert_eq!(tools[0].description, "在 shell 中执行命令，返回标准输出与标准错误");
+    }
+
+    #[tokio::test]
+    async fn missing_image_file_is_config_error() {
+        let mock = MockLlm::new(vec![content_chunks("never")]);
+        let err = Agent::ask("hi")
+            .image("/nonexistent/rice/not-here.png")
+            .llm(mock.clone())
+            .run()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert_eq!(mock.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn history_is_prepended_before_question() {
+        let mock = MockLlm::new(vec![content_chunks("ok")]);
+        let history = vec![
+            Message::user("上一轮问题"),
+            Message {
+                role: Role::Assistant,
+                content: vec![Part::Text {
+                    text: "上一轮回答".into(),
+                }],
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+        ];
+        Agent::ask("当前问题")
+            .history(history)
+            .llm(mock.clone())
+            .run()
+            .await
+            .unwrap();
+        let reqs = mock.requests();
+        assert_eq!(full_texts(&reqs[0].messages), vec![
+            (Role::User, "上一轮问题".to_string()),
+            (Role::Assistant, "上一轮回答".to_string()),
+            (Role::User, "当前问题".to_string()),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn resume_uses_given_messages_without_question() {
+        let mock = MockLlm::new(vec![content_chunks("继续完成")]);
+        let history = vec![Message::user("hi"), Message::tool("call_1", "已授权")];
+        let out = Agent::resume(history.clone())
+            .llm(mock.clone())
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out.answer(), Some("继续完成"));
+        assert_eq!(mock.requests()[0].messages, history);
+        assert_eq!(out.messages().len(), 3);
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(
+            base64_encode(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']),
+            "iVBORw0KGgo="
+        );
+    }
+
+    #[test]
+    fn parse_args_handles_empty_invalid_and_valid() {
+        assert_eq!(parse_args("").unwrap(), json!({}));
+        assert_eq!(parse_args("   ").unwrap(), json!({}));
+        assert_eq!(parse_args(r#"{"text":"hi"}"#).unwrap(), json!({"text": "hi"}));
+        assert!(parse_args("{bad").is_err());
+    }
+
+    #[test]
+    fn mime_by_ext_maps_known_and_falls_back_to_jpeg() {
+        use std::path::Path;
+        assert_eq!(mime_by_ext(Path::new("a.png")), "image/png");
+        assert_eq!(mime_by_ext(Path::new("a.PNG")), "image/png");
+        assert_eq!(mime_by_ext(Path::new("a.webp")), "image/webp");
+        assert_eq!(mime_by_ext(Path::new("a.gif")), "image/gif");
+        assert_eq!(mime_by_ext(Path::new("a.bmp")), "image/bmp");
+        assert_eq!(mime_by_ext(Path::new("a.jpg")), "image/jpeg");
+        assert_eq!(mime_by_ext(Path::new("a")), "image/jpeg");
+    }
+
+    // ── 工具错误回传 ──
+
+    #[tokio::test]
+    async fn unknown_tool_error_returned_to_model_without_system_prompt() {
+        let (echo, _) = EchoTool::new();
+        let mock = MockLlm::new(vec![
+            tool_chunks("call_1", "ghost", r#"{"text":"hi"}"#),
+            content_chunks("done"),
+        ]);
+        let (events, sink) = recorder();
+        let out = Agent::ask("hi")
+            .tool(echo)
+            .llm(mock.clone())
+            .max_iterations(3)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out.answer(), Some("done"));
+
+        let reqs = mock.requests();
+        assert_eq!(reqs[0].messages.len(), 1);
+        assert_eq!(reqs[0].messages[0].role, Role::User);
+        let tool_msg = reqs[1]
+            .messages
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .expect("应存在 role=tool 的消息");
+        assert!(tool_msg.text().contains("未注册工具"));
+        assert_eq!(tool_msg.text(), r#"工具执行失败: rice: 未注册工具 "ghost""#);
+        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_1"));
+
+        let events = events.lock().unwrap();
+        match &events[5] {
+            Event::ToolExecEnd {
+                success,
+                result,
+                error,
+                ..
+            } => {
+                assert!(!*success);
+                assert!(result.is_empty());
+                assert_eq!(error.as_deref(), Some(r#"rice: 未注册工具 "ghost""#));
+            }
+            other => panic!("意外事件: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_tool_arguments_are_reported_without_calling_tool() {
+        let (echo, called) = EchoTool::new();
+        let mock = MockLlm::new(vec![
+            tool_chunks("call_1", "echo", "{bad"),
+            content_chunks("done"),
+        ]);
+        let (events, sink) = recorder();
+        let out = Agent::ask("hi")
+            .tool(echo)
+            .llm(mock.clone())
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out.answer(), Some("done"));
+        assert!(called.lock().unwrap().is_none());
+
+        let tool_msg = &mock.requests()[1].messages[2];
+        assert_eq!(tool_msg.role, Role::Tool);
+        assert!(tool_msg.text().starts_with("工具执行失败: 参数解析失败: "));
+
+        let events = events.lock().unwrap();
+        match &events[4] {
+            Event::ToolExecStart { args, .. } => assert_eq!(args, &Value::Null),
+            other => panic!("意外事件: {other:?}"),
+        }
+        match &events[5] {
+            Event::ToolExecEnd { success, error, .. } => {
+                assert!(!*success);
+                assert!(error.as_deref().unwrap().starts_with("参数解析失败: "));
+            }
+            other => panic!("意外事件: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_tool_arguments_parse_as_empty_object() {
+        let (echo, called) = EchoTool::new();
+        let mock = MockLlm::new(vec![
+            tool_chunks("call_1", "echo", ""),
+            content_chunks("done"),
+        ]);
+        let out = Agent::ask("hi")
+            .tool(echo)
+            .llm(mock.clone())
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out.answer(), Some("done"));
+        assert_eq!(*called.lock().unwrap(), Some(String::new()));
+        assert_eq!(mock.requests()[1].messages[2].text(), "");
+    }
+
+    #[tokio::test]
+    async fn failing_tool_is_reported_as_tool_message() {
+        let mock = MockLlm::new(vec![
+            tool_chunks("call_1", "fail", "{}"),
+            content_chunks("done"),
+        ]);
+        let (events, sink) = recorder();
+        let out = Agent::ask("hi")
+            .tool(FailTool)
+            .llm(mock.clone())
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out.answer(), Some("done"));
+        let tool_msg = &mock.requests()[1].messages[2];
+        assert_eq!(tool_msg.role, Role::Tool);
+        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(tool_msg.text(), "工具执行失败: 命令退出码 3");
+
+        let events = events.lock().unwrap();
+        match &events[5] {
+            Event::ToolExecEnd {
+                success,
+                result,
+                error,
+                ..
+            } => {
+                assert!(!*success);
+                assert!(result.is_empty());
+                assert_eq!(error.as_deref(), Some("命令退出码 3"));
+            }
+            other => panic!("意外事件: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_specs_are_sorted_by_name() {
+        let (echo, _) = EchoTool::new();
+        let mock = MockLlm::new(vec![content_chunks("ok")]);
+        Agent::ask("hi")
+            .tool(echo)
+            .tool(Bash::new())
+            .llm(mock.clone())
+            .run()
+            .await
+            .unwrap();
+        let names: Vec<String> = mock.requests()[0].tools.iter().map(|t| t.name.clone()).collect();
+        assert_eq!(names, vec!["bash", "echo"]);
+    }
+
+    #[tokio::test]
+    async fn usage_accumulates_across_rounds() {
+        let u1 = Usage {
+            prompt_tokens: 5,
+            completion_tokens: 1,
+            total_tokens: 6,
+        };
+        let u2 = Usage {
+            prompt_tokens: 7,
+            completion_tokens: 2,
+            total_tokens: 9,
+        };
+        let (echo, _) = EchoTool::new();
+        let mock = MockLlm::new(vec![
+            vec![
+                Chunk::ToolCall(ToolCallDelta {
+                    index: 0,
+                    id: Some("c1".into()),
+                    name: Some("echo".into()),
+                    arguments: Some(r#"{"text":"x"}"#.into()),
+                }),
+                Chunk::Done {
+                    finish_reason: "tool_calls".into(),
+                    usage: Some(u1),
+                },
+            ],
+            vec![
+                Chunk::Content("ok".into()),
+                Chunk::Done {
+                    finish_reason: "stop".into(),
+                    usage: Some(u2),
+                },
+            ],
+        ]);
+        let (events, sink) = recorder();
+        let out = Agent::ask("hi")
+            .tool(echo)
+            .llm(mock)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(
+            out.usage(),
+            Usage {
+                prompt_tokens: 12,
+                completion_tokens: 3,
+                total_tokens: 15
+            }
+        );
+        let events = events.lock().unwrap();
+        let mut iter_usages = Vec::new();
+        for ev in events.iter() {
+            if let Event::TokenUsage {
+                iteration, usage, ..
+            } = ev
+            {
+                iter_usages.push((*iteration, *usage));
+            }
+        }
+        assert_eq!(iter_usages, vec![(0, Some(u1)), (1, Some(u2))]);
+    }
+
+    // ── 钩子 ──
+
+    #[tokio::test]
+    async fn hooks_run_by_priority_and_abort_returns_aborted() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let reasons: Arc<Mutex<Vec<AbortReason>>> = Arc::new(Mutex::new(Vec::new()));
+        let r2 = reasons.clone();
+        let hook_a = FnHook::new("A", 10, log.clone())
+            .after(|_, _| HookResult::Abort("用户中止".into()));
+        let hook_b = FnHook::new("B", 5, log.clone());
+        let hook_c = FnHook::new("C", 100, log.clone())
+            .on_abort(move |_, reason| r2.lock().unwrap().push(reason));
+        let mock = MockLlm::new(vec![content_chunks("好的")]);
+        let (events, sink) = recorder();
+        let out = Agent::ask("hi")
+            .llm(mock.clone())
+            .hook(hook_a)
+            .hook(hook_b)
+            .hook(hook_c)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+
+        assert!(matches!(&out, Outcome::Aborted { reason, .. } if reason == "用户中止"));
+        assert_eq!(out.stop(), StopReason::Finished);
+        assert!(out.answer().is_none());
+        assert_eq!(full_texts(out.messages()), vec![
+            (Role::User, "hi".to_string()),
+            (Role::Assistant, "好的".to_string()),
+        ]);
+
+        let log = log.lock().unwrap();
+        let before: Vec<&String> = log.iter().filter(|s| s.starts_with("before:")).collect();
+        assert_eq!(
+            before.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            vec!["before:B:0", "before:A:0", "before:C:0"]
+        );
+        // AfterLLM 按同优先级顺序执行，A 中止后 C 不再执行
+        let after: Vec<&String> = log.iter().filter(|s| s.starts_with("after:")).collect();
+        assert_eq!(
+            after.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            vec!["after:B:0", "after:A:0"]
+        );
+        // Abort 钩子 LIFO：C(100) → A(10) → B(5)
+        let aborts: Vec<&String> = log.iter().filter(|s| s.starts_with("abort:")).collect();
+        assert_eq!(
+            aborts.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            vec!["abort:C", "abort:A", "abort:B"]
+        );
+        assert_eq!(*reasons.lock().unwrap(), vec![AbortReason::HookAbort("用户中止".into())]);
+
+        let events = events.lock().unwrap();
+        assert_eq!(
+            ev_kinds(&events),
+            vec![
+                "content_delta",
+                "thinking_done",
+                "token_usage",
+                "complete",
+                "stop"
+            ]
+        );
+        assert!(matches!(events[4], Event::Stop(StopReason::Finished)));
+    }
+
+    #[tokio::test]
+    async fn hook_abort_before_llm_skips_model_call() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let hook = FnHook::new("H", 0, log).before(|_, _| HookResult::Abort("前置中止".into()));
+        let mock = MockLlm::new(vec![content_chunks("never")]);
+        let (events, sink) = recorder();
+        let out = Agent::ask("hi")
+            .llm(mock.clone())
+            .hook(hook)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+        assert!(matches!(&out, Outcome::Aborted { reason, .. } if reason == "前置中止"));
+        assert_eq!(mock.call_count(), 0);
+        assert_eq!(out.messages().len(), 1);
+        let events = events.lock().unwrap();
+        assert_eq!(ev_kinds(&events), vec!["complete", "stop"]);
+        assert!(matches!(events[1], Event::Stop(StopReason::Finished)));
+    }
+
+    #[tokio::test]
+    async fn hook_append_messages_are_visible_to_round_and_tools() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let before_hook = FnHook::new("B", 0, log.clone()).before(|iter, _| {
+            if iter == 0 {
+                HookResult::Append(vec![Message::user("附加提示")])
+            } else {
+                HookResult::Continue
+            }
+        });
+        let after_hook = FnHook::new("A", 0, log.clone()).after(|iter, _| {
+            if iter == 0 {
+                HookResult::Append(vec![Message::user("轮后附加")])
+            } else {
+                HookResult::Continue
+            }
+        });
+        let (echo, _) = EchoTool::new();
+        let mock = MockLlm::new(vec![
+            tool_chunks("call_1", "echo", r#"{"text":"hi"}"#),
+            content_chunks("done"),
+        ]);
+        let out = Agent::ask("hi")
+            .tool(echo)
+            .hook(before_hook)
+            .hook(after_hook)
+            .llm(mock.clone())
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out.answer(), Some("done"));
+
+        let reqs = mock.requests();
+        assert_eq!(full_texts(&reqs[0].messages), vec![
+            (Role::User, "hi".to_string()),
+            (Role::User, "附加提示".to_string()),
+        ]);
+        let roles: Vec<Role> = reqs[1].messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::User,
+                Role::User,
+                Role::Assistant,
+                Role::User,
+                Role::Tool
+            ]
+        );
+        assert_eq!(reqs[1].messages[3].text(), "轮后附加");
+        assert_eq!(reqs[1].messages[4].text(), "hi");
+        assert_eq!(out.messages().len(), 6);
+
+        // 同优先级稳定排序：注册顺序 B 先于 A
+        let log = log.lock().unwrap();
+        assert_eq!(log[0], "before:B:0");
+        assert_eq!(log[1], "before:A:0");
+    }
+
+    #[tokio::test]
+    async fn hook_fail_terminates_with_hook_failed() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let reasons: Arc<Mutex<Vec<AbortReason>>> = Arc::new(Mutex::new(Vec::new()));
+        let r2 = reasons.clone();
+        let failing = FnHook::new("F", 0, log.clone())
+            .before(|_, _| HookResult::Fail("钩子炸了".into()));
+        let observer = FnHook::new("O", 1, log.clone())
+            .on_abort(move |_, reason| r2.lock().unwrap().push(reason));
+        let mock = MockLlm::new(vec![content_chunks("never")]);
+        let (events, sink) = recorder();
+        let err = Agent::ask("hi")
+            .llm(mock.clone())
+            .hook(failing)
+            .hook(observer)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(&err, Error::HookFailed(msg) if msg == "钩子炸了"));
+        assert_eq!(err.to_string(), "钩子执行失败: 钩子炸了");
+        assert_eq!(mock.call_count(), 0);
+        {
+            let reasons = reasons.lock().unwrap();
+            assert_eq!(reasons.len(), 1);
+            assert!(matches!(&reasons[0], AbortReason::Error(msg) if msg == "钩子执行失败: 钩子炸了"));
+        }
+        let events = events.lock().unwrap();
+        assert_eq!(ev_kinds(&events), vec!["complete", "stop"]);
+        assert!(matches!(events[1], Event::Stop(StopReason::Error)));
+        let log = log.lock().unwrap();
+        assert_eq!(
+            *log,
+            vec![
+                "before:F:0".to_string(),
+                "abort:O".to_string(),
+                "abort:F".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_after_llm_sees_content_reasoning_and_tool_calls() {
+        struct Probe(Arc<Mutex<Vec<String>>>);
+        #[async_trait]
+        impl LoopHook for Probe {
+            async fn after_llm(&self, _cx: &RunCx, input: &AfterLlm<'_>) -> HookResult {
+                self.0.lock().unwrap().push(format!(
+                    "{}|{}|{}|{}",
+                    input.iteration,
+                    input.content,
+                    input.reasoning,
+                    input.finish_reason
+                ));
+                if input.iteration == 0 {
+                    assert_eq!(input.tool_calls.len(), 1);
+                    assert_eq!(input.tool_calls[0].name, "echo");
+                } else {
+                    assert!(input.tool_calls.is_empty());
+                }
+                HookResult::Continue
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (echo, _) = EchoTool::new();
+        let mock = MockLlm::new(vec![
+            vec![
+                Chunk::Thinking("想".into()),
+                Chunk::ToolCall(ToolCallDelta {
+                    index: 0,
+                    id: Some("c1".into()),
+                    name: Some("echo".into()),
+                    arguments: Some(r#"{"text":"hi"}"#.into()),
+                }),
+                Chunk::Done {
+                    finish_reason: "tool_calls".into(),
+                    usage: None,
+                },
+            ],
+            content_chunks("done"),
+        ]);
+        Agent::ask("hi")
+            .tool(echo)
+            .hook(Probe(seen.clone()))
+            .llm(mock)
+            .run()
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0], "0||想|tool_calls");
+        assert_eq!(seen[1], "1|done||stop");
+    }
+
+    // ── 挂起与恢复 ──
+
+    #[tokio::test]
+    async fn suspend_sequence_and_resume() {
+        let mock = MockLlm::new(vec![tool_chunks(
+            "call-123",
+            "ask_permission",
+            r#"{"action":"run"}"#,
+        )]);
+        let (events, sink) = recorder();
+        let out = Agent::ask("允许这个命令吗？")
+            .tool(SuspendTool)
+            .llm(mock.clone())
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+
+        assert_eq!(out.answer(), None);
+        assert_eq!(out.stop(), StopReason::Suspended);
+        let req = out.suspended().expect("应携带挂起请求");
+        assert_eq!(req.kind, KIND_PERMISSION);
+        assert_eq!(req.tool_name, "ask_permission");
+        assert_eq!(req.tool_call_id, "call-123");
+        assert_eq!(req.arguments, json!({"action": "run"}));
+        assert_eq!(req.details, json!({"scope": "sandbox"}));
+        assert_eq!(mock.call_count(), 1);
+        assert_eq!(out.messages().len(), 2);
+
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(
+                ev_kinds(&events),
+                vec![
+                    "tool_use_delta",
+                    "thinking_done",
+                    "token_usage",
+                    "stop",
+                    "tool_exec_start",
+                    "messages_snapshot",
+                    "suspend",
+                    "complete",
+                    "stop",
+                ]
+            );
+            assert!(matches!(events[3], Event::Stop(StopReason::ToolLoop)));
+            assert!(matches!(events[8], Event::Stop(StopReason::Suspended)));
+            match &events[6] {
+                Event::Suspend(r) => assert_eq!(r.tool_call_id, "call-123"),
+                other => panic!("意外事件: {other:?}"),
+            }
+        }
+
+        // 恢复：补入 tool 消息后以 resume 续跑
+        let mut history: Vec<Message> = out.messages().to_vec();
+        history.push(Message::tool("call-123", "已授权"));
+        let mock2 = MockLlm::new(vec![content_chunks("done")]);
+        let out2 = Agent::resume(history)
+            .llm(mock2.clone())
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out2.answer(), Some("done"));
+        let msgs = &mock2.requests()[0].messages;
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[2].role, Role::Tool);
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call-123"));
+        assert_eq!(msgs[2].text(), "已授权");
+    }
+
+    // ── 终局：轮数耗尽 / 取消 / 模型错误 ──
+
+    #[tokio::test]
+    async fn max_iterations_exhausted() {
+        let (echo, _) = EchoTool::new();
+        let reasons: Arc<Mutex<Vec<AbortReason>>> = Arc::new(Mutex::new(Vec::new()));
+        let r2 = reasons.clone();
+        let hook = FnHook::new("H", 0, Arc::new(Mutex::new(Vec::new())))
+            .on_abort(move |_, reason| r2.lock().unwrap().push(reason));
+        let mock = MockLlm::new(vec![
+            tool_chunks("c1", "echo", r#"{"text":"a"}"#),
+            tool_chunks("c2", "echo", r#"{"text":"b"}"#),
+            content_chunks("never"),
+        ]);
+        let (events, sink) = recorder();
+        let err = Agent::ask("hi")
+            .tool(echo)
+            .hook(hook)
+            .llm(mock.clone())
+            .max_iterations(2)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::MaxIterations));
+        assert_eq!(err.to_string(), "达到最大思考轮数，仍未得到最终答案");
+        assert_eq!(mock.call_count(), 2);
+        assert_eq!(*reasons.lock().unwrap(), vec![AbortReason::MaxIterations]);
+        let events = events.lock().unwrap();
+        let kinds = ev_kinds(&events);
+        assert_eq!(kinds[kinds.len() - 2..], ["complete", "stop"]);
+        assert!(matches!(events[events.len() - 1], Event::Stop(StopReason::MaxIterations)));
+        assert!(!kinds.contains(&"final_answer"));
+    }
+
+    #[tokio::test]
+    async fn cancel_before_run_returns_cancelled_without_calling_llm() {
+        let mock = MockLlm::new(vec![content_chunks("never")]);
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let (events, sink) = recorder();
+        let err = Agent::ask("hi")
+            .llm(mock.clone())
+            .cancel(cancel)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        assert_eq!(err.to_string(), "运行已取消");
+        assert_eq!(mock.call_count(), 0);
+        let events = events.lock().unwrap();
+        assert_eq!(ev_kinds(&events), vec!["complete", "stop"]);
+        assert!(matches!(events[1], Event::Stop(StopReason::Error)));
+    }
+
+    #[tokio::test]
+    async fn cancel_during_stream_returns_cancelled() {
+        let llm = PendingLlm::new();
+        let started = llm.started.clone();
+        let cancel = Cancel::new();
+        let c2 = cancel.clone();
+        let reasons: Arc<Mutex<Vec<AbortReason>>> = Arc::new(Mutex::new(Vec::new()));
+        let r2 = reasons.clone();
+        let hook = FnHook::new("H", 0, Arc::new(Mutex::new(Vec::new())))
+            .on_abort(move |_, reason| r2.lock().unwrap().push(reason));
+        let task = tokio::spawn(async move {
+            Agent::ask("hi")
+                .llm(llm)
+                .cancel(c2)
+                .hook(hook)
+                .run()
+                .await
+        });
+        started.notified().await;
+        cancel.cancel();
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        let reasons = reasons.lock().unwrap();
+        assert_eq!(reasons.len(), 1);
+        assert!(matches!(&reasons[0], AbortReason::Error(_)));
+    }
+
+    #[tokio::test]
+    async fn llm_stream_item_error_is_propagated() {
+        let mock = MockLlm::from_results(vec![vec![Err(LlmError::Protocol("流内错误".into()))]]);
+        let (events, sink) = recorder();
+        let err = Agent::ask("hi")
+            .llm(mock)
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, Error::Llm(LlmError::Protocol(msg)) if msg == "流内错误"));
+        let events = events.lock().unwrap();
+        assert_eq!(ev_kinds(&events), vec!["complete", "stop"]);
+        assert!(matches!(events[1], Event::Stop(StopReason::Error)));
+    }
+
+    #[tokio::test]
+    async fn llm_stream_creation_error_is_propagated() {
+        // 脚本耗尽 → MockLlm::stream 直接返回错误
+        let mock = MockLlm::new(vec![]);
+        let err = Agent::ask("hi").llm(mock).run().await.unwrap_err();
+        assert!(matches!(&err, Error::Llm(LlmError::Protocol(_))));
+    }
+
+    // ── 控制平面（Registry）──
+
+    #[tokio::test]
+    async fn registry_suspend_then_resume_full_transition() {
+        let reg = Registry::new();
+        let mock1 = MockLlm::new(vec![tool_chunks(
+            "call-1",
+            "ask_permission",
+            r#"{"action":"run"}"#,
+        )]);
+        let out = Agent::ask("允许这个命令吗？")
+            .tool(SuspendTool)
+            .llm(mock1)
+            .registry(reg.clone())
+            .run_id("rt-full-1")
+            .run()
+            .await
+            .unwrap();
+        assert!(matches!(&out, Outcome::Suspended { .. }));
+        assert_eq!(out.stop(), StopReason::Suspended);
+
+        let h1 = reg.get("rt-full-1").expect("实例应已登记");
+        assert_eq!(h1.status(), Status::Completed);
+        assert!(h1.started_at().is_some());
+        assert!(h1.ended_at().is_some());
+        h1.done().await;
+
+        let mut history: Vec<Message> = out.messages().to_vec();
+        assert_eq!(history.len(), 2);
+        history.push(Message::tool("call-1", "已授权"));
+
+        let reg2 = reg.clone();
+        let mock2 = MockLlm::new(vec![content_chunks("done")]).on_call(move |_, _| {
+            let status = reg2.get("rt-full-2").map(|h| h.status());
+            assert_eq!(status, Some(Status::Running));
+        });
+        let out2 = Agent::resume(history)
+            .llm(mock2.clone())
+            .registry(reg.clone())
+            .run_id("rt-full-2")
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out2.answer(), Some("done"));
+        let msgs = &mock2.requests()[0].messages;
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[2].role, Role::Tool);
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(msgs[2].text(), "已授权");
+
+        let h2 = reg.get("rt-full-2").expect("恢复运行应生成新实例");
+        assert_eq!(h2.status(), Status::Completed);
+        h2.done().await;
+    }
+
+    #[tokio::test]
+    async fn registry_cancel_mid_run() {
+        let reg = Registry::new();
+        let handle = reg.register("rt-cancel").unwrap();
+        assert_eq!(handle.status(), Status::Pending);
+
+        let llm = PendingLlm::new();
+        let started = llm.started.clone();
+        let (events, sink) = recorder();
+        let task = tokio::spawn({
+            let reg = reg.clone();
+            async move {
+                Agent::ask("hi")
+                    .llm(llm)
+                    .registry(reg)
+                    .run_id("rt-cancel")
+                    .on_event(sink)
+                    .run()
+                    .await
+            }
+        });
+        wait_status(&handle, Status::Running).await;
+        started.notified().await;
+        handle.cancel();
+
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        assert_eq!(handle.status(), Status::Cancelled);
+        assert!(handle.ended_at().is_some());
+        handle.done().await;
+        // 重复取消幂等
+        handle.cancel();
+        handle.cancel();
+        assert_eq!(handle.status(), Status::Cancelled);
+        let events = events.lock().unwrap();
+        assert!(matches!(events.last(), Some(Event::Stop(StopReason::Error))));
+    }
+
+    #[tokio::test]
+    async fn registry_pending_takeover_and_fail() {
+        let reg = Registry::new();
+        let h = reg.register("rt-pending").unwrap();
+        assert_eq!(h.status(), Status::Pending);
+        reg.fail("rt-pending", "构造子 Agent 失败");
+        assert_eq!(h.status(), Status::Failed);
+        assert!(h.ended_at().is_some());
+        assert_eq!(h.reason(), Some("构造子 Agent 失败"));
+        h.done().await;
+
+        // fail 仅对 Pending 生效
+        let h2 = reg.register("rt-done").unwrap();
+        let mock = MockLlm::new(vec![content_chunks("done")]);
+        Agent::ask("hi")
+            .llm(mock)
+            .registry(reg.clone())
+            .run_id("rt-done")
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(h2.status(), Status::Completed);
+        reg.fail("rt-done", "迟到的失败");
+        assert_eq!(h2.status(), Status::Completed);
+        assert_eq!(h2.reason(), None);
+
+        // complete 仅对 Pending 生效并写入结果
+        let h3 = reg.register("rt-complete").unwrap();
+        reg.complete("rt-complete", "宿主直结结果");
+        assert_eq!(h3.status(), Status::Completed);
+        assert_eq!(h3.result(), Some("宿主直结结果"));
+        reg.complete("rt-complete", "二次覆盖无效");
+        assert_eq!(h3.result(), Some("宿主直结结果"));
+        h3.done().await;
+
+        // 宿主已结算的实例，内核接管报错
+        let h4 = reg.register("rt-pre-failed").unwrap();
+        reg.fail("rt-pre-failed", "启动前失败");
+        let mock = MockLlm::new(vec![content_chunks("never")]);
+        let err = Agent::ask("hi")
+            .llm(mock)
+            .registry(reg.clone())
+            .run_id("rt-pre-failed")
+            .run()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::State(_)));
+        assert_eq!(h4.status(), Status::Failed);
+    }
+
+    #[tokio::test]
+    async fn registry_auto_create_and_reregister() {
+        let reg = Registry::new();
+        let mock = MockLlm::new(vec![content_chunks("done")]);
+        let out = Agent::ask("hi")
+            .llm(mock)
+            .registry(reg.clone())
+            .run_id("rt-auto")
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out.run_id().as_str(), "rt-auto");
+        let h = reg.get("rt-auto").expect("未预登记应被内核自动新建");
+        assert_eq!(h.status(), Status::Completed);
+        assert!(matches!(reg.register("rt-auto"), Err(Error::State(_))));
+
+        // 同 ID 运行中并发接管报错
+        let h_busy = reg.register("rt-busy").unwrap();
+        let llm = PendingLlm::new();
+        let task = tokio::spawn({
+            let reg = reg.clone();
+            async move {
+                Agent::ask("hi")
+                    .llm(llm)
+                    .registry(reg)
+                    .run_id("rt-busy")
+                    .run()
+                    .await
+            }
+        });
+        wait_status(&h_busy, Status::Running).await;
+        let mock2 = MockLlm::new(vec![content_chunks("never")]);
+        let err = Agent::ask("hi")
+            .llm(mock2)
+            .registry(reg.clone())
+            .run_id("rt-busy")
+            .run()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::State(_)));
+        h_busy.cancel();
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn registry_concurrent_access_is_safe() {
+        let reg = Registry::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let reg = reg.clone();
+            let stop = stop.clone();
+            readers.push(tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = reg.list();
+                    if let Some(h) = reg.get("rt-race-0") {
+                        let _ = h.status();
+                        let _ = h.started_at();
+                        let _ = h.ended_at();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+        for i in 0..3 {
+            let mock = MockLlm::new(vec![content_chunks("done")]);
+            Agent::ask("hi")
+                .llm(mock)
+                .registry(reg.clone())
+                .run_id(format!("rt-race-{i}"))
+                .run()
+                .await
+                .unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_retains_terminal_and_unregister_removes() {
+        let reg = Registry::new();
+        let mock = MockLlm::new(vec![content_chunks("done")]);
+        Agent::ask("hi")
+            .llm(mock)
+            .registry(reg.clone())
+            .run_id("rt-retain")
+            .run()
+            .await
+            .unwrap();
+        let h = reg.get("rt-retain").expect("终态条目应保留");
+        assert_eq!(h.status(), Status::Completed);
+        assert_eq!(reg.list().len(), 1);
+        reg.unregister("rt-retain");
+        assert!(reg.get("rt-retain").is_none());
+        assert!(reg.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_cancel_token_settles_cancelled() {
+        let reg = Registry::new();
+        let handle = reg.register("rt-external").unwrap();
+        let cancel = Cancel::new();
+        let llm = PendingLlm::new();
+        let started = llm.started.clone();
+        let task = tokio::spawn({
+            let reg = reg.clone();
+            let cancel = cancel.clone();
+            async move {
+                Agent::ask("hi")
+                    .llm(llm)
+                    .cancel(cancel)
+                    .registry(reg)
+                    .run_id("rt-external")
+                    .run()
+                    .await
+            }
+        });
+        wait_status(&handle, Status::Running).await;
+        started.notified().await;
+        cancel.cancel();
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        assert_eq!(handle.status(), Status::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn fail_reason_visible_and_pending_cancel_maps_to_failed() {
+        let reg = Registry::new();
+        reg.register("rt-fail-r").unwrap();
+        reg.fail("rt-fail-r", "构造子 Agent 失败");
+        let h = reg.get("rt-fail-r").unwrap();
+        assert_eq!(h.status(), Status::Failed);
+        assert_eq!(h.reason(), Some("构造子 Agent 失败"));
+
+        let hc = reg.register("rt-cancel-r").unwrap();
+        hc.cancel();
+        let h2 = reg.get("rt-cancel-r").unwrap();
+        assert_eq!(h2.status(), Status::Failed);
+        assert_eq!(h2.reason(), Some("cancelled"));
+
+        let mock = MockLlm::new(vec![content_chunks("done")]);
+        Agent::ask("hi")
+            .llm(mock)
+            .registry(reg.clone())
+            .run_id("rt-no-reason")
+            .run()
+            .await
+            .unwrap();
+        let h3 = reg.get("rt-no-reason").unwrap();
+        assert_eq!(h3.reason(), None);
+        assert_eq!(h3.result(), None);
+    }
+
+    #[tokio::test]
+    async fn run_id_explicit_and_auto_generated() {
+        let reg = Registry::new();
+        let mock = MockLlm::new(vec![content_chunks("done")]);
+        let out = Agent::ask("hi")
+            .llm(mock)
+            .registry(reg.clone())
+            .run_id("rt-accessor-1")
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out.run_id().as_str(), "rt-accessor-1");
+        assert!(reg.get("rt-accessor-1").is_some());
+
+        let mock = MockLlm::new(vec![content_chunks("done")]);
+        let out = Agent::ask("hi")
+            .llm(mock)
+            .registry(reg.clone())
+            .run()
+            .await
+            .unwrap();
+        let id = out.run_id().as_str();
+        assert_eq!(id.len(), 19);
+        assert!(id.starts_with("rt-"));
+        assert!(id[3..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(reg.get(id).is_some());
+    }
+
+    #[tokio::test]
+    async fn task_id_defaults_to_run_id() {
+        let reg = Registry::new();
+        let mock = MockLlm::new(vec![content_chunks("done")]);
+        Agent::ask("hi")
+            .llm(mock)
+            .registry(reg.clone())
+            .run_id("rt-task-default")
+            .run()
+            .await
+            .unwrap();
+        let h = reg.get("rt-task-default").unwrap();
+        assert_eq!(h.task_id(), "rt-task-default");
+        let got = reg.by_task("rt-task-default").expect("按退化 TaskID 应能定位");
+        assert_eq!(got.id(), "rt-task-default");
+    }
+
+    #[tokio::test]
+    async fn by_task_prefers_active_then_latest_ended() {
+        let reg = Registry::new();
+        let mock = MockLlm::new(vec![content_chunks("done")]);
+        Agent::ask("hi")
+            .llm(mock)
+            .registry(reg.clone())
+            .run_id("rt-task-a-1")
+            .task_id("task-a")
+            .run()
+            .await
+            .unwrap();
+
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let llm = GateLlm {
+            gate: gate.clone(),
+            started: Arc::new(tokio::sync::Notify::new()),
+            text: "resumed",
+        };
+        let started = llm.started.clone();
+        let task = tokio::spawn({
+            let reg = reg.clone();
+            async move {
+                Agent::ask("继续")
+                    .llm(llm)
+                    .registry(reg)
+                    .run_id("rt-task-a-2")
+                    .task_id("task-a")
+                    .run()
+                    .await
+            }
+        });
+        started.notified().await;
+        wait_status(&reg.get("rt-task-a-2").unwrap(), Status::Running).await;
+        let active = reg.by_task("task-a").expect("应定位到进行中的第二轮");
+        assert_eq!(active.id(), "rt-task-a-2");
+
+        gate.add_permits(1);
+        let out = task.await.unwrap().unwrap();
+        assert_eq!(out.answer(), Some("resumed"));
+        let latest = reg.by_task("task-a").expect("全部终态应返回最近结束的一轮");
+        assert_eq!(latest.id(), "rt-task-a-2");
+        assert_eq!(latest.task_id(), "task-a");
+        assert_eq!(latest.status(), Status::Completed);
+    }
+
+    // ── 嵌套派发（SubAgent 工具 × 控制平面）──
+
+    #[derive(Clone)]
+    struct NestedStub {
+        reg: Registry,
+        seq: Arc<Mutex<usize>>,
+        final_states: Arc<Mutex<HashMap<String, Status>>>,
+    }
+
+    #[async_trait]
+    impl SubAgentDispatcher for NestedStub {
+        async fn submit(
+            &self,
+            _cx: &RunCx,
+            req: SubAgentRequest,
+        ) -> Result<SubAgentReceipt, BoxError> {
+            let id = {
+                let mut seq = self.seq.lock().unwrap();
+                *seq += 1;
+                format!("child-{}", *seq)
+            };
+            self.reg.register(&id)?;
+
+            let rounds = if req.task == "leaf-task" {
+                vec![content_chunks("leaf done")]
+            } else {
+                vec![
+                    tool_chunks(
+                        &format!("call-{id}"),
+                        SUBAGENT_TOOL_NAME,
+                        r#"{"agent_name":"leaf","task":"leaf-task"}"#,
+                    ),
+                    content_chunks("child done"),
+                ]
+            };
+            let llm = MockLlm::new(rounds);
+            let child = Agent::ask(req.task.clone())
+                .llm(llm)
+                .registry(self.reg.clone())
+                .run_id(id.clone())
+                .tool(SubAgent::new(self.clone()));
+            let reg = self.reg.clone();
+            let states = self.final_states.clone();
+            let spawn_id = id.clone();
+            tokio::spawn(async move {
+                let _ = child.run().await;
+                if let Some(h) = reg.get(&spawn_id) {
+                    states.lock().unwrap().insert(spawn_id.clone(), h.status());
+                }
+                reg.unregister(&spawn_id);
+            });
+
+            Ok(SubAgentReceipt::accepted(&id, "", ""))
+        }
+    }
+
+    async fn wait_nested(stub: &NestedStub, n: usize) {
+        for _ in 0..1000 {
+            if stub.final_states.lock().unwrap().len() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "等待 {n} 个子任务收尾超时，当前 {}",
+            stub.final_states.lock().unwrap().len()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn subagent_nested_dispatch() {
+        let reg = Registry::new();
+        let stub = NestedStub {
+            reg: reg.clone(),
+            seq: Arc::new(Mutex::new(0)),
+            final_states: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let mock = MockLlm::new(vec![
+            tool_chunks(
+                "call-parent",
+                SUBAGENT_TOOL_NAME,
+                r#"{"agent_name":"worker","task":"level2"}"#,
+            ),
+            content_chunks("parent done"),
+        ]);
+        let out = Agent::ask("派发子任务")
+            .llm(mock)
+            .registry(reg.clone())
+            .run_id("parent")
+            .tool(SubAgent::new(stub.clone()))
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(out.answer(), Some("parent done"));
+
+        wait_nested(&stub, 2).await;
+        {
+            let states = stub.final_states.lock().unwrap();
+            assert_eq!(states.len(), 2);
+            for (id, status) in states.iter() {
+                assert_eq!(*status, Status::Completed, "实例 {id} 应正常完成");
+            }
+        }
+        assert!(reg.get("child-1").is_none(), "child-1 收尾后应已移除");
+        assert!(reg.get("child-2").is_none(), "child-2 收尾后应已移除");
+        let parent = reg.get("parent").expect("父条目应保留");
+        assert_eq!(parent.status(), Status::Completed);
+    }
+
+    #[tokio::test]
+    async fn cancel_between_tools_stops_before_next_tool() {
+        struct CancelTool {
+            cancel: Cancel,
+        }
+        #[async_trait]
+        impl Tool for CancelTool {
+            fn name(&self) -> &str {
+                "cancel_me"
+            }
+            fn description(&self) -> &str {
+                "取消本次运行"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            async fn execute(&self, _cx: &RunCx, _args: Value) -> Result<ToolOutcome, BoxError> {
+                self.cancel.cancel();
+                Ok(ToolOutcome::Done("cancelled".into()))
+            }
+        }
+
+        struct CountTool {
+            calls: Arc<Mutex<usize>>,
+        }
+        #[async_trait]
+        impl Tool for CountTool {
+            fn name(&self) -> &str {
+                "count"
+            }
+            fn description(&self) -> &str {
+                "记录调用次数"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            async fn execute(&self, _cx: &RunCx, _args: Value) -> Result<ToolOutcome, BoxError> {
+                *self.calls.lock().unwrap() += 1;
+                Ok(ToolOutcome::Done("counted".into()))
+            }
+        }
+
+        let cancel = Cancel::new();
+        let calls = Arc::new(Mutex::new(0));
+        let chunks = vec![
+            Chunk::ToolCall(ToolCallDelta {
+                index: 0,
+                id: Some("c1".into()),
+                name: Some("cancel_me".into()),
+                arguments: Some("{}".into()),
+            }),
+            Chunk::ToolCall(ToolCallDelta {
+                index: 1,
+                id: Some("c2".into()),
+                name: Some("count".into()),
+                arguments: Some("{}".into()),
+            }),
+            Chunk::Done {
+                finish_reason: "tool_calls".into(),
+                usage: None,
+            },
+        ];
+        let err = Agent::ask("hi")
+            .tool(CancelTool {
+                cancel: cancel.clone(),
+            })
+            .tool(CountTool {
+                calls: calls.clone(),
+            })
+            .llm(MockLlm::new(vec![chunks]))
+            .cancel(cancel)
+            .run()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        assert_eq!(*calls.lock().unwrap(), 0, "取消后不得再执行后续工具");
+    }
+}

@@ -1,0 +1,22 @@
+# ── 构建产物 ──
+/target
+/examples/browser/target
+/examples/browser/pkg
+# examples/browser 是独立演示 crate，其 lock 不代表本库的依赖解析
+/examples/browser/Cargo.lock
+
+# 说明：根目录 Cargo.lock 有意入库——本 crate 同时提供二进制，需要可复现构建。
+
+# ── Rust 临时文件与性能数据 ──
+**/*.rs.bk
+*.profraw
+*.profdata
+perf.data
+perf.data.*
+
+# ── 编辑器与系统 ──
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

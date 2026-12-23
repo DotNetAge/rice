@@ -1,0 +1,78 @@
+# rice AGENTS
+
+适用对象：在本仓库读写代码、文档、技能的 LLM。每条规则每次改动都生效，无例外。
+事实来源优先级：`src/` > `DESIGN.md` > 指南 / 技能。引用默认值、文案、事件顺序前先读 `src/`；无据推断必须标注「猜测」。
+
+## 1. 上下文不可变（最高优先级）
+
+- NEVER 改写、删除、重排、合并、去重任何已有 `Message`（库内与宿主侧）。
+- 唯一允许的上下文变更：尾部追加（`HookResult::Append`、宿主补 `Message::tool`）。
+- 挂起恢复 MUST 补 `Message::tool(&request.tool_call_id, ...)`；内核不重跑挂起工具。
+
+## 2. 设计红线
+
+- 功能范围与公开 API 以 `DESIGN.md` 为准，不擅自扩张；新增公开能力先更新 `DESIGN.md` 再实现。
+- 内核只做 ReAct 编排（调模型 → 执行工具 → 回传结果 → 再思考）；NEVER 加入会话存储、上下文压缩、RAG、沙箱、重试、并发调度、多 Provider。
+- 单一 `Message` 贯穿全链路；只内置 OpenAI 兼容 HTTP SSE 一种协议；流式是唯一 LLM 路径，自定义 `Llm` MUST 产出 `Chunk::Done`。
+- NEVER 引入全局单例、哨兵错误、`any` 载荷、tokio 公开类型。
+- 核心依赖仅 `futures` / `serde` / `serde_json` / `async-trait` / `web-time` / `getrandom`；新增依赖 MUST 同步 `DESIGN.md` 7.3。
+- native 专属 MUST `cfg` 隔离（`tools::Bash` 仅 native）；改动后 wasm 目标 MUST 可编译。
+
+## 3. 行为契约（逐字固定，禁止擅改）
+
+- 事件：13 种变体、`StopReason`、事件顺序以 `DESIGN.md` 5.3 为基线（正常轮 / 最终轮 / 挂起 / 错误四条路径）。
+- 文案逐字：`工具执行失败: <err>`；`rice: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`命令退出码 <code>`（Bash 首行，其后换行附上完整输出）；SubAgent 回执与 `派发被拒绝：` / `派发失败：`。
+- 默认值：`base_url=http://localhost:11434/v1`、`model=minicpm-v4.6:latest`、`api_key=ollama`、`temperature=0.7`、`timeout=600s`、`max_iterations=30`、`thinking=true`、`echo_reasoning=true`；Bash `timeout=120s`、输出上限 `262144` 字节。
+- 配置优先级：builder > 环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL`（空串视为未设置）> 默认值。
+- 注入 `OpenAi`：模型名取 `ChatRequest.model`；`enable_thinking` 取 `OpenAi` 自身 `.thinking()`；`reasoning_content` 回传取 `.echo_reasoning()`（默认开启）。
+- `Outcome` 三态、`ToolOutcome::{Done,Suspend}`、`Error` 变体、`StopReason` 语义禁止随意增删；`Outcome::Aborted` 的 `stop()` 是 `Finished`。
+- `on_event` 同步执行，NEVER 阻塞或做长同步 IO；重复调用只保留最后一个。
+
+## 4. 工具
+
+- NEVER `unwrap()`、越界索引、除零、panic；模型参数一律视为不可信输入，MUST 校验类型与边界。
+- 失败 MUST 用 `Err`，NEVER 用 `Done` 表达失败（`Done` 恒 `success=true`）。
+- 不可逆副作用 MUST 在挂起授权之后；`Suspend` 路径不发 `ToolExecEnd`，同轮剩余工具不执行。
+- 长耗时工具 MUST 响应取消（`cx.is_cancelled()` / `cx.cancelled()`）；子进程取消或超时 MUST 杀进程组。
+- NEVER 长同步阻塞（用异步 IO 或 `spawn_blocking`）；输出 MUST 边读边截断（不得先整段进内存）并告知模型。
+- 工具失败 MUST 把上下文带回模型：只给退出码而不给输出等于让模型盲猜重试。
+- `.executor(...)` 完全替代 `Toolbox`，此时 `.tool(...)` 失效；自定义执行器 MUST 自行返回 `tools()`。
+
+## 5. 钩子
+
+- 只能 `Append` 或返回 `Continue` / `Abort` / `Fail`；NEVER 改写已有消息。
+- NEVER 在 `BeforeLLM` 每轮无条件追加。
+- NEVER panic；外部错误 MUST 用 `HookResult::Fail`。
+- `Abort` = 正常终局 `Ok(Outcome::Aborted)`；`Fail` = `Err(Error::HookFailed)`；禁止混淆。
+- `abort` 仅在错误 / 钩子 `Abort` / `max_iterations` 三类路径触发，按 priority 降序（LIFO）对全部已注册钩子执行；NEVER 依赖它清理正常或挂起路径。
+- 钩子以 `&self` 跨轮复用，状态用 `Arc` 内部可变；NEVER 阻塞、NEVER 递归调用同一 `Agent`。
+
+## 6. Registry 与取消
+
+- `Registry` 终态条目保留，ID 不可复用；同 ID 非终态重复登记报错；`fail` / `complete` 仅对 `Pending` 生效；宿主负责 `unregister`。
+- 取消是协作式的，返回 `Err(Error::Cancelled)`，不是 `Outcome`；`Pending` 取消置 `Failed` 且 `reason="cancelled"`；运行前已取消不调用模型。
+
+## 7. 每次改动必跑（缺一不可）
+
+```bash
+cargo test
+cargo clippy --all-targets
+cargo check --target wasm32-unknown-unknown --lib
+# 改动传输层或依赖时追加：
+cd examples/browser && cargo check --target wasm32-unknown-unknown
+```
+
+- 同一套门由 `.github/workflows/ci.yml` 在 push / PR 上自动执行（test / clippy / wasm / MSRV 1.88）；本地绿了不等于 CI 绿，CI 红必须修到绿再推。
+- 改指南或技能：`.agents/skills/rice-*/references/` 与对应指南保持同步，重新生成其目录索引，并确认技能校验通过（`ok=true`、`issues=0`）。
+- 改公开 API / 文案 / 默认值 / 事件顺序：按序同步 `src/` → 测试 → `DESIGN.md` → `USAGE.md`/`TOOL_GUIDE.md`/`HOOK_GUIDE.md` → `.agents/skills/rice-*/references/` → `examples/`，缺一即失败。
+- 真实端点验证仅在显式设置 `RICE_BASE_URL` 时执行（`cargo test --test live`、示例），NEVER 写入默认测试。
+
+## 8. 任务路由
+
+| 改动对象 | 先读 |
+|---|---|
+| 内核 / 类型 / 协议 / 传输 / WASM | `DESIGN.md` |
+| 应用 / 模型配置 / 事件 / 挂起恢复 / Registry | `USAGE.md`、`.agents/skills/rice-usage/SKILL.md` |
+| 工具 / 自定义执行器 / Bash | `TOOL_GUIDE.md`、`.agents/skills/rice-tool-dev/SKILL.md` |
+| 钩子 | `HOOK_GUIDE.md`、`.agents/skills/rice-hook-dev/SKILL.md` |
+| CLI | `CLI.md`、`src/bin/rice.rs` |

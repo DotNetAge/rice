@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>rice 浏览器示例</title>
+  <style>
+    body { font-family: -apple-system, "PingFang SC", sans-serif; max-width: 760px; margin: 32px auto; padding: 0 16px; }
+    label { display: inline-block; margin: 4px 8px 4px 0; }
+    input { width: 200px; padding: 4px 6px; }
+    button { padding: 6px 16px; margin-top: 8px; }
+    pre { white-space: pre-wrap; background: #f6f6f6; padding: 16px; min-height: 200px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h1>rice 浏览器示例</h1>
+  <div>
+    <label>端点 <input id="base-url" value="http://localhost:11434/v1"></label>
+    <label>密钥 <input id="api-key" value="ollama"></label>
+    <label>模型 <input id="model" value="minicpm-v4.6:latest"></label>
+  </div>
+  <button id="ask">提问</button>
+  <pre id="output"></pre>
+  <script type="module">
+    import init from "./pkg/rice_browser_demo.js";
+    init();
+  </script>
+</body>
+</html>

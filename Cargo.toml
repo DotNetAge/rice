@@ -1,0 +1,51 @@
+[package]
+name = "rice"
+version = "0.1.0"
+edition = "2024"
+# 实测下限：reqwest → url → icu_* 传递依赖要求 1.88（1.85 会在解析期直接拒绝）。
+rust-version = "1.88"
+description = "最小化、可嵌入的 Agent Harness 库"
+license = "MIT"
+
+[lib]
+name = "rice"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rice"
+path = "src/bin/rice.rs"
+
+[dependencies]
+async-trait = "0.1"
+futures = "0.3"
+getrandom = "0.3"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+web-time = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortController",
+    "AbortSignal",
+    "Headers",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "Request",
+    "RequestInit",
+    "Response",
+    "Window",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "io-util", "net"] }
