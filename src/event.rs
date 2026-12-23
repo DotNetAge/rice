@@ -60,6 +60,12 @@ pub enum Event {
         result: String,
         error: Option<String>,
     },
+    /// 单条消息进入上下文。data：该 `Message`。
+    ///
+    /// 每条消息**首次**进入本次运行的上下文时发射一次，含运行起始的
+    /// system / 历史 / 首问。宿主持久化会话时按此事件 append 即可得到完整
+    /// 上下文流，无需每轮重写全量快照。
+    MessageAppended(Message),
     /// 迭代边界消息快照：每轮循环末与挂起前发射。
     MessagesSnapshot(Arc<[Message]>),
     /// 工具需要外部输入，循环挂起。
@@ -119,6 +125,10 @@ mod tests {
                     error: None,
                 },
                 "tool_exec_end",
+            ),
+            (
+                Event::MessageAppended(Message::user("hi")),
+                "message_appended",
             ),
             (
                 Event::MessagesSnapshot(Arc::from(vec![Message::user("hi")])),

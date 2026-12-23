@@ -13,7 +13,9 @@ use crate::context::{Cancel, Extensions, RunCx};
 use crate::error::{BoxError, Error};
 use crate::event::{Event, StopReason};
 use crate::hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
-use crate::llm::{ChatRequest, Chunk, Llm, OpenAi};
+use crate::llm::{ChatRequest, Chunk, Llm};
+#[cfg(feature = "openai")]
+use crate::llm::OpenAi;
 use crate::message::{Message, Part, ToolCallDelta, ToolSpec, Usage};
 use crate::runtime::{Registry, RunId, TaskId, new_run_id};
 use crate::suspend::ExternalInputRequest;
@@ -352,18 +354,14 @@ impl Agent {
 
         let llm: Box<dyn Llm> = match llm {
             Some(llm) => llm,
-            None => {
-                let base = base_url.unwrap_or_else(|| env_or("RICE_BASE_URL", DEFAULT_BASE_URL));
-                let key = api_key.unwrap_or_else(|| env_or("RICE_API_KEY", DEFAULT_API_KEY));
-                Box::new(
-                    OpenAi::new(model.clone())
-                        .base_url(base)
-                        .api_key(key)
-                        .timeout(timeout)
-                        .thinking(thinking)
-                        .echo_reasoning(echo_reasoning),
-                )
-            }
+            None => default_llm(
+                model.clone(),
+                base_url,
+                api_key,
+                timeout,
+                thinking,
+                echo_reasoning,
+            )?,
         };
         let exec: Box<dyn ToolExecutor> = match executor {
             Some(exec) => exec,
@@ -422,6 +420,22 @@ fn emit(on_event: &Option<EventFn>, event: Event) {
     }
 }
 
+/// 把一条消息追加进上下文，并广播 `MessageAppended`。
+///
+/// 上下文只允许尾部追加，因此这是内核唯一的写入入口：任何绕过它的
+/// `push` 都会让宿主漏掉一条持久化记录。
+fn append_message(on_event: &Option<EventFn>, messages: &mut Vec<Message>, msg: Message) {
+    emit(on_event, Event::MessageAppended(msg.clone()));
+    messages.push(msg);
+}
+
+/// 追加一批消息，逐条广播。
+fn append_messages(on_event: &Option<EventFn>, messages: &mut Vec<Message>, batch: Vec<Message>) {
+    for msg in batch {
+        append_message(on_event, messages, msg);
+    }
+}
+
 fn sort_hooks(hooks: Vec<Box<dyn LoopHook>>) -> Vec<Box<dyn LoopHook>> {
     let mut hooks = hooks;
     hooks.sort_by_key(|h| h.priority());
@@ -434,7 +448,12 @@ async fn exec_loop(
     exec: &dyn ToolExecutor,
     cx: &RunCx,
 ) -> Result<Outcome, Error> {
-    let mut messages = build_messages(cfg).await?;
+    let messages_at_start = build_messages(cfg).await?;
+    // 起始上下文同样逐条广播，宿主据此可从零重建完整会话。
+    for msg in &messages_at_start {
+        emit(&cfg.on_event, Event::MessageAppended(msg.clone()));
+    }
+    let mut messages = messages_at_start;
     let tools: Vec<ToolSpec> = exec.tools();
     let mut usage = Usage::default();
     let mut last_abort: Option<String> = None;
@@ -455,7 +474,9 @@ async fn exec_loop(
             };
             match hook.before_llm(cx, &input).await {
                 HookResult::Continue => {}
-                HookResult::Append(extra) => messages.extend(extra),
+                HookResult::Append(extra) => {
+                    append_messages(&cfg.on_event, &mut messages, extra)
+                }
                 HookResult::Abort(reason) => {
                     last_abort = Some(reason);
                     break 'outer;
@@ -488,7 +509,7 @@ async fn exec_loop(
         if let Some(u) = round_usage {
             usage += u;
         }
-        messages.push(msg.clone());
+        append_message(&cfg.on_event, &mut messages, msg.clone());
 
         // ── AfterLLM ──
         {
@@ -503,7 +524,9 @@ async fn exec_loop(
             for hook in &cfg.hooks {
                 match hook.after_llm(cx, &input).await {
                     HookResult::Continue => {}
-                    HookResult::Append(extra) => messages.extend(extra),
+                    HookResult::Append(extra) => {
+                        append_messages(&cfg.on_event, &mut messages, extra)
+                    }
                     HookResult::Abort(reason) => {
                         last_abort = Some(reason);
                         break 'outer;
@@ -519,12 +542,14 @@ async fn exec_loop(
         // ── 无工具调用：终局 ──
         if msg.tool_calls.is_empty() {
             let answer = msg.text();
+            // 终局上下文只转换一次，Complete 与 Outcome 共用同一份 `Arc`。
+            let context: Arc<[Message]> = Arc::from(messages);
             emit(&cfg.on_event, Event::FinalAnswer(answer.clone()));
-            emit(&cfg.on_event, Event::Complete(Arc::from(messages.clone())));
+            emit(&cfg.on_event, Event::Complete(context.clone()));
             emit(&cfg.on_event, Event::Stop(StopReason::Finished));
             return Ok(Outcome::Answer {
                 text: answer,
-                messages: Arc::from(messages),
+                messages: context,
                 usage,
                 run_id: cx.run_id().clone(),
             });
@@ -579,20 +604,19 @@ async fn exec_loop(
                             error: None,
                         },
                     );
-                    messages.push(Message::tool(&call.id, text));
+                    append_message(&cfg.on_event, &mut messages, Message::tool(&call.id, text));
                 }
                 Ok(ToolOutcome::Suspend(mut req)) => {
                     req.tool_call_id = call.id.clone();
-                    emit(
-                        &cfg.on_event,
-                        Event::MessagesSnapshot(Arc::from(messages.clone())),
-                    );
+                    // 挂起路径的三个事件与 Outcome 共用同一份 `Arc`，只转换一次。
+                    let context: Arc<[Message]> = Arc::from(messages);
+                    emit(&cfg.on_event, Event::MessagesSnapshot(context.clone()));
                     emit(&cfg.on_event, Event::Suspend(req.clone()));
-                    emit(&cfg.on_event, Event::Complete(Arc::from(messages.clone())));
+                    emit(&cfg.on_event, Event::Complete(context.clone()));
                     emit(&cfg.on_event, Event::Stop(StopReason::Suspended));
                     return Ok(Outcome::Suspended {
                         request: req,
-                        messages: Arc::from(messages),
+                        messages: context,
                         usage,
                         run_id: cx.run_id().clone(),
                     });
@@ -610,7 +634,11 @@ async fn exec_loop(
                             error: Some(err_text.clone()),
                         },
                     );
-                    messages.push(Message::tool(&call.id, format!("工具执行失败: {err_text}")));
+                    append_message(
+                        &cfg.on_event,
+                        &mut messages,
+                        Message::tool(&call.id, format!("工具执行失败: {err_text}")),
+                    );
                 }
             }
         }
@@ -622,7 +650,9 @@ async fn exec_loop(
     }
 
     // ── 收尾：Complete → Abort 钩子（LIFO）→ Stop ──
-    emit(&cfg.on_event, Event::Complete(Arc::from(messages.clone())));
+    // 终局上下文只转换一次，Complete 与 `Outcome::Aborted` 共用同一份 `Arc`。
+    let context: Arc<[Message]> = Arc::from(messages);
+    emit(&cfg.on_event, Event::Complete(context.clone()));
     let (abort_reason, result) = if let Some(err) = loop_err {
         (AbortReason::Error(err.to_string()), Err(err))
     } else if let Some(reason) = last_abort {
@@ -630,7 +660,7 @@ async fn exec_loop(
             AbortReason::HookAbort(reason.clone()),
             Ok(Outcome::Aborted {
                 reason,
-                messages: Arc::from(messages.clone()),
+                messages: context,
                 usage,
                 run_id: cx.run_id().clone(),
             }),
@@ -897,6 +927,43 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// 未注入 `Llm` 时构建内置客户端；关闭 `openai` feature 时该路径不可用。
+#[cfg(feature = "openai")]
+fn default_llm(
+    model: String,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    timeout: Duration,
+    thinking: bool,
+    echo_reasoning: bool,
+) -> Result<Box<dyn Llm>, Error> {
+    let base = base_url.unwrap_or_else(|| env_or("RICE_BASE_URL", DEFAULT_BASE_URL));
+    let key = api_key.unwrap_or_else(|| env_or("RICE_API_KEY", DEFAULT_API_KEY));
+    Ok(Box::new(
+        OpenAi::new(model)
+            .base_url(base)
+            .api_key(key)
+            .timeout(timeout)
+            .thinking(thinking)
+            .echo_reasoning(echo_reasoning),
+    ))
+}
+
+/// 未注入 `Llm` 且未启用内置客户端：明确报错，而不是静默降级。
+#[cfg(not(feature = "openai"))]
+fn default_llm(
+    _model: String,
+    _base_url: Option<String>,
+    _api_key: Option<String>,
+    _timeout: Duration,
+    _thinking: bool,
+    _echo_reasoning: bool,
+) -> Result<Box<dyn Llm>, Error> {
+    Err(Error::Config(
+        "未启用内置 OpenAI 客户端（feature \"openai\" 已关闭），请用 .llm(...) 注入自定义实现".to_string(),
+    ))
+}
+
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
         .ok()
@@ -1082,6 +1149,7 @@ mod tests {
             Event::LoopEnd { .. } => "loop_end",
             Event::ToolExecStart { .. } => "tool_exec_start",
             Event::ToolExecEnd { .. } => "tool_exec_end",
+            Event::MessageAppended(_) => "message_appended",
             Event::MessagesSnapshot(_) => "messages_snapshot",
             Event::Suspend(_) => "suspend",
             Event::FinalAnswer(_) => "final_answer",
@@ -1284,6 +1352,47 @@ mod tests {
     // ── 事件序列基线（DESIGN.md 5.3）──
 
     #[tokio::test]
+    async fn message_appended_stream_rebuilds_exact_context() {
+        let (echo, _called) = EchoTool::new();
+        let mock = MockLlm::new(vec![
+            tool_chunks("call_1", "echo", r#"{"text":"hi"}"#),
+            content_chunks("done"),
+        ]);
+        let (events, sink) = recorder();
+        let out = Agent::ask("hello")
+            .system("sys")
+            .tool(echo)
+            .llm(mock.clone())
+            .on_event(sink)
+            .run()
+            .await
+            .unwrap();
+
+        let events = events.lock().unwrap();
+        let replayed: Vec<Message> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::MessageAppended(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect();
+
+        // 逐条重放必须精确等于终局上下文：起始 system/首问、每轮 assistant、每个工具结果。
+        assert_eq!(replayed.as_slice(), out.messages().as_ref());
+        assert_eq!(replayed[0].role, Role::System);
+        assert_eq!(replayed[0].text(), "sys");
+        assert_eq!(replayed[1].role, Role::User);
+        assert_eq!(replayed.last().unwrap().text(), "done");
+        assert_eq!(
+            replayed
+                .iter()
+                .filter(|m| m.role == Role::Tool)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn golden_tool_loop_event_sequence() {
         let (echo, called) = EchoTool::new();
         let mock = MockLlm::new(vec![
@@ -1311,26 +1420,31 @@ mod tests {
         assert_eq!(
             ev_kinds(&events),
             vec![
+                "message_appended",
+                "message_appended",
                 "tool_use_delta",
                 "thinking_done",
                 "token_usage",
+                "message_appended",
                 "stop",
                 "tool_exec_start",
                 "tool_exec_end",
+                "message_appended",
                 "loop_end",
                 "messages_snapshot",
                 "content_delta",
                 "thinking_done",
                 "token_usage",
+                "message_appended",
                 "final_answer",
                 "complete",
                 "stop",
             ]
         );
-        assert!(matches!(events[3], Event::Stop(StopReason::ToolLoop)));
-        assert!(matches!(&events[11], Event::FinalAnswer(t) if t == "done"));
-        assert!(matches!(events[13], Event::Stop(StopReason::Finished)));
-        match &events[4] {
+        assert!(matches!(events[6], Event::Stop(StopReason::ToolLoop)));
+        assert!(matches!(&events[16], Event::FinalAnswer(t) if t == "done"));
+        assert!(matches!(events[18], Event::Stop(StopReason::Finished)));
+        match &events[7] {
             Event::ToolExecStart { name, call_id, args } => {
                 assert_eq!(name, "echo");
                 assert_eq!(call_id, "call_1");
@@ -1338,7 +1452,7 @@ mod tests {
             }
             other => panic!("意外事件: {other:?}"),
         }
-        match &events[5] {
+        match &events[8] {
             Event::ToolExecEnd {
                 name,
                 call_id,
@@ -1355,7 +1469,7 @@ mod tests {
             }
             other => panic!("意外事件: {other:?}"),
         }
-        match &events[7] {
+        match &events[11] {
             Event::MessagesSnapshot(ms) => {
                 assert_eq!(full_texts(ms), vec![
                     (Role::System, "sys".to_string()),
@@ -1366,7 +1480,7 @@ mod tests {
             }
             other => panic!("意外事件: {other:?}"),
         }
-        match &events[12] {
+        match &events[17] {
             Event::Complete(ms) => {
                 assert_eq!(ms.len(), 5);
                 assert_eq!(ms, out.messages());
@@ -1423,13 +1537,17 @@ mod tests {
         assert_eq!(
             baseline,
             vec![
+                "message_appended",
                 "token_usage",
+                "message_appended",
                 "stop",
                 "tool_exec_start",
                 "tool_exec_end",
+                "message_appended",
                 "loop_end",
                 "messages_snapshot",
                 "token_usage",
+                "message_appended",
                 "final_answer",
                 "complete",
                 "stop",
@@ -1467,21 +1585,23 @@ mod tests {
         assert_eq!(
             ev_kinds(&events),
             vec![
+                "message_appended",
                 "content_delta",
                 "thinking_delta",
                 "content_delta",
                 "thinking_done",
                 "token_usage",
+                "message_appended",
                 "final_answer",
                 "complete",
                 "stop",
             ]
         );
-        match &events[1] {
+        match &events[2] {
             Event::ThinkingDelta(t) => assert_eq!(t, "think"),
             other => panic!("意外事件: {other:?}"),
         }
-        match &events[4] {
+        match &events[5] {
             Event::TokenUsage {
                 iteration, usage: u, ..
             } => {
@@ -1729,7 +1849,11 @@ mod tests {
         assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_1"));
 
         let events = events.lock().unwrap();
-        match &events[5] {
+        let idx = events
+            .iter()
+            .position(|e| matches!(e, Event::ToolExecEnd { .. }))
+            .expect("应存在 tool_exec_end 事件");
+        match &events[idx] {
             Event::ToolExecEnd {
                 success,
                 result,
@@ -1767,11 +1891,19 @@ mod tests {
         assert!(tool_msg.text().starts_with("工具执行失败: 参数解析失败: "));
 
         let events = events.lock().unwrap();
-        match &events[4] {
+        let start = events
+            .iter()
+            .position(|e| matches!(e, Event::ToolExecStart { .. }))
+            .expect("应存在 tool_exec_start 事件");
+        match &events[start] {
             Event::ToolExecStart { args, .. } => assert_eq!(args, &Value::Null),
             other => panic!("意外事件: {other:?}"),
         }
-        match &events[5] {
+        let idx = events
+            .iter()
+            .position(|e| matches!(e, Event::ToolExecEnd { .. }))
+            .expect("应存在 tool_exec_end 事件");
+        match &events[idx] {
             Event::ToolExecEnd { success, error, .. } => {
                 assert!(!*success);
                 assert!(error.as_deref().unwrap().starts_with("参数解析失败: "));
@@ -1819,7 +1951,11 @@ mod tests {
         assert_eq!(tool_msg.text(), "工具执行失败: 命令退出码 3");
 
         let events = events.lock().unwrap();
-        match &events[5] {
+        let idx = events
+            .iter()
+            .position(|e| matches!(e, Event::ToolExecEnd { .. }))
+            .expect("应存在 tool_exec_end 事件");
+        match &events[idx] {
             Event::ToolExecEnd {
                 success,
                 result,
@@ -1968,14 +2104,16 @@ mod tests {
         assert_eq!(
             ev_kinds(&events),
             vec![
+                "message_appended",
                 "content_delta",
                 "thinking_done",
                 "token_usage",
+                "message_appended",
                 "complete",
-                "stop"
+                "stop",
             ]
         );
-        assert!(matches!(events[4], Event::Stop(StopReason::Finished)));
+        assert!(matches!(events[6], Event::Stop(StopReason::Finished)));
     }
 
     #[tokio::test]
@@ -1995,8 +2133,12 @@ mod tests {
         assert_eq!(mock.call_count(), 0);
         assert_eq!(out.messages().len(), 1);
         let events = events.lock().unwrap();
-        assert_eq!(ev_kinds(&events), vec!["complete", "stop"]);
-        assert!(matches!(events[1], Event::Stop(StopReason::Finished)));
+        assert_eq!(ev_kinds(&events), vec![
+            "message_appended",
+            "complete",
+            "stop",
+        ]);
+        assert!(matches!(events[2], Event::Stop(StopReason::Finished)));
     }
 
     #[tokio::test]
@@ -2086,8 +2228,12 @@ mod tests {
             assert!(matches!(&reasons[0], AbortReason::Error(msg) if msg == "钩子执行失败: 钩子炸了"));
         }
         let events = events.lock().unwrap();
-        assert_eq!(ev_kinds(&events), vec!["complete", "stop"]);
-        assert!(matches!(events[1], Event::Stop(StopReason::Error)));
+        assert_eq!(ev_kinds(&events), vec![
+            "message_appended",
+            "complete",
+            "stop",
+        ]);
+        assert!(matches!(events[2], Event::Stop(StopReason::Error)));
         let log = log.lock().unwrap();
         assert_eq!(
             *log,
@@ -2185,9 +2331,11 @@ mod tests {
             assert_eq!(
                 ev_kinds(&events),
                 vec![
+                    "message_appended",
                     "tool_use_delta",
                     "thinking_done",
                     "token_usage",
+                    "message_appended",
                     "stop",
                     "tool_exec_start",
                     "messages_snapshot",
@@ -2196,9 +2344,9 @@ mod tests {
                     "stop",
                 ]
             );
-            assert!(matches!(events[3], Event::Stop(StopReason::ToolLoop)));
-            assert!(matches!(events[8], Event::Stop(StopReason::Suspended)));
-            match &events[6] {
+            assert!(matches!(events[5], Event::Stop(StopReason::ToolLoop)));
+            assert!(matches!(events[10], Event::Stop(StopReason::Suspended)));
+            match &events[8] {
                 Event::Suspend(r) => assert_eq!(r.tool_call_id, "call-123"),
                 other => panic!("意外事件: {other:?}"),
             }
@@ -2274,8 +2422,12 @@ mod tests {
         assert_eq!(err.to_string(), "运行已取消");
         assert_eq!(mock.call_count(), 0);
         let events = events.lock().unwrap();
-        assert_eq!(ev_kinds(&events), vec!["complete", "stop"]);
-        assert!(matches!(events[1], Event::Stop(StopReason::Error)));
+        assert_eq!(ev_kinds(&events), vec![
+            "message_appended",
+            "complete",
+            "stop",
+        ]);
+        assert!(matches!(events[2], Event::Stop(StopReason::Error)));
     }
 
     #[tokio::test]
@@ -2317,8 +2469,12 @@ mod tests {
             .unwrap_err();
         assert!(matches!(&err, Error::Llm(LlmError::Protocol(msg)) if msg == "流内错误"));
         let events = events.lock().unwrap();
-        assert_eq!(ev_kinds(&events), vec!["complete", "stop"]);
-        assert!(matches!(events[1], Event::Stop(StopReason::Error)));
+        assert_eq!(ev_kinds(&events), vec![
+            "message_appended",
+            "complete",
+            "stop",
+        ]);
+        assert!(matches!(events[2], Event::Stop(StopReason::Error)));
     }
 
     #[tokio::test]

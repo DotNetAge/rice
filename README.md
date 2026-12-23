@@ -1,13 +1,39 @@
 # rice
 
-最小化、可嵌入的 Agent Harness 库。功能与 goagent 对齐，但完全按 Rust 重新设计：没有全局状态、没有 tokio 公开类型，核心只依赖 `futures` / `serde` / `serde_json` / `async-trait` / `web-time` / `getrandom`，同一份代码可编译到 native 与 `wasm32-unknown-unknown`。
+**追求极致速度与性能的轻量化 Agent Harness。**
 
-- 全局唯一的标准 `Message` 结构；内置 OpenAI 兼容 HTTP SSE 客户端（流式是唯一路径）
-- 消费式 builder：`Agent::ask("…").tool(…).run().await?`
-- 终局三态 `Outcome`（Answer / Suspended / Aborted），非法状态不可表示
-- 13 种事件经 `on_event` 闭包发出，事件名与 goagent 逐字一致
-- 工具挂起与恢复、循环钩子、运行实例控制平面 `Registry`、SubAgent 派发协议
-- 设计文档见 [DESIGN.md](DESIGN.md)
+单一 crate，零全局状态，极简调用面，同一份代码编译到 native 与 `wasm32-unknown-unknown`。
+
+## 特色
+
+**核心能力**
+
+- 链式 builder 调用：`Agent::ask("…").tool(…).run().await?`
+- 多轮 ReAct 循环：调模型 → 执行工具 → 回传结果 → 继续思考，直到答完、挂起或中止
+- 14 种运行事件（思考/内容/工具增量、单条消息追加、工具起止、快照、挂起、用量、停止、完成…）经 `on_event` 闭包逐条发出，JSON 可直接序列化转发
+- 工具系统：自定义 `Tool`、内置 `Bash`（超时、输出上限、进程组、流式截断）、显式 `Toolbox` 注册表、自定义 `ToolExecutor`
+- 工具挂起与恢复：`ToolOutcome::Suspend` 返回 `ExternalInputRequest`（权限 / 提问），宿主决策后补一条 `role=tool` 消息即可 `Agent::resume` 续跑
+- 循环钩子 `LoopHook`：`before_llm` / `after_llm` / `abort`，按 `priority` 升序执行，收尾逆序（LIFO）
+- 运行控制平面 `Registry`：`RunHandle` 状态机（Pending / Running / Completed / Failed / Cancelled）、跨任务查询与取消
+- SubAgent 派发协议：`subagent` 工具 + 宿主 `SubAgentDispatcher`，异步后台子任务与跟踪句柄
+- 运行时上下文注入：`.value(v)` 写入任意值，工具/钩子/模型内按类型 `cx.get::<T>()` 取用
+- 全局唯一的标准 `Message` 结构，贯穿请求、流式累积、事件快照、宿主落盘与 JS 边界
+- 模型协议：OpenAI 兼容 HTTP SSE，**流式是唯一路径**；支持 `reasoning_content` 思考字段与回传开关
+- 可取消：`Cancel` 令牌贯穿模型请求、工具执行与轮次之间
+- 环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL` 零配置起步（默认指向本机 Ollama）
+- 命令行 `rice`：流式打印思考与回答、工具执行起止、默认 `Bash` 工具，自动加载工作目录 `AGENTS.md` 作为系统提示
+- 示例与开发指南配套：`examples/` 下 7 个可运行示例 + 浏览器 wasm 示例
+
+**Rust 原生 · 性能 · 轻量**
+
+- **全零拷贝共享上下文**：上下文以 `Arc<[Message]>` 不可变快照在事件与 `Outcome` 间流转，每轮只递增引用计数，不做深拷贝
+- **小体积热路径**：`Part::Image` 的 base64 数据用 `Arc<str>` 承载，复制消息只搬指针；工具流式读数边读边丢，超过 256KB 不整段进内存
+- **无全局状态**：`Registry`、`Cancel`、`Extensions` 全部显式注入，多实例互不干扰，可并行跑在任意线程与运行时上
+- **无 tokio 公开类型**：内核的公开 API 不出现 tokio 类型，不绑定执行器；时间与取消统一走 `web-time` 与 `AtomicBool + Waker`。内核自身依赖 `futures` / `serde` / `serde_json` / `async-trait` / `web-time` / `getrandom`；内置 HTTP 客户端与 wasm 绑定由默认开启的 `openai` feature 控制，`default-features = false` 时连同 `reqwest` 一起移出依赖图（实测 133 → 39 个 crate）
+- **静态排除错误**：`Outcome` 三态非法状态不可表示；`run(self)` 消费实例，同一 Agent 并发运行不可能；类型即键的 `Extensions` 错配不可能
+- **单一流式路径**：不维护两套模型代码，SSE 增量事件总是发出，调用方按需订阅
+- **可裁剪到 WASM**：`reqwest`、`tokio`、`libc` 仅在 native 引入；wasm 目标用 `fetch` + `ReadableStream` 读字节流，`AbortController` 负责超时与取消；`Bash` 仅在 native 存在
+- **单 crate 平铺重导出**：无宏、无子 crate，调用面全部在根部 `use rice::{…}`
 
 ## 文档
 
@@ -79,11 +105,11 @@ if let Outcome::Suspended { request, messages, .. } = out {
 
 ```bash
 cargo install --path .                                  # 安装全局命令 rice
-rice "当前目录下有哪些文件？"                       # 参数传入问题
-echo "当前目录下有哪些文件？" | rice                # 标准输入传入问题
+rice "当前目录下有哪些文件？"                           # 参数传入问题
+echo "当前目录下有哪些文件？" | rice                    # 标准输入传入问题
 ```
 
-行为对齐 goagent 的 CLI：打印问题 → 流式思考与回答 → 工具执行开始/结束（结果截断到 120 字符）→ 最终答案；默认工具为 `Bash`。当前工作目录存在 `AGENTS.md` 时自动作为系统提示注入。默认连接本机 Ollama，用 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL` 覆盖端点、密钥与模型。
+打印问题 → 流式思考与回答 → 工具执行开始/结束（结果截断到 120 字符）→ 最终答案；默认工具为 `Bash`。当前工作目录存在 `AGENTS.md` 时自动作为系统提示注入。默认连接本机 Ollama，用 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL` 覆盖端点、密钥与模型。
 
 完整用法、输出格式、退出码与限制见 [CLI.md](CLI.md)。
 
@@ -104,9 +130,9 @@ echo "当前目录下有哪些文件？" | rice                # 标准输入传
 
 | 能力 | 模块 | 说明 |
 |---|---|---|
-| 主循环与 builder | `agent.rs` | `Agent::ask/resume` + 24 个 builder 方法 + `Outcome` |
+| 主循环与 builder | `agent.rs` | `Agent::ask/resume` + 23 个 builder 方法 + `Outcome` |
 | 消息 | `message.rs` | `Message` / `Role` / `Part` / `ToolCall` / `ToolSpec` / `Usage` |
-| 事件 | `event.rs` | `Event`（13 种）/ `StopReason`（5 种） |
+| 事件 | `event.rs` | `Event`（14 种）/ `StopReason`（5 种） |
 | 错误 | `error.rs` | `Error` / `LlmError` / `BoxError` |
 | 工具 | `tool.rs`、`tools/bash.rs` | `Tool` / `ToolOutcome` / `ToolExecutor` / `Toolbox` / `Bash` |
 | 钩子 | `hook.rs` | `LoopHook`（priority 升序，Abort LIFO）/ `HookResult` |
@@ -115,8 +141,6 @@ echo "当前目录下有哪些文件？" | rice                # 标准输入传
 | 控制平面 | `runtime.rs` | `Registry` / `RunHandle` / `Status` / `RunId` / `TaskId` |
 | 模型协议 | `llm/` | `Llm` / `ChatRequest` / `Chunk` / `OpenAi` / `sse.rs` |
 | 子代理 | `subagent.rs` | `SubAgent` / `SubAgentDispatcher` / `SubAgentRequest` / `SubAgentReceipt` |
-
-与 goagent 的刻意差异（无全局 RuntimeManager、`on_event` 替代 EventBus、`Outcome` 三态、`ToolOutcome::Suspend` 值等）见 DESIGN.md 3.9。
 
 ## WASM
 
@@ -137,7 +161,7 @@ cargo check --target wasm32-unknown-unknown --lib
 cargo test
 ```
 
-107 个无网络测试覆盖（103 库 + 3 CLI 单测 + 1 CLI 端到端）：内核 golden 事件序列（对齐 DESIGN.md 5.3）、流式累积与 EOF 残留事件刷新、工具错误与未注册工具文案、参数解析失败、钩子优先级/Append/Abort/Fail/LIFO、挂起时序与恢复、`max_iterations`、取消（含工具间取消）、Registry 状态机与 `by_task`、SubAgent 协议与嵌套派发、Bash 超时/进程组/流式截断/失败保留输出/工作目录、SSE 解码与 OpenAI 分片归一化（含 `echo_reasoning` 开关）、CLI 自动加载 `AGENTS.md`（端到端验证 system 消息注入）。
+111 个测试（104 库 + 1 文档 + 3 CLI 单测 + 1 CLI 端到端 + 1 live 跳过占位 + 1 会话持久化），默认不触网：内核 golden 事件序列、流式累积与 EOF 残留事件刷新、工具错误与未注册工具文案、参数解析失败、钩子优先级/Append/Abort/Fail/LIFO、挂起时序与恢复、`max_iterations`、取消（含工具间取消）、Registry 状态机与 `by_task`、SubAgent 协议与嵌套派发、Bash 超时/进程组/流式截断/失败保留输出/工作目录、SSE 解码与 OpenAI 分片归一化（含 `echo_reasoning` 开关）、`message_appended` 重放与终局上下文逐条相等、CLI 自动加载 `AGENTS.md`（端到端验证 system 消息注入）。
 
 真实端点联调不进入默认测试：
 

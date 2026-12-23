@@ -289,7 +289,7 @@ let out = Agent::ask("列一下当前目录")
 
 `.on_event(f)` 接收 `Fn(Event) + Send + Sync + 'static`，内核在循环中同步调用。回调里不要做阻塞操作；需要异步处理时，在闭包里向 channel 发送消息，由宿主任务消费。重复调用 `.on_event` 会覆盖前一个回调，多路消费请在一个闭包内分发。
 
-### 7.1 13 种事件
+### 7.1 14 种事件（13 种对齐 goagent + 1 种 rice 扩展）
 
 | 变体 | 线格式 `type` | 载荷 | 触发时机 |
 |---|---|---|---|
@@ -301,6 +301,7 @@ let out = Agent::ask("列一下当前目录")
 | `LoopEnd { iteration }` | `loop_end` | 迭代号（从 0 开始） | 一轮工具全部执行完、进入下一轮前 |
 | `ToolExecStart { name, call_id, args }` | `tool_exec_start` | 工具名、调用 ID、解析后的参数（解析失败为 `null`） | 每次工具执行前 |
 | `ToolExecEnd { name, call_id, duration, success, result, error }` | `tool_exec_end` | 执行结果或错误 | 工具成功/失败后；挂起路径不发 |
+| `MessageAppended(Message)` | `message_appended` | 单条消息 | 每条消息首次进入本次运行的上下文（含起始 system / 历史 / 首问） |
 | `MessagesSnapshot(Arc<[Message]>)` | `messages_snapshot` | 消息快照 | 每轮循环末与挂起前 |
 | `Suspend(ExternalInputRequest)` | `suspend` | 挂起请求 | 工具返回挂起时 |
 | `FinalAnswer(String)` | `final_answer` | 最终答案文本 | 无工具调用的终局轮 |
@@ -314,13 +315,16 @@ let out = Agent::ask("列一下当前目录")
 正常工具循环（每轮）：
 
 ```text
+（起始上下文：message_appended 每条一次）
 （流式增量：thinking_delta / content_delta / tool_use_delta）
 thinking_done
 token_usage
+message_appended（本轮 assistant 消息）
 stop(tool_loop)
 tool_exec_start
 tool_exec_end
-（同一轮多个工具按串行顺序重复 start/end）
+message_appended（tool 结果）
+（同一轮多个工具按串行顺序重复 start/end/appended）
 loop_end
 messages_snapshot
 ```
@@ -331,6 +335,7 @@ messages_snapshot
 （流式增量）
 thinking_done
 token_usage
+message_appended（assistant）
 final_answer
 complete
 stop(finished)
@@ -357,6 +362,35 @@ stop(suspended)
 ```bash
 cargo run --example stream -- "你好"
 ```
+
+### 7.3 会话持久化（宿主职责）
+
+内核不存会话、不做压缩，只负责把"进入上下文的每条消息"和"终局完整上下文"交出来。落盘与恢复都在宿主：
+
+- **落盘**：订阅 `Event::MessageAppended`，每条写一行 JSON（append-only，崩溃安全）。不要每轮重写 `messages_snapshot`，那是全量深拷贝。
+- **恢复**：读回 JSON 行，交给 `.history(loaded)`。起始上下文也会逐条广播 `message_appended`，所以重放事件流得到的序列与 `Outcome::messages()` 逐条相等。
+- **失败路径**：`run()` 返回 `Err` 时**没有** `messages` 载荷（`Error` 的六个变体都不带上下文）。此时唯一来源是 `Event::Complete`——它在全部终止路径上、`stop` 之前各发一次。不要 `?` 一抛就把上下文丢了。
+- **两个必须处理的坑**：
+  1. 历史首条是 `system` 时不要再调 `.system(...)`。`build_messages` 的顺序是"先 system 再 history"，重复设置会得到两条 system。
+  2. `reasoning` 不要原样落盘回灌：严格 OpenAI 兼容端点会拒绝回传的 `reasoning_content`。落盘时清空该字段，或全局设 `.echo_reasoning(false)`。
+
+最小骨架：
+
+```rust
+let history = load_jsonl(&path)?;
+let out = Agent::ask(question)
+    .history(history) // 已有 system 时不要再 .system()
+    .on_event(move |e| {
+        if let Event::MessageAppended(mut m) = e {
+            m.reasoning = None; // 思考内容不回传
+            append_jsonl(&path, &m);
+        }
+    })
+    .run()
+    .await?;
+```
+
+完整可运行代码见 `examples/session.rs`。起始上下文也会逐条广播，恢复时必须跳过已持久化的条数，否则历史会被重复写入；示例用 `AtomicUsize` 计数跳过。
 
 ## 八、挂起与恢复
 
@@ -557,12 +591,13 @@ let out = Agent::ask("把“列出当前目录文件”这个任务派发给子�
 4. `Outcome::Aborted` 是正常返回，`stop()` 为 `Finished`，不是 `Error`。
 5. 工具返回 `Err` 不会让 `run()` 失败，只会变成 `工具执行失败: ...` 回传给模型（`Bash` 的错误文本会带完整输出）；若模型一直失败直到轮数耗尽，最终是 `Error::MaxIterations`。
 6. 挂起后恢复必须补对应 `tool_call_id` 的 `tool` 消息；内核不会自动重跑挂起的工具。
-7. `.history()` 多次调用是前置拼接，后调用的排在前面；续聊时注意不要把旧的 `system` 消息和新的 `.system()` 重复叠加。
+7. `.history()` 多次调用是前置拼接，后调用的排在前面；续聊时注意不要把旧的 `system` 消息和新的 `.system()` 重复叠加（见 7.3）。
 8. `.image()` 只附到最后一条消息，且依赖本地文件读取；WASM 环境请直接构造 `Message`。
 9. 注入自定义 `OpenAi` 时，`enable_thinking` 由 `OpenAi` 自己的 `.thinking(...)` 决定，模型名由 Agent 的 `.model(...)` 决定。
 10. `Registry` 不会自动清理终态条目，长期运行的宿主需要定期 `unregister`；终态 ID 不可复用。
 11. 工具结果会进入上下文并在后续每一轮重新发送，工具输出应尽量精简并自行截断。
 12. 内核不捕获工具 panic；工具实现中避免 `unwrap` 与越界索引，参数错误返回 `Err`。
+13. 失败路径（取消、断网、轮数耗尽）的上下文只能从 `Event::Complete` 取；只看 `run()` 的返回值会丢掉整段会话。
 
 ## 十四、配套示例
 
@@ -575,4 +610,5 @@ let out = Agent::ask("把“列出当前目录文件”这个任务派发给子�
 | `examples/hooks.rs` | 钩子基础示例 | `cargo run --example hooks -- "问题"` |
 | `examples/hook_guide.rs` | 钩子开发指南配套：优先级、Append、审计、Abort/Fail、LIFO | `cargo run --example hook_guide -- --abort` |
 | `examples/subagent.rs` | SubAgent 工具 + 宿主派发器 | `cargo run --example subagent` |
+| `examples/session.rs` | 会话持久化：JSONL 落盘 + 重放恢复 | `cargo run --example session -- /tmp/chat.jsonl 你好` |
 | `examples/browser/` | 浏览器 wasm 示例 | 见 README 的 WASM 节 |

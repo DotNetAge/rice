@@ -16,17 +16,22 @@
 - 单一 `Message` 贯穿全链路；只内置 OpenAI 兼容 HTTP SSE 一种协议；流式是唯一 LLM 路径，自定义 `Llm` MUST 产出 `Chunk::Done`。
 - NEVER 引入全局单例、哨兵错误、`any` 载荷、tokio 公开类型。
 - 核心依赖仅 `futures` / `serde` / `serde_json` / `async-trait` / `web-time` / `getrandom`；新增依赖 MUST 同步 `DESIGN.md` 7.3。
+- `openai`（默认开启）MUST 覆盖且仅覆盖 `reqwest` 与 wasm 绑定；`tokio` NEVER 进该 feature（Bash 与图片读取必需）。关闭 `openai` MUST 仍可通过 `cargo clippy --no-default-features` 与 wasm check，且 `run()` 未注入 `Llm` 时返回 `Error::Config`（不得静默降级）。
 - native 专属 MUST `cfg` 隔离（`tools::Bash` 仅 native）；改动后 wasm 目标 MUST 可编译。
 
 ## 3. 行为契约（逐字固定，禁止擅改）
 
-- 事件：13 种变体、`StopReason`、事件顺序以 `DESIGN.md` 5.3 为基线（正常轮 / 最终轮 / 挂起 / 错误四条路径）。
+- 事件：14 种变体（13 种对齐 goagent + 1 种 rice 扩展 `MessageAppended`）、`StopReason`、事件顺序以 `DESIGN.md` 5.3 为基线（正常轮 / 最终轮 / 挂起 / 错误四条路径）。
 - 文案逐字：`工具执行失败: <err>`；`rice: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`命令退出码 <code>`（Bash 首行，其后换行附上完整输出）；SubAgent 回执与 `派发被拒绝：` / `派发失败：`。
 - 默认值：`base_url=http://localhost:11434/v1`、`model=minicpm-v4.6:latest`、`api_key=ollama`、`temperature=0.7`、`timeout=600s`、`max_iterations=30`、`thinking=true`、`echo_reasoning=true`；Bash `timeout=120s`、输出上限 `262144` 字节。
 - 配置优先级：builder > 环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL`（空串视为未设置）> 默认值。
 - 注入 `OpenAi`：模型名取 `ChatRequest.model`；`enable_thinking` 取 `OpenAi` 自身 `.thinking()`；`reasoning_content` 回传取 `.echo_reasoning()`（默认开启）。
 - `Outcome` 三态、`ToolOutcome::{Done,Suspend}`、`Error` 变体、`StopReason` 语义禁止随意增删；`Outcome::Aborted` 的 `stop()` 是 `Finished`。
 - `on_event` 同步执行，NEVER 阻塞或做长同步 IO；重复调用只保留最后一个。
+- **会话持久化**：内核不存会话。宿主落盘 MUST 只订阅 `Event::MessageAppended`（append-only），NEVER 每轮重写 `messages_snapshot`。失败路径（`Err`）没有 `messages` 载荷，上下文唯一来源是 `Event::Complete`；示例、指南、技能 NEVER 示范"只看 `run()` 返回值"的会话实现。
+- **上下文重建**：重放 `message_appended` MUST 与 `Outcome::messages()` 逐条相等（`agent::tests::message_appended_stream_rebuilds_exact_context` 守护）。历史首条为 `system` 时宿主 MUST NOT 再调 `.system(...)`；落盘 MUST 清空 `reasoning`，或宿主全局设 `.echo_reasoning(false)`。
+- `message_appended` 覆盖起始上下文（`system?` + 历史 + 首问）；挂起路径不为其补发，`role=tool` 消息由宿主恢复调用补入。
+- **增量落盘**：起始上下文会重新广播已落盘的历史，宿主恢复时 MUST 按已落盘条数跳过（示例用 `AtomicUsize` 递减计数），NEVER 让同一批历史被二次写入。行为判据见 `tests/session_persistence.rs`。
 
 ## 4. 工具
 
@@ -60,6 +65,9 @@ cargo clippy --all-targets
 cargo check --target wasm32-unknown-unknown --lib
 # 改动传输层或依赖时追加：
 cd examples/browser && cargo check --target wasm32-unknown-unknown
+# 改动 Cargo feature、reqwest/tokio/wasm 绑定或依赖清单时追加：
+cargo clippy --all-targets --no-default-features -- -D warnings
+cargo check --target wasm32-unknown-unknown --lib --no-default-features
 ```
 
 - 同一套门由 `.github/workflows/ci.yml` 在 push / PR 上自动执行（test / clippy / wasm / MSRV 1.88）；本地绿了不等于 CI 绿，CI 红必须修到绿再推。macOS 任务为信号不作阻塞门（GitHub hosted runner 容量问题与代码无关）。

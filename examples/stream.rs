@@ -1,4 +1,4 @@
-//! 打印完整事件流：每种事件的类型与载荷（对应 DESIGN.md 3.3 的 13 种事件）。
+//! 打印完整事件流：每种事件的类型与载荷（对应 DESIGN.md 3.3 的 14 种事件）。
 //!
 //! 用法：`cargo run --example stream -- 你好`
 
@@ -49,6 +49,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ..
                 } => println!(
                     "{n:02} tool_exec_end name={name} call_id={call_id} success={success} result={result:?} error={error:?}"
+                ),
+                Event::MessageAppended(msg) => println!(
+                    "{n:02} message_appended role={:?} parts={} tool_calls={}",
+                    msg.role,
+                    msg.content.len(),
+                    msg.tool_calls.len()
                 ),
                 Event::MessagesSnapshot(ms) => {
                     println!("{n:02} messages_snapshot len={}", ms.len())

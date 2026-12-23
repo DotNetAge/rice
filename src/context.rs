@@ -148,6 +148,8 @@ impl RunCx {
         &self.task_id
     }
 
+    /// 仅供内置 OpenAI 客户端读取取消令牌。
+    #[cfg(feature = "openai")]
     pub(crate) fn cancel_token(&self) -> &Cancel {
         &self.cancel
     }

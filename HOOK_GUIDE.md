@@ -42,7 +42,7 @@ for iteration in 0..max_iterations:
         Append(msgs) → 立即追加到 messages 末尾，后续钩子与本轮请求可见
         Abort(reason) → 记录原因，跳过同阶段剩余钩子，结束循环
         Fail(err) → 记录 HookFailed，跳过同阶段剩余钩子，结束循环
-    调用模型（流式）→ TokenUsage 事件 → assistant 消息写入 messages
+    调用模型（流式）→ TokenUsage 事件 → MessageAppended → assistant 消息写入 messages
     AfterLLM 钩子（priority 升序）:
         Continue / Append / Abort / Fail，语义同上
     若 assistant 没有 tool_calls:

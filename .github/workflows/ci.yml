@@ -42,6 +42,22 @@ jobs:
       - name: cargo check wasm32
         run: cargo check --target wasm32-unknown-unknown --lib
 
+  minimal-core:
+    name: 零 HTTP 内核（no-default-features）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      # 关闭 openai 后内核不应再拉 reqwest 与 wasm 绑定，且必须仍可编译、可 lint
+      - name: cargo clippy --no-default-features
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: cargo check wasm32 --no-default-features
+        run: cargo check --target wasm32-unknown-unknown --lib --no-default-features
+
   browser-example:
     name: 浏览器示例（wasm）
     runs-on: ubuntu-latest

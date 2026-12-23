@@ -3,37 +3,38 @@ updated: 2026-12-23
 ---
 ## 目录
 
-- 一、引入 [L38-L50]
-- 二、最小可运行示例 [L51-L81]
-- 三、调用面速查 [L82-L178]
-  - 3.1 入口 [L86-L92]
-  - 3.2 Builder 方法 [L93-L118]
-  - 3.3 Outcome 三态 [L119-L156]
-  - 3.4 错误类型 [L157-L178]
-- 四、消息与上下文构造 [L179-L217]
-- 五、模型配置 [L218-L298]
-  - 5.1 默认值与环境变量 [L220-L233]
-  - 5.2 内置 OpenAI 兼容客户端 [L234-L264]
-  - 5.3 自定义模型客户端 [L265-L298]
-- 六、工具接入 [L299-L316]
-- 七、事件与流式输出 [L317-L389]
-  - 7.1 13 种事件 [L321-L340]
-  - 7.2 事件顺序基线 [L341-L389]
-- 八、挂起与恢复 [L390-L436]
-- 九、取消 [L437-L470]
-- 十、控制平面 Registry [L471-L523]
-  - 10.1 状态机 [L494-L510]
-  - 10.2 RunHandle 方法 [L511-L523]
-- 十一、子代理 SubAgent [L524-L572]
-- 十二、WASM 目标 [L573-L580]
-- 十三、常见坑 [L581-L595]
-- 十四、配套示例 [L596-L608]
+- 一、引入 [L39-L51]
+- 二、最小可运行示例 [L52-L82]
+- 三、调用面速查 [L83-L180]
+  - 3.1 入口 [L87-L93]
+  - 3.2 Builder 方法 [L94-L120]
+  - 3.3 Outcome 三态 [L121-L158]
+  - 3.4 错误类型 [L159-L180]
+- 四、消息与上下文构造 [L181-L219]
+- 五、模型配置 [L220-L301]
+  - 5.1 默认值与环境变量 [L222-L235]
+  - 5.2 内置 OpenAI 兼容客户端 [L236-L267]
+  - 5.3 自定义模型客户端 [L268-L301]
+- 六、工具接入 [L302-L319]
+- 七、事件与流式输出 [L320-L426]
+  - 7.1 14 种事件（13 种对齐 goagent + 1 种 rice 扩展） [L324-L344]
+  - 7.2 事件顺序基线 [L345-L397]
+  - 7.3 会话持久化（宿主职责） [L398-L426]
+- 八、挂起与恢复 [L427-L473]
+- 九、取消 [L474-L507]
+- 十、控制平面 Registry [L508-L560]
+  - 10.1 状态机 [L531-L547]
+  - 10.2 RunHandle 方法 [L548-L560]
+- 十一、子代理 SubAgent [L561-L609]
+- 十二、WASM 目标 [L610-L617]
+- 十三、常见坑 [L618-L633]
+- 十四、配套示例 [L634-L646]
 
 # Rice 使用指南
 
-面向库使用者的完整说明：如何引入、配置、发起运行、读取事件、处理三种终局、挂起恢复、取消、控制平面与子代理。所有 API 以 `rice/src/` 实现为准，配套可运行示例为 `examples/usage_guide.rs`。
+面向库使用者的完整说明：如何引入、配置、发起运行、读取事件、处理三种终局、挂起恢复、取消、控制平面与子代理。所有 API 以当前 `src/` 实现为准，配套可运行示例为 `examples/usage_guide.rs`。
 
-相关主题：命令行用法见仓库 `rice/CLI.md`，工具开发见 `rice/TOOL_GUIDE.md`，钩子开发见 `rice/HOOK_GUIDE.md`，设计取舍见 `rice/DESIGN.md`。
+相关文档：命令行用法见 [CLI.md](CLI.md)，工具开发见 [TOOL_GUIDE.md](TOOL_GUIDE.md)，钩子开发见 [HOOK_GUIDE.md](HOOK_GUIDE.md)，设计取舍见 [DESIGN.md](DESIGN.md)。
 
 ## 一、引入
 
@@ -105,6 +106,7 @@ cargo run --example usage_guide -- "请用 bash 查看当前目录下有哪些�
 | `.timeout(Duration)` | 单次模型请求超时，默认 `600s` |
 | `.max_iterations(usize)` | 最大思考轮数，默认 `30` |
 | `.thinking(bool)` | 是否开启思考，默认 `true`；内置客户端为 `false` 时省略 `enable_thinking` 字段 |
+| `.echo_reasoning(bool)` | 历史消息是否回传 `reasoning_content`，默认 `true`；严格 OpenAI 端点请关闭 |
 | `.llm(llm)` | 注入自定义 `Llm` 客户端，跳过内置 OpenAI 兼容客户端 |
 | `.executor(executor)` | 注入自定义 `ToolExecutor`，跳过内置 `Toolbox`；此时 `.tool()` 注册的工具不会生效 |
 | `.hook(hook)` | 注册循环钩子，可重复调用；按 `priority()` 稳定升序执行 |
@@ -191,7 +193,7 @@ pub struct Message {
 ```
 
 - `Role`：`System`、`Developer`、`User`、`Assistant`、`Tool`。
-- `Part`：`Part::Text { text }`、`Part::Image { mime, data }`（`data` 为 base64）。
+- `Part`：`Part::Text { text }`、`Part::Image { mime, data }`（`data` 为 base64，类型是 `Arc<str>`：图片是上下文里唯一兆级字段，共享底层缓冲让每轮复制只搬指针）。
 - 构造器：`Message::system(text)`、`Message::user(text)`、`Message::tool(call_id, text)`；`message.text()` 拼接全部文本片段。
 - `ToolCall`：`id`、`name`、`arguments`（模型输出的原始 JSON 文本）；`ToolSpec`：`name`、`description`、`parameters`（JSON Schema）。
 
@@ -256,6 +258,7 @@ let out = Agent::ask("你好")
 
 - 请求地址固定为 `<base_url>/chat/completions`，末尾多余的 `/` 会被去掉；请求头 `Authorization: Bearer <api_key>`、`Content-Type: application/json`、`Accept: text/event-stream`。
 - 始终流式：`stream: true`、`stream_options.include_usage: true`；思考开启时发送 `"enable_thinking": true`，关闭时省略该字段（不发送 `false`）。
+- 历史消息的 `reasoning` 非空时按 `reasoning_content` 回传（DeepSeek / Qwen / Ollama 的多轮习惯）；`.echo_reasoning(false)` 时不发该字段，用于严格 OpenAI 端点。
 - 响应归一化为 `Chunk`：`Content`、`Thinking`、`ToolCall`、`Done { finish_reason, usage }`。`finish_reason` 取第一个非空值，`usage` 取最后一个非空值；`[DONE]` 或流结束保证产出一次 `Done`。
 - 思考增量兼容 `reasoning_content` 与 `reasoning`（Ollama 使用后者）；`refusal` 按正文内容处理；流内 `{"error": ...}` 帧转为 `LlmError::Protocol`。
 - 工具调用增量按 `index` 在核心里合并：`id` / `name` 后值覆盖，`arguments` 追加。
@@ -309,16 +312,16 @@ let out = Agent::ask("列一下当前目录")
 
 - `.tool()` 可重复调用；内置 `Toolbox` 按名称索引，重名时后注册的覆盖先注册的；发给模型的工具定义按名称字典序排序。
 - `.executor(...)` 会完全替代内置 `Toolbox`，此时 `.tool()` 注册的工具被忽略；自定义执行器必须自己返回 `tools()` 定义并分发 `execute()`。
-- 内置 `Bash` 工具：工具名 `bash`，参数 `command`，默认工作目录继承当前进程，单条命令超时 `120s`，输出上限 `256 KiB`（超出截断并标注丢弃字节数），Unix 下超时/取消会杀掉整个进程组，输出边读边丢（超出上限不占内存）；退出码非 0 返回错误，首行 `命令退出码 <code>`，其后附完整输出。`Bash` 仅在 native 目标提供，WASM 目标不包含该模块。
+- 内置 `Bash` 工具：工具名 `bash`，参数 `command`，默认工作目录继承当前进程，单条命令超时 `120s`，输出上限 `256 KiB`（超出截断并标注丢弃字节数），Unix 下超时/取消会杀掉整个进程组，输出边读边丢，超过上限的字节不会先进内存再截断；退出码非 0 返回错误，首行是 `命令退出码 <code>`，其后附上完整输出（编译错误、权限拒绝等真实原因靠它传给模型）。`Bash` 仅在 native 目标提供，WASM 目标不包含该模块。
 - 模型调用未注册工具时，内核回传 `rice: 未注册工具 "<name>"`；模型给出非法 JSON 参数时，工具不会被调用，回传 `工具执行失败: 参数解析失败: <原因>`；参数为空或全空白时按 `{}` 处理。
 
-工具编写、挂起授权、自定义执行器的完整说明见 `rice/TOOL_GUIDE.md`。
+工具编写、挂起授权、自定义执行器的完整说明见 [TOOL_GUIDE.md](TOOL_GUIDE.md)。
 
 ## 七、事件与流式输出
 
 `.on_event(f)` 接收 `Fn(Event) + Send + Sync + 'static`，内核在循环中同步调用。回调里不要做阻塞操作；需要异步处理时，在闭包里向 channel 发送消息，由宿主任务消费。重复调用 `.on_event` 会覆盖前一个回调，多路消费请在一个闭包内分发。
 
-### 7.1 13 种事件
+### 7.1 14 种事件（13 种对齐 goagent + 1 种 rice 扩展）
 
 | 变体 | 线格式 `type` | 载荷 | 触发时机 |
 |---|---|---|---|
@@ -330,6 +333,7 @@ let out = Agent::ask("列一下当前目录")
 | `LoopEnd { iteration }` | `loop_end` | 迭代号（从 0 开始） | 一轮工具全部执行完、进入下一轮前 |
 | `ToolExecStart { name, call_id, args }` | `tool_exec_start` | 工具名、调用 ID、解析后的参数（解析失败为 `null`） | 每次工具执行前 |
 | `ToolExecEnd { name, call_id, duration, success, result, error }` | `tool_exec_end` | 执行结果或错误 | 工具成功/失败后；挂起路径不发 |
+| `MessageAppended(Message)` | `message_appended` | 单条消息 | 每条消息首次进入本次运行的上下文（含起始 system / 历史 / 首问） |
 | `MessagesSnapshot(Arc<[Message]>)` | `messages_snapshot` | 消息快照 | 每轮循环末与挂起前 |
 | `Suspend(ExternalInputRequest)` | `suspend` | 挂起请求 | 工具返回挂起时 |
 | `FinalAnswer(String)` | `final_answer` | 最终答案文本 | 无工具调用的终局轮 |
@@ -343,13 +347,16 @@ let out = Agent::ask("列一下当前目录")
 正常工具循环（每轮）：
 
 ```text
+（起始上下文：message_appended 每条一次）
 （流式增量：thinking_delta / content_delta / tool_use_delta）
 thinking_done
 token_usage
+message_appended（本轮 assistant 消息）
 stop(tool_loop)
 tool_exec_start
 tool_exec_end
-（同一轮多个工具按串行顺序重复 start/end）
+message_appended（tool 结果）
+（同一轮多个工具按串行顺序重复 start/end/appended）
 loop_end
 messages_snapshot
 ```
@@ -360,6 +367,7 @@ messages_snapshot
 （流式增量）
 thinking_done
 token_usage
+message_appended（assistant）
 final_answer
 complete
 stop(finished)
@@ -386,6 +394,35 @@ stop(suspended)
 ```bash
 cargo run --example stream -- "你好"
 ```
+
+### 7.3 会话持久化（宿主职责）
+
+内核不存会话、不做压缩，只负责把"进入上下文的每条消息"和"终局完整上下文"交出来。落盘与恢复都在宿主：
+
+- **落盘**：订阅 `Event::MessageAppended`，每条写一行 JSON（append-only，崩溃安全）。不要每轮重写 `messages_snapshot`，那是全量深拷贝。
+- **恢复**：读回 JSON 行，交给 `.history(loaded)`。起始上下文也会逐条广播 `message_appended`，所以重放事件流得到的序列与 `Outcome::messages()` 逐条相等。
+- **失败路径**：`run()` 返回 `Err` 时**没有** `messages` 载荷（`Error` 的六个变体都不带上下文）。此时唯一来源是 `Event::Complete`——它在全部终止路径上、`stop` 之前各发一次。不要 `?` 一抛就把上下文丢了。
+- **两个必须处理的坑**：
+  1. 历史首条是 `system` 时不要再调 `.system(...)`。`build_messages` 的顺序是"先 system 再 history"，重复设置会得到两条 system。
+  2. `reasoning` 不要原样落盘回灌：严格 OpenAI 兼容端点会拒绝回传的 `reasoning_content`。落盘时清空该字段，或全局设 `.echo_reasoning(false)`。
+
+最小骨架：
+
+```rust
+let history = load_jsonl(&path)?;
+let out = Agent::ask(question)
+    .history(history) // 已有 system 时不要再 .system()
+    .on_event(move |e| {
+        if let Event::MessageAppended(mut m) = e {
+            m.reasoning = None; // 思考内容不回传
+            append_jsonl(&path, &m);
+        }
+    })
+    .run()
+    .await?;
+```
+
+完整可运行代码见 `examples/session.rs`。起始上下文也会逐条广播，恢复时必须跳过已持久化的条数，否则历史会被重复写入；示例用 `AtomicUsize` 计数跳过。
 
 ## 八、挂起与恢复
 
@@ -584,14 +621,15 @@ let out = Agent::ask("把“列出当前目录文件”这个任务派发给子�
 2. `.executor(...)` 与 `.tool(...)` 同时使用时，`.tool()` 注册的工具被忽略，需要由自定义执行器提供工具定义与分发。
 3. `AfterLLM` 返回 `Append` 时，如果本轮没有工具调用，循环会立刻以 `Answer` 结束，追加的消息进入 `messages` 与 `Complete`，但不会再发送给模型。
 4. `Outcome::Aborted` 是正常返回，`stop()` 为 `Finished`，不是 `Error`。
-5. 工具返回 `Err` 不会让 `run()` 失败，只会变成 `工具执行失败: ...` 回传给模型；若模型一直失败直到轮数耗尽，最终是 `Error::MaxIterations`。
+5. 工具返回 `Err` 不会让 `run()` 失败，只会变成 `工具执行失败: ...` 回传给模型（`Bash` 的错误文本会带完整输出）；若模型一直失败直到轮数耗尽，最终是 `Error::MaxIterations`。
 6. 挂起后恢复必须补对应 `tool_call_id` 的 `tool` 消息；内核不会自动重跑挂起的工具。
-7. `.history()` 多次调用是前置拼接，后调用的排在前面；续聊时注意不要把旧的 `system` 消息和新的 `.system()` 重复叠加。
+7. `.history()` 多次调用是前置拼接，后调用的排在前面；续聊时注意不要把旧的 `system` 消息和新的 `.system()` 重复叠加（见 7.3）。
 8. `.image()` 只附到最后一条消息，且依赖本地文件读取；WASM 环境请直接构造 `Message`。
 9. 注入自定义 `OpenAi` 时，`enable_thinking` 由 `OpenAi` 自己的 `.thinking(...)` 决定，模型名由 Agent 的 `.model(...)` 决定。
 10. `Registry` 不会自动清理终态条目，长期运行的宿主需要定期 `unregister`；终态 ID 不可复用。
 11. 工具结果会进入上下文并在后续每一轮重新发送，工具输出应尽量精简并自行截断。
 12. 内核不捕获工具 panic；工具实现中避免 `unwrap` 与越界索引，参数错误返回 `Err`。
+13. 失败路径（取消、断网、轮数耗尽）的上下文只能从 `Event::Complete` 取；只看 `run()` 的返回值会丢掉整段会话。
 
 ## 十四、配套示例
 
@@ -604,4 +642,5 @@ let out = Agent::ask("把“列出当前目录文件”这个任务派发给子�
 | `examples/hooks.rs` | 钩子基础示例 | `cargo run --example hooks -- "问题"` |
 | `examples/hook_guide.rs` | 钩子开发指南配套：优先级、Append、审计、Abort/Fail、LIFO | `cargo run --example hook_guide -- --abort` |
 | `examples/subagent.rs` | SubAgent 工具 + 宿主派发器 | `cargo run --example subagent` |
+| `examples/session.rs` | 会话持久化：JSONL 落盘 + 重放恢复 | `cargo run --example session -- /tmp/chat.jsonl 你好` |
 | `examples/browser/` | 浏览器 wasm 示例 | 见 README 的 WASM 节 |

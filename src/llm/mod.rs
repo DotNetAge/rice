@@ -1,7 +1,9 @@
 //! 模型接口与内置 OpenAI 兼容客户端。
 
+#[cfg(feature = "openai")]
 pub mod openai;
-pub mod sse;
+#[cfg(feature = "openai")]
+mod sse;
 
 use std::pin::Pin;
 
@@ -12,6 +14,7 @@ use crate::context::RunCx;
 use crate::error::LlmError;
 use crate::message::{Message, ToolCallDelta, ToolSpec, Usage};
 
+#[cfg(feature = "openai")]
 pub use openai::OpenAi;
 
 /// 一轮模型请求。

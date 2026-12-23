@@ -124,11 +124,19 @@ impl Llm for FixedLlm {
 
 ### 6. 事件
 
-`.on_event(f)` 只保留一个回调，重复调用会覆盖；回调同步执行，不要阻塞。13 种事件：
+`.on_event(f)` 只保留一个回调，重复调用会覆盖；回调同步执行，不要阻塞。14 种事件（13 种对齐 goagent + 1 种 rice 扩展）：
 
-`thinking_delta`、`content_delta`、`tool_use_delta`、`thinking_done`、`token_usage`、`loop_end`、`tool_exec_start`、`tool_exec_end`、`messages_snapshot`、`suspend`、`final_answer`、`stop`、`complete`。
+`thinking_delta`、`content_delta`、`tool_use_delta`、`thinking_done`、`token_usage`、`loop_end`、`tool_exec_start`、`tool_exec_end`、`message_appended`、`messages_snapshot`、`suspend`、`final_answer`、`stop`、`complete`。
 
-正常轮次顺序：流式增量 → `thinking_done` → `token_usage` → `stop(tool_loop)` → 每个工具 `tool_exec_start`/`tool_exec_end` → `loop_end` → `messages_snapshot`。最终轮：流式增量 → `thinking_done` → `token_usage` → `final_answer` → `complete` → `stop(finished)`。
+正常轮次顺序：`message_appended`（起始上下文，每条一次）→ 流式增量 → `thinking_done` → `token_usage` → `message_appended`（assistant）→ `stop(tool_loop)` → 每个工具 `tool_exec_start`/`tool_exec_end`/`message_appended` → `loop_end` → `messages_snapshot`。最终轮：流式增量 → `thinking_done` → `token_usage` → `message_appended`（assistant）→ `final_answer` → `complete` → `stop(finished)`。
+
+### 6.1 会话持久化
+
+- 落盘只订阅 `message_appended`（append-only，每条一行 JSON）；不要每轮重写 `messages_snapshot`。
+- 恢复：读回 JSON 行 → `.history(loaded)`。历史首条是 `system` 时不要再 `.system(...)`，否则上下文出现两条 system。
+- 落盘清空 `reasoning`（或全局设 `.echo_reasoning(false)`），否则严格端点拒绝回传的 `reasoning_content`。
+- `Err` 路径（取消 / 断网 / 轮数耗尽）没有 `messages` 载荷，上下文只能从 `complete` 事件取，不能只看 `run()` 返回值。
+- 重放 `message_appended` 必须与 `Outcome::messages()` 逐条相等；完整示例见 `examples/session.rs`。
 
 挂起路径：`stop(tool_loop)` → `tool_exec_start` → `messages_snapshot` → `suspend` → `complete` → `stop(suspended)`；不发 `tool_exec_end` 与 `loop_end`。错误/中止/轮数耗尽：`complete` → `abort` 钩子（LIFO，无事件）→ `stop(error|max_iterations|finished)`。
 

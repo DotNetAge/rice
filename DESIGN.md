@@ -289,7 +289,7 @@ let out = Agent::ask("把这个任务拆给子代理")
 | `Agent.RuntimeID()` | `Outcome::run_id()` / `RunHandle::id()` | |
 | 流式与非流式两条 LLM 路径 | 单一流式路径 | 见 3.9 差异说明 |
 
-### 3.3 事件（13 种，名称与载荷对齐）
+### 3.3 事件（14 种：13 种对齐 goagent + 1 种 rice 扩展）
 
 `Event` 为 enum，`#[serde(tag = "type", content = "data", rename_all = "snake_case")]`，`type` 字符串与 goagent 的 `EventType` 完全一致，宿主可直接转发 JSON-RPC。
 
@@ -303,6 +303,7 @@ let out = Agent::ask("把这个任务拆给子代理")
 | `loop_end` | `LoopEnd { iteration }` | — | 一轮工具全部执行完 |
 | `tool_exec_start` | `ToolExecStart { name, call_id, args }` | `args: Value` | 每个工具执行前 |
 | `tool_exec_end` | `ToolExecEnd { name, call_id, duration, success, result, error }` | 同 goagent 字段 | 工具执行后（挂起不发） |
+| —（rice 扩展） | `MessageAppended(Message)` | 单条消息 | 每条消息首次进入本次运行的上下文（含起始 system / 历史 / 首问） |
 | `messages_snapshot` | `MessagesSnapshot(Arc<[Message]>)` | 完整上下文不可变快照 | 每轮循环末 + 挂起前 |
 | `suspend` | `Suspend(ExternalInputRequest)` | 挂起请求 | 工具返回挂起 |
 | `final_answer` | `FinalAnswer(String)` | 最终答案 | 无工具调用的终局 |
@@ -783,7 +784,8 @@ run(self) -> Result<Outcome, Error>:
 - **消息序列**：`system?` + `history`（含挂起恢复时补入的 `role=tool`）。`Agent::ask(q)` 的历史初始为 `[user(q)]`；`.history(msgs)` 前插；`.resume(msgs)` 直接以 `msgs` 为历史、不追加新问题。`images` 只附在最后一条历史消息的 content 尾部（历史为空时无效果，与 goagent 一致）。
 - **流式归一化**：`round()` 消费 `LlmStream`，把 `Chunk::Content` / `Thinking` / `ToolCall` 同时累积进消息并发出 `ContentDelta` / `ThinkingDelta` / `ToolUseDelta`；流结束后发一次 `ThinkingDone`。`Chunk::Done` 只出现一次，携带 `finish_reason` 与 `usage`。
 - **工具调用参数**：`arguments` 保持模型输出的原始 JSON 文本（不重排键序，保证上下文前缀稳定）；执行前解析为 `Value`，解析失败不调用工具，直接回传 `工具执行失败: 参数解析失败: <err>`。
-- **快照**：`Arc<[Message]>` 不可变、零拷贝（`Vec<Message>` 转 `Arc<[Message]>` 时一次分配）。发出后内核继续追加不影响快照。
+- **快照**：`Arc<[Message]>` 不可变、零拷贝（`Vec<Message>` 转 `Arc<[Message]>` 时一次分配）。发出后内核继续追加不影响快照。终局三态（Answer / Suspended / Aborted）各自的上下文只转换一次 `Arc`，`Complete` 与 `Outcome` 共用同一份。
+- **持久化**：`MessageAppended` 是唯一为 append-only 落盘设计的通路，每条消息一次、O(1)；`MessagesSnapshot` 每轮重发全量快照（`Vec` 深拷贝），只适合调试与全量消费者。宿主重放 `MessageAppended` 得到的序列与 `Outcome::messages()` 逐条相等。
 - **历史只追加**：内核只 `push` 消息，从不删改已有消息；`Outcome::messages` 与 `MessagesSnapshot` 是宿主下一轮 `history`/`resume` 的唯一来源。
 - **取消**：`Cancel` 令牌在每个迭代边界、每个工具调用前检查；在 `llm.stream()`、工具执行、超时等待处与 `cancelled()` 做 `select`；`Bash` 启动前也检查取消。取消路径以 `Error::Cancelled` 收尾并触发 Abort 钩子（`AbortReason::Error`）。
 - **错误文本**：模型可见文案与 goagent 逐字一致（`工具执行失败: …`、`达到最大思考轮数，仍未得到最终答案` 等）。
@@ -793,16 +795,19 @@ run(self) -> Result<Outcome, Error>:
 以下序列是内核的规范性顺序（golden 测试逐项断言），其中非流式 trace 对齐 goagent README 实测记录，Rust 版在其之前多出增量事件，其余顺序一致：
 
 ```text
-token_usage(0) → stop(tool_loop) → tool_exec_start → tool_exec_end
-→ loop_end(0) → messages_snapshot → token_usage(1)
+message_appended*(起始上下文) → token_usage(0) → message_appended(assistant)
+→ stop(tool_loop) → tool_exec_start → tool_exec_end → message_appended(tool)
+→ loop_end(0) → messages_snapshot → token_usage(1) → message_appended(assistant)
 → final_answer → complete → stop(finished)
 ```
+
+`message_appended*` 表示起始上下文的每条消息各一次（`system?` + 历史 + 首问）。
 
 流式尾部：
 
 ```text
-… thinking_delta* → content_delta* → thinking_done → token_usage(1)
-→ final_answer → complete → stop(finished)
+message_appended(首问) → thinking_delta* → content_delta* → thinking_done → token_usage(1)
+→ message_appended(assistant) → final_answer → complete → stop(finished)
 ```
 
 挂起：
@@ -810,6 +815,8 @@ token_usage(0) → stop(tool_loop) → tool_exec_start → tool_exec_end
 ```text
 tool_exec_start → messages_snapshot → suspend → complete → stop(suspended)
 ```
+
+挂起前不发 `message_appended`：挂起工具尚未产出结果，其 `role=tool` 消息由宿主的恢复调用补入。
 
 钩子中止 / 出错 / 轮数耗尽：
 
@@ -920,6 +927,8 @@ pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, LlmError>> 
 - native：`reqwest`（`default-features = false`，`rustls-tls`、`json`、`stream`；进程级 `OnceLock` 共享连接池）、`tokio`（`io-util`、`process`、`time`、`macros`，供 Bash 与传输内部使用）、`libc`（unix 进程组）
 - wasm：`wasm-bindgen`、`wasm-bindgen-futures`、`js-sys`、`web-sys`（`Request`、`RequestInit`、`Response`、`ReadableStream`、`ReadableStreamDefaultReader`、`AbortController`、`AbortSignal`、`Headers`、`Window`）
 - dev：`tokio`（`rt-multi-thread`、`macros`、`time`、`io-util`、`net`）
+
+**feature 边界**：`default = ["openai"]`。`openai` 控制 `reqwest` 与 wasm 绑定（`wasm-bindgen` / `wasm-bindgen-futures` / `js-sys` / `web-sys`），关闭后不注入 `Llm` 时 `run()` 返回 `Error::Config`，`rice` 二进制因 `required-features` 不构建。`tokio` 不属于该 feature：Bash（`tokio::process`）与图片读取（`spawn_blocking`）依赖它，所以 native 侧始终存在。实测依赖规模（`cargo tree -e normal`）：默认 133 个 crate，`--no-default-features` 39 个，差额 94 个全部来自内置 HTTP 客户端。
 - 不使用：tokio 全量、hyper、anyhow、thiserror、tracing、uuid（run id 用 `getrandom` 16 字节转 hex，与 goagent 格式一致）
 
 ## 八、模块结构
@@ -972,7 +981,7 @@ rice/
 
 ## 九、测试结构
 
-默认 `cargo test` 不触网，共 107 个测试（103 个库测试 + 3 个 CLI 单元测试 + 1 个 CLI 端到端测试）+ 1 个文档测试，按职责分布：
+默认 `cargo test` 不触网，共 110 个测试（104 个库测试 + 3 个 CLI 单元测试 + 1 个 CLI 端到端测试 + 1 个未设 `RICE_BASE_URL` 时直接通过的 live 测试 + 1 个会话持久化集成测试）+ 1 个文档测试，按职责分布：
 
 1. **协议层单元测试**（`llm/sse.rs`、`llm/openai.rs`）：
    - `sse` 解码器：分片边界（跨 chunk 行、CRLF、多字节字符切断、注释行、`[DONE]`）。
