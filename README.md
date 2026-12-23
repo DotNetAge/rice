@@ -161,7 +161,7 @@ cargo check --target wasm32-unknown-unknown --lib
 cargo test
 ```
 
-115 个测试（108 库 + 1 文档 + 3 CLI 单测 + 1 CLI 端到端 + 1 live 跳过占位 + 1 会话持久化），默认不触网：内核 golden 事件序列、流式累积与 EOF 残留事件刷新、工具错误与未注册工具文案、参数解析失败、钩子优先级/Append/Abort/Fail/LIFO、挂起时序与恢复、`max_iterations`、取消（含工具间取消）、Registry 状态机与 `by_task`、SubAgent 协议与嵌套派发、Bash 超时/进程组/流式截断/失败保留输出/工作目录、SSE 解码与 OpenAI 分片归一化（含 `echo_reasoning` 开关）、`message_appended` 重放与终局上下文逐条相等、工具索引越界转协议错误、`resume` 带图片另起 user 消息、等待者 drop 摘除 waker、CLI 自动加载 `AGENTS.md`（端到端验证 system 消息注入）。
+119 个测试（112 库 + 1 文档 + 3 CLI 单测 + 1 CLI 端到端 + 1 live 跳过占位 + 1 会话持久化），默认不触网：内核 golden 事件序列、流式累积与 EOF 残留事件刷新、工具错误与未注册工具文案、参数解析失败、钩子优先级/Append/Abort/Fail/LIFO、挂起时序与恢复、`max_iterations`、取消（含工具间取消）、Registry 状态机与 `by_task`、SubAgent 协议与嵌套派发、Bash 超时/进程组/流式截断/失败保留输出/工作目录、SSE 解码与 OpenAI 分片归一化（含 `echo_reasoning` 开关）、`message_appended` 重放与终局上下文逐条相等、工具索引越界转协议错误、`resume` 带图片另起 user 消息、等待者 drop 摘除 waker、tool 配对规范化、空 content 线格式补空串、CLI 自动加载 `AGENTS.md`（端到端验证 system 消息注入）。
 
 真实端点联调不进入默认测试：
 

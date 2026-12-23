@@ -16,7 +16,7 @@ use crate::hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
 #[cfg(feature = "openai")]
 use crate::llm::OpenAi;
 use crate::llm::{ChatRequest, Chunk, Llm};
-use crate::message::{Message, Part, ToolCallDelta, ToolSpec, Usage};
+use crate::message::{Message, Part, Role, ToolCallDelta, ToolSpec, Usage};
 use crate::runtime::{Registry, RunId, TaskId, new_run_id};
 use crate::suspend::ExternalInputRequest;
 use crate::tool::{Tool, ToolExecutor, ToolOutcome, Toolbox};
@@ -43,6 +43,9 @@ type EventFn = Arc<dyn Fn(Event) + Send + Sync>;
 /// 单轮允许的工具调用数量上限。`ToolCallDelta.index` 来自模型输出，属于不可信输入：
 /// 不设上界时一个异常 index 就能让累积器按它扩容到任意大小。
 const MAX_TOOL_CALLS_PER_TURN: usize = 64;
+
+/// 孤儿 `tool_call` 的补位文案。模型可见，逐字固定。
+const MISSING_TOOL_RESULT: &str = "工具调用未执行: 会话在结果返回前中断";
 
 /// 一次运行的终局结果。
 #[derive(Clone, Debug)]
@@ -682,6 +685,49 @@ async fn exec_loop(
     result
 }
 
+/// 请求前规范化 tool 调用配对。
+///
+/// OpenAI 兼容端点里 DeepSeek 这一类对配对是硬校验：assistant 声明的每个
+/// `tool_call` 都必须有同 id 的 `role=tool` 回应，`tool` 消息也不许没有出处，
+/// 且必须紧跟在对应的 assistant 之后。少一条或错位就整轮 400，会话就此作废。
+/// 而错位和孤儿是内核自己会制造的：挂起在第 k 个工具上提前返回、工具循环中途
+/// 取消，后面的调用就没有结果；钩子在工具执行前 `Append` 一条消息，也会把它
+/// 插到 assistant 与工具结果之间。
+///
+/// 所以这里按"assistant 拥有它的工具结果"重排：每个 assistant 后面紧跟其
+/// `tool_call` 对应的结果（缺的补一条说明性消息），其余消息保持相对顺序，
+/// 无出处的 `tool` 消息丢弃。只作用于请求副本，不改内核 `messages`。
+fn normalize_tool_pairs(messages: &[Message]) -> Vec<Message> {
+    use std::collections::HashMap;
+
+    let mut results: HashMap<&str, &Message> = HashMap::new();
+    for msg in messages {
+        if msg.role == Role::Tool
+            && let Some(id) = &msg.tool_call_id
+        {
+            results.entry(id.as_str()).or_insert(msg);
+        }
+    }
+
+    let mut out: Vec<Message> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if msg.role == Role::Tool {
+            // 结果统一由所属 assistant 输出，避免落在 assistant 之前或被打断。
+            continue;
+        }
+        out.push(msg.clone());
+        if msg.role == Role::Assistant {
+            for call in &msg.tool_calls {
+                match results.get(call.id.as_str()) {
+                    Some(result) => out.push((*result).clone()),
+                    None => out.push(Message::tool(&call.id, MISSING_TOOL_RESULT)),
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn round(
     cfg: &RunCfg,
     cx: &RunCx,
@@ -691,7 +737,7 @@ async fn round(
 ) -> Result<(Message, String, Option<Usage>), Error> {
     let req = ChatRequest {
         model: cfg.model.clone(),
-        messages: messages.to_vec(),
+        messages: normalize_tool_pairs(messages),
         tools: tools.to_vec(),
         temperature: cfg.temperature,
         thinking: cfg.thinking,
@@ -1811,7 +1857,11 @@ mod tests {
     #[tokio::test]
     async fn resume_uses_given_messages_without_question() {
         let mock = MockLlm::new(vec![content_chunks("继续完成")]);
-        let history = vec![Message::user("hi"), Message::tool("call_1", "已授权")];
+        let history = vec![
+            Message::user("hi"),
+            assistant_with_calls(&["call_1"]),
+            Message::tool("call_1", "已授权"),
+        ];
         let out = Agent::resume(history.clone())
             .llm(mock.clone())
             .run()
@@ -1819,7 +1869,7 @@ mod tests {
             .unwrap();
         assert_eq!(out.answer(), Some("继续完成"));
         assert_eq!(mock.requests()[0].messages, history);
-        assert_eq!(out.messages().len(), 3);
+        assert_eq!(out.messages().len(), 4);
     }
 
     #[tokio::test]
@@ -1885,6 +1935,83 @@ mod tests {
             "越界工具索引应转为协议错误，得到 {err:?}"
         );
         assert_eq!(mock.call_count(), 1, "不应再发起第二轮请求");
+    }
+
+    fn assistant_with_calls(ids: &[&str]) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: Vec::new(),
+            reasoning: None,
+            tool_calls: ids
+                .iter()
+                .map(|id| crate::message::ToolCall {
+                    id: (*id).to_string(),
+                    name: "bash".to_string(),
+                    arguments: "{}".to_string(),
+                })
+                .collect(),
+            tool_call_id: None,
+        }
+    }
+
+    #[test]
+    fn normalize_backfills_orphan_calls_and_drops_orphan_results() {
+        let msgs = vec![
+            Message::user("开始"),
+            // call_a 有结果，call_b 没有 → 必须补
+            assistant_with_calls(&["call_a", "call_b"]),
+            Message::tool("call_a", "结果"),
+            // 无出处的结果 → 必须丢，否则端点拒绝整轮
+            Message::tool("ghost", "凭空出现"),
+            Message::user("继续"),
+        ];
+        let out = normalize_tool_pairs(&msgs);
+        let roles: Vec<Role> = out.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::User,
+                Role::Assistant,
+                Role::Tool,
+                Role::Tool,
+                Role::User
+            ],
+            "补齐应紧跟 assistant 与已有结果之后，无出处的结果应消失: {out:?}"
+        );
+        assert_eq!(out[2].tool_call_id.as_deref(), Some("call_a"));
+        assert_eq!(out[3].tool_call_id.as_deref(), Some("call_b"));
+        assert_eq!(out[3].text(), MISSING_TOOL_RESULT);
+    }
+
+    #[test]
+    fn normalize_leaves_paired_history_untouched() {
+        let msgs = vec![
+            Message::user("开始"),
+            assistant_with_calls(&["c1"]),
+            Message::tool("c1", "输出"),
+            Message::user("继续"),
+        ];
+        assert_eq!(normalize_tool_pairs(&msgs), msgs);
+    }
+
+    #[tokio::test]
+    async fn orphan_tool_call_is_backfilled_in_actual_request() {
+        let mock = MockLlm::new(vec![content_chunks("ok")]);
+        let history = vec![
+            Message::user("跑两个命令"),
+            assistant_with_calls(&["call_1", "call_2"]),
+            Message::tool("call_1", "第一个的结果"),
+        ];
+        Agent::resume(history)
+            .llm(mock.clone())
+            .run()
+            .await
+            .unwrap();
+        let sent = &mock.requests()[0].messages;
+        assert_eq!(sent.len(), 4, "缺结果的调用必须补一条: {sent:?}");
+        assert_eq!(sent[3].role, Role::Tool);
+        assert_eq!(sent[3].tool_call_id.as_deref(), Some("call_2"));
+        assert!(!sent[3].text().is_empty());
     }
 
     #[test]
@@ -2304,12 +2431,12 @@ mod tests {
                 Role::User,
                 Role::User,
                 Role::Assistant,
-                Role::User,
-                Role::Tool
+                Role::Tool,
+                Role::User
             ]
         );
-        assert_eq!(reqs[1].messages[3].text(), "轮后附加");
-        assert_eq!(reqs[1].messages[4].text(), "hi");
+        assert_eq!(reqs[1].messages[3].text(), "hi");
+        assert_eq!(reqs[1].messages[4].text(), "轮后附加");
         assert_eq!(out.messages().len(), 6);
 
         // 同优先级稳定排序：注册顺序 B 先于 A

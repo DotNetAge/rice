@@ -22,11 +22,12 @@
 ## 3. 行为契约（逐字固定，禁止擅改）
 
 - 事件：14 种变体（13 种对齐 goagent + 1 种 rice 扩展 `MessageAppended`）、`StopReason`、事件顺序以 `DESIGN.md` 5.3 为基线（正常轮 / 最终轮 / 挂起 / 错误四条路径）。
-- 文案逐字：`工具执行失败: <err>`；`rice: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`命令退出码 <code>`（Bash 首行，其后换行附上完整输出）；SubAgent 回执与 `派发被拒绝：` / `派发失败：`。
+- 文案逐字：`工具执行失败: <err>`；`rice: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`工具调用未执行: 会话在结果返回前中断`；`命令退出码 <code>`（Bash 首行，其后换行附上完整输出）；SubAgent 回执与 `派发被拒绝：` / `派发失败：`。
 - 默认值：`base_url=http://localhost:11434/v1`、`model=minicpm-v4.6:latest`、`api_key=ollama`、`temperature=0.7`、`timeout=600s`、`max_iterations=30`、`thinking=true`、`echo_reasoning=true`；Bash `timeout=120s`、输出上限 `262144` 字节。
 - 配置优先级：builder > 环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL`（空串视为未设置）> 默认值。
 - 注入 `OpenAi`：模型名取 `ChatRequest.model`；`enable_thinking` 取 `OpenAi` 自身 `.thinking()`；`reasoning_content` 回传取 `.echo_reasoning()`（默认开启）。
 - `Outcome` 三态、`ToolOutcome::{Done,Suspend}`、`Error` 变体、`StopReason` 语义禁止随意增删；`Outcome::Aborted` 的 `stop()` 是 `Finished`。
+- **tool 配对**：每次请求前 MUST 调 `normalize_tool_pairs` 重排副本（assistant 后紧跟同 id 的 tool 结果、缺结果补 `工具调用未执行: 会话在结果返回前中断`、无出处 tool 消息丢弃）。删掉这一步，DeepSeek 一类严格端点会以 400 让整个会话作废。该函数 MUST 只作用于请求副本，NEVER 改写内核 `messages` 或 `message_appended` 流。
 - **工具索引上界**：`ToolCallDelta.index` 属于不可信输入，单轮工具调用数上限 `MAX_TOOL_CALLS_PER_TURN = 64`；越界 MUST 转成 `Error::Llm(LlmError::Protocol)`，NEVER 静默丢弃或按 index 扩容。
 - **图片归属**：`.image()` 必须落在 user 消息上——末尾是 user 就并入，否则另起一条 user；NEVER 追加到 assistant / tool 消息。
 - `on_event` 同步执行，NEVER 阻塞或做长同步 IO；重复调用只保留最后一个。

@@ -163,7 +163,7 @@ let done = Agent::resume(history).tool(TransferMoney).run().await?;
 ```
 
 - 内核不会在恢复时自动重跑挂起的工具；宿主批准后自行执行动作，把结果写入 `tool` 消息。
-- 同一 assistant 消息多个工具调用时串行执行，遇到第一个挂起立即返回；后续调用未执行且没有 `tool` 结果，端点要求配对时宿主补 `Message::tool`。
+- 同一 assistant 消息多个工具调用时串行执行，遇到第一个挂起立即返回；后续调用未执行且没有 `tool` 结果。宿主不用补：每次请求前内核会规范化配对（缺结果补 `工具调用未执行: 会话在结果返回前中断`、误位结果归拢到所属 assistant 之后、无出处 `tool` 消息丢弃），否则 DeepSeek 一类严格端点整轮 400。
 - 挂起在 `Registry` 中结算为 `Completed`；恢复用新 `run_id`、相同 `task_id` 关联。
 
 ### 9. 取消

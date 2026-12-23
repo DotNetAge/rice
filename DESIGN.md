@@ -787,6 +787,7 @@ run(self) -> Result<Outcome, Error>:
 - **消息序列**：`system?` + `history`（含挂起恢复时补入的 `role=tool`）。`Agent::ask(q)` 的历史初始为 `[user(q)]`；`.history(msgs)` 前插；`.resume(msgs)` 直接以 `msgs` 为历史、不追加新问题。`images` 并入末尾 user 消息的 content；末尾不是 user（`resume` 且历史以 assistant/tool 结尾）时另起一条 user 消息承载，NEVER 挂到 assistant/tool 上——那会把图片归给错误的一方。
 - **流式归一化**：`round()` 消费 `LlmStream`，把 `Chunk::Content` / `Thinking` / `ToolCall` 同时累积进消息并发出 `ContentDelta` / `ThinkingDelta` / `ToolUseDelta`；流结束后发一次 `ThinkingDone`。`Chunk::Done` 只出现一次，携带 `finish_reason` 与 `usage`。
 - **工具调用参数**：`arguments` 保持模型输出的原始 JSON 文本（不重排键序，保证上下文前缀稳定）；执行前解析为 `Value`，解析失败不调用工具，直接回传 `工具执行失败: 参数解析失败: <err>`。
+- **tool 配对规范化**：每次请求前对副本重排一次——每个 assistant 的 `tool_call` 后紧跟同 id 的 `role=tool` 结果，缺结果的补 `工具调用未执行: 会话在结果返回前中断`，无出处的 `tool` 消息丢弃。DeepSeek 一类严格端点对配对是硬校验，少一条或错位即整轮 400、会话作废；而错位是内核自己会造的（挂起在第 k 个工具提前返回、工具循环中途取消、钩子在工具执行前 `Append`）。只作用于请求副本，不改内核 `messages` 与 `message_appended` 流。线格式上 user/tool/system 即使 content 为空也 MUST 发出空字符串的 content 字段——省略整个字段会被严格端点当必填缺失处理；只有带 `tool_calls` 的 assistant 允许省略 content。
 - **工具数量上界**：单轮工具调用数上限 64（`MAX_TOOL_CALLS_PER_TURN`）。`ToolCallDelta.index` 来自模型输出、属于不可信输入，越界 MUST 以 `Error::Llm(LlmError::Protocol)` 终止本轮，不按 index 扩容、不静默丢弃。
 - **快照**：`Arc<[Message]>` 不可变、零拷贝（`Vec<Message>` 转 `Arc<[Message]>` 时一次分配）。发出后内核继续追加不影响快照。终局三态（Answer / Suspended / Aborted）各自的上下文只转换一次 `Arc`，`Complete` 与 `Outcome` 共用同一份。
 - **持久化**：`MessageAppended` 是唯一为 append-only 落盘设计的通路，每条消息一次、O(1)；`MessagesSnapshot` 每轮重发全量快照（`Vec` 深拷贝），只适合调试与全量消费者。宿主重放 `MessageAppended` 得到的序列与 `Outcome::messages()` 逐条相等。
@@ -987,7 +988,7 @@ rice/
 
 ## 九、测试结构
 
-默认 `cargo test` 不触网，共 114 个测试（108 个库测试 + 3 个 CLI 单元测试 + 1 个 CLI 端到端测试 + 1 个未设 `RICE_BASE_URL` 时直接通过的 live 测试 + 1 个会话持久化集成测试）+ 1 个文档测试，按职责分布：
+默认 `cargo test` 不触网，共 118 个测试（112 个库测试 + 3 个 CLI 单元测试 + 1 个 CLI 端到端测试 + 1 个未设 `RICE_BASE_URL` 时直接通过的 live 测试 + 1 个会话持久化集成测试）+ 1 个文档测试，按职责分布：
 
 1. **协议层单元测试**（`llm/sse.rs`、`llm/openai.rs`）：
    - `sse` 解码器：分片边界（跨 chunk 行、CRLF、多字节字符切断、注释行、`[DONE]`）。
@@ -998,7 +999,7 @@ rice/
    - 工具错误文本、未注册工具文本、参数解析失败文本；
    - 钩子优先级/稳定排序/Append/Abort/Fail/LIFO Abort 触发条件；
    - 挂起时序与恢复（`resume` 补 tool 消息后跑完）；
-   - `max_iterations`、取消令牌、工具索引越界转协议错误、`resume` 带图片时另起 user 消息、等待者 drop 后摘除 waker、Registry 状态机（Pending/Running/Completed/Failed/Cancelled、`by_task` 优先级、`fail/complete` 仅 Pending、终态保留与复用报错）。
+   - `max_iterations`、取消令牌、工具索引越界转协议错误、`resume` 带图片时另起 user 消息、等待者 drop 后摘除 waker、tool 配对规范化（补孤儿、丢无出处、钩子打断后归拢）、空 content 的线格式补空串、Registry 状态机（Pending/Running/Completed/Failed/Cancelled、`by_task` 优先级、`fail/complete` 仅 Pending、终态保留与复用报错）。
 3. **goagent 41 个测试的对应实现**（另含 Rust 侧补充测试：SSE EOF 刷新、工具间取消等）：`agent_test` → `agent.rs`、`events_test` → `event.rs`、`runtime_test` → `runtime.rs`、`runtimevalue_test` → `context.rs`、`subagent_test` → `subagent.rs`、`bash_test` → `tools/bash.rs`。
 4. **集成测试**：`tests/session_persistence.rs` 用脚本化 `Llm` 跑两轮会话，断言 JSONL 只增量落盘、system 不重复、`reasoning` 被剥离；`tests/cli.rs` 起本机回环 HTTP 服务，运行 `rice` 二进制并断言工作目录 `AGENTS.md` 被作为 `system` 消息注入；`tests/live.rs` 仅在设置了 `RICE_BASE_URL` 时请求真实 OpenAI 兼容端点并断言流式输出，未设置时直接跳过。
 5. **wasm 编译检查**：`cargo check --target wasm32-unknown-unknown --lib` 与 `examples/browser` 的 wasm check 保证传输层与内核在无 tokio 目标下可编译；浏览器内的真实网络行为属于外部环境验证，见第十一章。

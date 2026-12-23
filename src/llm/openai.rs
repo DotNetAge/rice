@@ -16,7 +16,7 @@ use crate::context::RunCx;
 use crate::error::LlmError;
 use crate::llm::sse::{SseDecoder, SseEvent};
 use crate::llm::{ChatRequest, Chunk, Llm, LlmStream};
-use crate::message::{Message, Part, ToolCallDelta, Usage};
+use crate::message::{Message, Part, Role, ToolCallDelta, Usage};
 use crate::transport::{ByteStream, default_transport};
 
 /// 内置 OpenAI 兼容客户端。
@@ -379,7 +379,11 @@ fn build_body(
 
 fn to_wire_message(msg: &Message, echo_reasoning: bool) -> WireMessage {
     let content = match msg.content.as_slice() {
-        [] => None,
+        // 只有"带工具调用、自己不说话"的 assistant 允许省略 content。
+        // 其余角色必须发出 content 字段：DeepSeek 一类严格端点把它当必填，
+        // 省掉整个字段会直接 400，而不是当成空内容。
+        [] if msg.role == Role::Assistant && !msg.tool_calls.is_empty() => None,
+        [] => Some(WireContent::Text(String::new())),
         [Part::Text { text }] => Some(WireContent::Text(text.clone())),
         parts => {
             let mut out = Vec::with_capacity(parts.len());
@@ -495,6 +499,59 @@ mod tests {
     fn body_json_opts(req: &ChatRequest, thinking: bool, echo_reasoning: bool) -> Value {
         let body = build_body("test-model", req, thinking, echo_reasoning).unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    #[test]
+    fn empty_content_is_emitted_for_strict_roles() {
+        let bare_tool = Message {
+            role: Role::Tool,
+            content: Vec::new(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".into()),
+        };
+        let bare_user = Message {
+            role: Role::User,
+            content: Vec::new(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        let silent_assistant = Message {
+            role: Role::Assistant,
+            content: Vec::new(),
+            reasoning: None,
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+            tool_call_id: None,
+        };
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![bare_user, bare_tool, silent_assistant],
+            tools: Vec::new(),
+            temperature: 0.0,
+            thinking: false,
+        };
+        let v = body_json(&req, false);
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs[0]["content"],
+            json!(""),
+            "空 content 的 user 消息必须发出 content 字段，不能整个省略"
+        );
+        assert_eq!(
+            msgs[1]["content"],
+            json!(""),
+            "tool 消息的 content 在严格端点是必填，省略即 400"
+        );
+        assert_eq!(msgs[1]["tool_call_id"], json!("call_1"));
+        assert!(
+            msgs[2].get("content").is_none(),
+            "带 tool_calls 的 assistant 允许省略 content"
+        );
     }
 
     #[test]
