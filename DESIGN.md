@@ -361,7 +361,7 @@ let out = Agent::ask("把这个任务拆给子代理")
 | 未注册工具错误 `goagent: 未注册工具 "x"` | `rice: 未注册工具 "x"` | 作为工具结果回传，模型自纠 |
 | 工具 error → 回传文本 `工具执行失败: <err>` | 相同前缀与格式 | `success=false`，`error=Some(<err>)` |
 | 参数 JSON 解析失败由工具自行返回 error | 内核解析 `arguments` 为 `Value`；解析失败不调用工具，直接按 `工具执行失败: 参数解析失败: <err>` 回传 | 空 `arguments` 视为 `{}` |
-| `tools.Bash{WorkDir, Timeout}` | `tools::Bash::new().work_dir(p).timeout(d)` | 默认超时 2min，输出上限 256KB（边读边丢，不整段进内存），超限截断并标注丢弃字节数，超时按进程组 SIGKILL（unix）；退出码非 0 时错误文本为 `命令退出码 <code>` 并在其后附上完整输出 |
+| `tools.Bash{WorkDir, Timeout}` | `tools::Bash::new().work_dir(p).timeout(d)` | 默认超时 2min，输出上限 256KB（边读边丢，不整段进内存），超限截断并标注丢弃字节数，超时按进程组 SIGKILL（unix）；退出码非 0 时错误文本为 `命令退出码 <code>` 并在其后附上完整输出。等待退出用 `try_wait` 轮询（退避 5→50ms），读取侧以「退出标志 + 300ms 宽限期」收尾，两者都不依赖子进程退出通知事件或管道 EOF——见 5.2「子进程等待」 |
 | 未注册工具名/描述/参数文案 | 与 goagent 逐字一致 | 模型可见契约 |
 
 ### 3.8 控制平面
@@ -808,6 +808,7 @@ run(self) -> Result<Outcome, Failure>:
 - **工具数量上界**：单轮工具调用数上限 64（`MAX_TOOL_CALLS_PER_TURN`）。`ToolCallDelta.index` 来自模型输出、属于不可信输入，越界 MUST 以 `Error::Llm(LlmError::Protocol)` 终止本轮，不按 index 扩容、不静默丢弃。
 - **快照**：`Arc<[Message]>` 不可变、零拷贝（`Vec<Message>` 转 `Arc<[Message]>` 时一次分配）。发出后内核继续追加不影响快照。终局三态（Answer / Suspended / Aborted）各自的上下文只转换一次 `Arc`，`Complete` 与 `Outcome` 共用同一份。
 - **失败也带上下文**：`run()` 的 Err 分支返回 `Failure`，携带 `Error` 与中断时的 `Arc<[Message]>` 快照；配置阶段失败（未注入 `Llm`、`acquire` 冲突、历史构建失败）给空上下文。`Failure` 与收尾的 `Complete` 事件共用同一份 `Arc`，宿主一次落盘即可。
+- **子进程等待（`tools::Bash`）**：NEVER 用 `Child::wait()`——它的完成依赖运行时把子进程退出通知投递到当前 runtime；实测（数据与跑法见 `tests/wait_probe.rs`）在 8 个 runtime 并发、乃至单 runtime 串行时，`wait()` 都不被主动唤醒，耗时精确吃满外层超时值，只有 `try_wait` 轮询能稳定拿到退出状态。读取侧同理：孙进程可能长期持有管道写端，EOF 永不到来，因此以「退出标志 + 300ms 宽限期」收尾，读取本身用 50ms 短超时轮询，保证即使没有数据也能周期性检查。两项合起来，命令的总耗时只由命令本身决定，不再被外部事件投递时机绑架。
 - **事件按需构造**：所有事件经 `emit_with` 发出——没有 `on_event` 观察者时闭包根本不执行，事件与其中的 payload 都不构造，热路径不为无人订阅的事件付费。
 - **持久化**：`MessageAppended` 是唯一为 append-only 落盘设计的通路，每条消息一次、O(1)；`MessagesSnapshot` 每轮重发全量快照（`Vec` 深拷贝），只适合调试与全量消费者。宿主重放 `MessageAppended` 得到的序列与 `Outcome::messages()` 逐条相等。
 - **历史只追加**：内核只 `push` 消息，从不删改已有消息；`Outcome::messages` 与 `MessagesSnapshot` 是宿主下一轮 `history`/`resume` 的唯一来源。
@@ -961,7 +962,7 @@ pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, LlmError>> 
 | `control` | `Registry` / `RunHandle` / `Status` 状态机、`Agent::registry()` | 控制平面类型与方法整体消失（`RunId` / `TaskId` 仍保留，事件与 `Outcome` 照常带 id） |
 | `subagent` | `subagent` 模块与 `SubAgent` 工具 | 子代理协议 |
 
-`tokio` 不属于任何 feature：Bash（`tokio::process`）与图片读取（`spawn_blocking`）依赖它，所以 native 侧始终存在。`tokio` 不属于该 feature：Bash（`tokio::process`）与图片读取（`spawn_blocking`）依赖它，所以 native 侧始终存在。实测依赖规模（`cargo tree -e normal`）：默认 133 个 crate，`--no-default-features` 39 个，差额 94 个全部来自内置 HTTP 客户端。
+`tokio` 不属于任何 feature：Bash（`tokio::process`）与图片读取（`spawn_blocking`）依赖它，所以 native 侧始终存在。实测依赖规模（`cargo tree -e normal`）：默认 133 个 crate，`--no-default-features` 39 个，差额 94 个全部来自内置 HTTP 客户端。
 - 不使用：tokio 全量、hyper、anyhow、thiserror、tracing、uuid（run id 用 `getrandom` 8 字节转 16 位 hex，与 goagent 格式一致）
 
 ## 八、模块结构
@@ -1016,7 +1017,7 @@ rice/
 
 ## 九、测试结构
 
-默认 `cargo test` 不触网，共 122 个测试（116 个库测试 + 3 个 CLI 单元测试 + 1 个 CLI 端到端测试 + 1 个未设 `RICE_BASE_URL` 时直接通过的 live 测试 + 1 个会话持久化集成测试）+ 1 个文档测试，按职责分布：
+默认 `cargo test` 不触网，共 124 个测试（118 个库测试 + 3 个 CLI 单元测试 + 1 个 CLI 端到端测试 + 1 个未设 `RICE_BASE_URL` 时直接通过的 live 测试 + 1 个会话持久化集成测试）+ 1 个文档测试，按职责分布：
 
 1. **协议层单元测试**（`llm/sse.rs`、`llm/openai.rs`）：
    - `sse` 解码器：分片边界（跨 chunk 行、CRLF、多字节字符切断、注释行、`[DONE]`）、单行超 1 MiB 被拒、上限内的长行仍可解码。
@@ -1030,7 +1031,8 @@ rice/
    - `max_iterations`、取消令牌、工具索引越界转协议错误、`resume` 带图片时另起 user 消息、等待者 drop 后摘除 waker、tool 配对规范化（补孤儿、丢无出处、钩子打断后归拢）、空 content 的线格式补空串、Registry 状态机（Pending/Running/Completed/Failed/Cancelled、`by_task` 优先级、`fail/complete` 仅 Pending、终态保留与复用报错）、`Failure` 的 `messages` 角色序列与 `into_parts()`。
 3. **goagent 41 个测试的对应实现**（另含 Rust 侧补充测试：SSE EOF 刷新、工具间取消等）：`agent_test` → `agent.rs`、`events_test` → `event.rs`、`runtime_test` → `runtime.rs`、`runtimevalue_test` → `context.rs`、`subagent_test` → `subagent.rs`、`bash_test` → `tools/bash.rs`。
 4. **集成测试**：`tests/session_persistence.rs` 用脚本化 `Llm` 跑两轮会话，断言 JSONL 只增量落盘、system 不重复、`reasoning` 被剥离；`tests/cli.rs` 起本机回环 HTTP 服务，运行 `rice` 二进制并断言工作目录 `AGENTS.md` 被作为 `system` 消息注入；`tests/live.rs` 仅在设置了 `RICE_BASE_URL` 时请求真实 OpenAI 兼容端点并断言流式输出，未设置时直接跳过。
-5. **wasm 编译检查**：`cargo check --target wasm32-unknown-unknown --lib` 与 `examples/browser` 的 wasm check 保证传输层与内核在无 tokio 目标下可编译；浏览器内的真实网络行为属于外部环境验证，见第十一章。
+5. **诊断探针**（`tests/wait_probe.rs`，两个 `#[ignore]` 测试）：对比 `Child::wait()` 与 `try_wait` 轮询在多 runtime 并发 / 单 runtime 串行下的耗时，用来固定 5.2「子进程等待」那条结论；默认不跑，`cargo test --test wait_probe -- --ignored --nocapture` 手动执行。
+6. **wasm 编译检查**：`cargo check --target wasm32-unknown-unknown --lib` 与 `examples/browser` 的 wasm check 保证传输层与内核在无 tokio 目标下可编译；浏览器内的真实网络行为属于外部环境验证，见第十一章。
 
 ## 十、设计决策
 

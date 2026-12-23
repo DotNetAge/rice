@@ -45,6 +45,7 @@
 - 失败 MUST 用 `Err`，NEVER 用 `Done` 表达失败（`Done` 恒 `success=true`）。
 - 不可逆副作用 MUST 在挂起授权之后；`Suspend` 路径不发 `ToolExecEnd`，同轮剩余工具不执行。
 - 长耗时工具 MUST 响应取消（`cx.is_cancelled()` / `cx.cancelled()`）；子进程取消或超时 MUST 杀进程组。
+- 子进程等待 NEVER 用 `Child::wait()`（依赖退出通知投递到当前 runtime，实测会被拖到超时值），MUST 用 `try_wait` 轮询；输出读取 NEVER 只靠管道 EOF 收尾，MUST 以「退出标志 + 宽限期」兜底（孙进程可能长期持有写端）。判据与实测数据见 `DESIGN.md` 5.2 与 `tests/wait_probe.rs`。
 - NEVER 长同步阻塞（用异步 IO 或 `spawn_blocking`）；输出 MUST 边读边截断（不得先整段进内存）并告知模型。
 - 工具失败 MUST 把上下文带回模型：只给退出码而不给输出等于让模型盲猜重试。
 - `.executor(...)` 完全替代 `Toolbox`，此时 `.tool(...)` 失效；自定义执行器 MUST 自行返回 `tools()`。

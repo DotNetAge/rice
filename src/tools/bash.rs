@@ -1,8 +1,10 @@
 //! Bash 工具：在 shell 中执行命令，带超时、输出上限与进程组击杀。
 
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::time::Duration;
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -99,14 +101,20 @@ impl Tool for Bash {
         let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        // 子进程是否已退出：读取侧据此收尾，不必等管道 EOF。
+        let exited = Arc::new(AtomicBool::new(false));
 
         // 边读边计数：超过上限的字节直接丢弃，绝不把整段输出留在内存里。
-        let fut = async move {
-            let (out, err, status) =
-                futures::join!(read_capped(stdout), read_capped(stderr), child.wait());
+        // 三条流并行推进，且都不依赖「管道 EOF」与「SIGCHLD 事件投递」这两个外部信号：
+        // 读取靠短超时轮询检查退出标志，等待靠 try_wait 轮询。
+        let fut = async {
+            let (out, err, status) = tokio::join!(
+                read_capped(stdout, &exited),
+                read_capped(stderr, &exited),
+                wait_poll(&mut child, &exited)
+            );
             (out, err, status)
         };
-        futures::pin_mut!(fut);
 
         let (stdout, stderr, status) = tokio::select! {
             _ = cx.cancelled() => {
@@ -141,8 +149,45 @@ impl Tool for Bash {
     }
 }
 
+/// 读取轮询间隔：无数据时也按此周期醒来检查子进程是否已退出。
+const READ_POLL: Duration = Duration::from_millis(50);
+/// 子进程退出后继续汲取管道残留数据的宽限期。超过即停止读取。
+/// 存在的理由：孙进程可能仍持有管道写端（`cmd &`、管道里的第二个命令），
+/// 此时 EOF 永不到来；若死等 EOF，整个命令会一直拖到外层 timeout。
+const DRAIN_GRACE: Duration = Duration::from_millis(300);
+/// `try_wait` 轮询的退避上限。
+const WAIT_POLL_MAX: Duration = Duration::from_millis(50);
+
+/// 轮询等待子进程退出，并在退出时置位 `exited`。
+///
+/// 不用 `Child::wait()`：它依赖运行时把 `SIGCHLD` 事件投递到当前 runtime 的 driver，
+/// 同一进程内存在多个 runtime 并发时该事件可能落到别的 driver 上，`wait()` 便一直挂到外层超时。
+async fn wait_poll(
+    child: &mut tokio::process::Child,
+    exited: &AtomicBool,
+) -> std::io::Result<ExitStatus> {
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exited.store(true, Ordering::Relaxed);
+                return Ok(status);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                exited.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(WAIT_POLL_MAX);
+    }
+}
+
 /// 读一个输出流，最多保留 `BASH_OUTPUT_LIMIT` 字节，其余只计数不落内存。
-async fn read_capped<R>(reader: Option<R>) -> (Vec<u8>, u64)
+///
+/// 收尾条件有三个，任一满足即停：管道 EOF、读错误、`exited` 置位后超过 [`DRAIN_GRACE`]。
+async fn read_capped<R>(reader: Option<R>, exited: &AtomicBool) -> (Vec<u8>, u64)
 where
     R: AsyncRead + Unpin,
 {
@@ -152,16 +197,25 @@ where
         return (kept, dropped);
     };
     let mut buf = [0u8; 8192];
+    let mut grace: Option<Instant> = None;
     loop {
-        match reader.read(&mut buf).await {
+        if exited.load(Ordering::Relaxed) {
+            let started = *grace.get_or_insert_with(Instant::now);
+            if started.elapsed() >= DRAIN_GRACE {
+                break;
+            }
+        }
+        match tokio::time::timeout(READ_POLL, reader.read(&mut buf)).await {
             // EOF 或读错误：已读到的部分照常返回，不再继续。
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => {
                 let room = BASH_OUTPUT_LIMIT.saturating_sub(kept.len());
                 let take = room.min(n);
                 kept.extend_from_slice(&buf[..take]);
                 dropped += (n - take) as u64;
             }
+            // 一个轮询周期内没有数据：回到循环顶部检查退出标志与宽限期。
+            Err(_) => {}
         }
     }
     (kept, dropped)
@@ -204,10 +258,36 @@ fn kill_group(pid: Option<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     use crate::context::{Cancel, Extensions};
     use crate::runtime::{RunId, TaskId};
+
+    /// 永不置位的退出标志：模拟「子进程仍在运行」，读取只靠 EOF 收尾。
+    fn live() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
+    /// 永不 EOF 的读取源：模拟孙进程仍持有管道写端。
+    struct NoEof {
+        left: usize,
+    }
+
+    impl AsyncRead for NoEof {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.left == 0 {
+                // 有数据读完之后就永远 Pending——不返回 EOF。
+                return std::task::Poll::Pending;
+            }
+            let n = self.left.min(buf.remaining());
+            buf.put_slice(&vec![b'x'; n]);
+            self.left -= n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
 
     fn cx() -> RunCx {
         RunCx::new(
@@ -283,7 +363,7 @@ mod tests {
         // 512 KiB（2 倍上限）：读取必须边读边丢，不能先整段进内存再截断。
         // 直接喂内存 reader，不经子进程：该断言只考察读取层的截断与计数。
         let payload = vec![b'a'; 512 * 1024];
-        let (kept, dropped) = read_capped(Some(&payload[..])).await;
+        let (kept, dropped) = read_capped(Some(&payload[..]), &live()).await;
         assert_eq!(kept.len(), BASH_OUTPUT_LIMIT, "保留量应恰为上限");
         assert_eq!(
             dropped,
@@ -306,12 +386,54 @@ mod tests {
 
     #[tokio::test]
     async fn read_capped_handles_no_stream_and_short_output() {
-        let (kept, dropped) = read_capped::<&[u8]>(None).await;
+        let (kept, dropped) = read_capped::<&[u8]>(None, &live()).await;
         assert!(kept.is_empty() && dropped == 0);
 
-        let (kept, dropped) = read_capped(Some(&b"hello"[..])).await;
+        let (kept, dropped) = read_capped(Some(&b"hello"[..]), &live()).await;
         assert_eq!(kept, b"hello");
         assert_eq!(dropped, 0, "未超上限时不得计入丢弃");
+    }
+
+    #[tokio::test]
+    async fn read_capped_stops_after_exit_without_eof() {
+        // 孙进程持有写端时 EOF 永不到来：必须靠「退出标志 + 宽限期」收尾，
+        // 否则整条命令会被拖到外层 timeout（历史上表现为耗时精确吃满 timeout 值）。
+        let exited = Arc::new(AtomicBool::new(false));
+        let flag = exited.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        let (kept, _dropped) = read_capped(Some(NoEof { left: 100 }), &exited).await;
+        let elapsed = start.elapsed();
+        assert_eq!(kept.len(), 100, "置位前到达的数据必须被读入");
+        assert!(
+            elapsed < DRAIN_GRACE + Duration::from_millis(500),
+            "退出后应在宽限期内收尾，实际 {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_poll_returns_exit_status_and_sets_flag() {
+        let mut child = tokio::process::Command::new("bash")
+            .arg("-c")
+            .arg("exit 7")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn bash");
+        let exited = AtomicBool::new(false);
+        let start = Instant::now();
+        let status = wait_poll(&mut child, &exited)
+            .await
+            .expect("wait_poll 应返回退出状态");
+        assert_eq!(status.code(), Some(7));
+        assert!(exited.load(Ordering::Relaxed), "退出时必须置位 exited");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "轮询等待应秒级返回"
+        );
     }
 
     #[tokio::test]

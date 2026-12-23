@@ -11,7 +11,7 @@
 - 链式 builder 调用：`Agent::ask("…").tool(…).run().await?`
 - 多轮 ReAct 循环：调模型 → 执行工具 → 回传结果 → 继续思考，直到答完、挂起或中止
 - 14 种运行事件（思考/内容/工具增量、单条消息追加、工具起止、快照、挂起、用量、停止、完成…）经 `on_event` 闭包逐条发出，JSON 可直接序列化转发
-- 工具系统：自定义 `Tool`、内置 `Bash`（超时、输出上限、进程组、流式截断）、显式 `Toolbox` 注册表、自定义 `ToolExecutor`
+- 工具系统：自定义 `Tool`、内置 `Bash`（超时、输出上限、进程组、流式截断、轮询等待不依赖子进程退出事件）、显式 `Toolbox` 注册表、自定义 `ToolExecutor`
 - 工具挂起与恢复：`ToolOutcome::Suspend` 返回 `ExternalInputRequest`（权限 / 提问），宿主决策后补一条 `role=tool` 消息即可 `Agent::resume` 续跑
 - 循环钩子 `LoopHook`：`before_llm` / `after_llm` / `abort`，按 `priority` 升序执行，收尾逆序（LIFO）
 - 运行控制平面 `Registry`：`RunHandle` 状态机（Pending / Running / Completed / Failed / Cancelled）、跨任务查询与取消
@@ -166,7 +166,7 @@ cargo check --target wasm32-unknown-unknown --lib
 cargo test
 ```
 
-123 个测试（116 库 + 1 文档 + 3 CLI 单测 + 1 CLI 端到端 + 1 live 跳过占位 + 1 会话持久化），默认不触网：内核 golden 事件序列、流式累积与 EOF 残留事件刷新、工具错误与未注册工具文案、参数解析失败、钩子优先级/Append/Abort/Fail/LIFO、挂起时序与恢复、`max_iterations`、取消（含工具间取消）、Registry 状态机与 `by_task`、SubAgent 协议与嵌套派发、Bash 超时/进程组/流式截断/失败保留输出/工作目录、SSE 解码与 OpenAI 分片归一化（含 `echo_reasoning` 开关）、`message_appended` 重放与终局上下文逐条相等、工具索引越界转协议错误、`resume` 带图片另起 user 消息、等待者 drop 摘除 waker、tool 配对规范化、空 content 线格式补空串、CLI 自动加载 `AGENTS.md`（端到端验证 system 消息注入）。
+124 个测试（118 库 + 1 文档 + 3 CLI 单测 + 1 CLI 端到端 + 1 live 跳过占位 + 1 会话持久化），默认不触网：内核 golden 事件序列、流式累积与 EOF 残留事件刷新、工具错误与未注册工具文案、参数解析失败、钩子优先级/Append/Abort/Fail/LIFO、挂起时序与恢复、`max_iterations`、取消（含工具间取消）、Registry 状态机与 `by_task`、SubAgent 协议与嵌套派发、Bash 超时/进程组/流式截断/失败保留输出/工作目录、SSE 解码与 OpenAI 分片归一化（含 `echo_reasoning` 开关）、`message_appended` 重放与终局上下文逐条相等、工具索引越界转协议错误、`resume` 带图片另起 user 消息、等待者 drop 摘除 waker、tool 配对规范化、空 content 线格式补空串、CLI 自动加载 `AGENTS.md`（端到端验证 system 消息注入）。
 
 真实端点联调不进入默认测试：
 

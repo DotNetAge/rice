@@ -2,31 +2,30 @@
 updated: 2026-12-23
 ---
 ## 目录
-
-- 一、工具在循环中的位置 [L31-L43]
-- 二、最小工具模板 [L44-L103]
-  - 2.1 四个方法 [L93-L103]
-- 三、返回值三态 [L104-L156]
-  - 3.1 `ToolOutcome::Done(String)` [L106-L112]
-  - 3.2 `ToolOutcome::Suspend(ExternalInputRequest)` [L113-L135]
-  - 3.3 `Err(BoxError)` [L136-L156]
-- 四、参数解析 [L157-L182]
-- 五、读取运行时上下文 `RunCx` [L183-L257]
-- 六、取消与超时 [L258-L276]
-- 七、注册与执行器 [L277-L350]
-  - 7.1 `.tool(...)` 与内置 `Toolbox` [L279-L307]
-  - 7.2 自定义 `ToolExecutor` [L308-L350]
-- 八、内置 `Bash` 工具 [L351-L376]
-- 九、编写建议 [L377-L388]
-- 十、测试工具 [L389-L429]
-- 十一、常见坑 [L430-L442]
-- 十二、配套示例 [L443-L457]
+- 一、工具在循环中的位置 [L30-L42]
+- 二、最小工具模板 [L43-L91]
+  - 2.1 四个方法 [L92-L102]
+- 三、返回值三态 [L103-L104]
+  - 3.1 `ToolOutcome::Done(String)` [L105-L111]
+  - 3.2 `ToolOutcome::Suspend(ExternalInputRequest)` [L112-L134]
+  - 3.3 `Err(BoxError)` [L135-L155]
+- 四、参数解析 [L156-L181]
+- 五、读取运行时上下文 `RunCx` [L182-L256]
+- 六、取消与超时 [L257-L275]
+- 七、注册与执行器 [L276-L277]
+  - 7.1 `.tool(...)` 与内置 `Toolbox` [L278-L306]
+  - 7.2 自定义 `ToolExecutor` [L307-L349]
+- 八、内置 `Bash` 工具 [L350-L377]
+- 九、编写建议 [L378-L389]
+- 十、测试工具 [L390-L430]
+- 十一、常见坑 [L431-L443]
+- 十二、配套示例 [L444-L457]
 
 # 工具开发指南
 
 说明如何为 `rice` 编写自定义工具：`Tool` 协议、返回值三态、参数校验、上下文读取、取消、挂起授权、`Toolbox` 与自定义 `ToolExecutor`。配套可运行示例为 `examples/tool_guide.rs`。
 
-相关主题：库使用见 `rice/USAGE.md`，钩子见 `rice/HOOK_GUIDE.md`，设计见 `rice/DESIGN.md`。
+相关文档：[USAGE.md](USAGE.md)（库使用）、[HOOK_GUIDE.md](HOOK_GUIDE.md)（钩子）、[DESIGN.md](DESIGN.md)（设计）。
 
 ## 一、工具在循环中的位置
 
@@ -129,7 +128,7 @@ async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxErro
 - `ExternalInputRequest::permission(tool, args, details)` 创建 `kind="permission"` 的请求；`ask_user` 创建 `kind="ask_user"` 的请求，`details` 可放问题列表等宿主自定义信息。
 - `tool_call_id` 在构造时为空，由内核在挂起时回填为对应 `tool_calls[i].id`。
 - 挂起后循环立即返回 `Outcome::Suspended { request, messages, .. }`；不发送 `ToolExecEnd`，不执行同轮剩余工具。
-- 恢复时内核**不会**自动重跑该工具。宿主批准后应自行执行动作，把结果或拒绝原因写成 `Message::tool(&request.tool_call_id, ...)` 追加到 `messages`，再用 `Agent::resume(history)` 续跑。完整流程见 `rice/USAGE.md` 第八节与 `examples/custom_tool.rs`。
+- 恢复时内核**不会**自动重跑该工具。宿主批准后应自行执行动作，把结果或拒绝原因写成 `Message::tool(&request.tool_call_id, ...)` 追加到 `messages`，再用 `Agent::resume(history)` 续跑。完整流程见 [USAGE.md](USAGE.md) 第八节与 `examples/custom_tool.rs`。
 
 挂起适用于“需要人决定是否放行”的工具；不要用 `std::thread::sleep` 或轮询等外部输入，那会占住循环且无法被取消。
 
@@ -366,13 +365,15 @@ let bash = Bash::new()
 | 执行方式 | `bash -c <command>` |
 | 工作目录 | `work_dir` 指定；未指定继承当前进程 |
 | 默认超时 | `120s`，超时终止整个进程组并返回错误 |
-| 输出上限 | `256 KiB`（`262144` 字节），超出部分截断并在末尾标注 `[输出超过 262144 字节上限，已截断，丢弃 N 字节]` |
+| 输出上限 | `256 KiB`（`262144` 字节），边读边丢、超出部分不占内存，末尾标注 `[输出超过 262144 字节上限，已截断，丢弃 N 字节]` |
 | 失败判定 | 退出码非 0 返回 `Err`，首行 `命令退出码 <code>`，其后附完整输出 |
 | 取消 | 监听 `cx.cancelled()`，取消时杀掉进程组并返回 `Err("命令被取消")` |
+| 等待方式 | `try_wait` 轮询（5→50ms 退避），不用 `Child::wait()`：后者依赖退出通知投递到当前 runtime，多 runtime 场景下会被拖到超时值 |
+| 收尾 | 输出读取不等管道 EOF：子进程退出后最多再汲取 300ms，避免孙进程持有写端导致永不结束 |
 | 平台 | 仅 native 目标；WASM 目标不编译 `tools` 模块 |
 | 安全 | 不做命令白名单校验，模型给出的命令会直接执行；需要授权门控时包一层自定义 `Tool`，先返回挂起再执行 |
 
-`stdout` 与 `stderr` 依次拼接后作为结果文本返回（先 `stdout` 后 `stderr`，不保证按时间交错）；退出码非 0 时错误文本为 `命令退出码 <code>\n<完整输出>`。
+`stdout` 与 `stderr` 依次拼接后作为结果文本返回（先 `stdout` 后 `stderr`，不保证按时间交错）。退出码非 0 时错误文本为 `命令退出码 <code>\n<完整输出>`：命令失败的原因（编译错误、权限拒绝、路径不存在）都在输出里，只给退出码会让模型盲猜重试。
 
 ## 九、编写建议
 
