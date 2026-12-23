@@ -23,7 +23,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let out = Agent::ask(question)
         .system("你是简洁的助手；需要查看文件或执行命令时使用 bash 工具。")
-        .history([Message::user("上一轮对话：我们正在了解这个项目的目录结构。")])
+        .history([Message::user(
+            "上一轮对话：我们正在了解这个项目的目录结构。",
+        )])
         .tool(Bash::new())
         .registry(registry.clone())
         .run_id(run_id)
@@ -44,7 +46,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     format!("失败: {}", error.unwrap_or_default())
                 };
-                println!("[事件] 工具 {name} 结束（{status}），结果 {} 字符", result.len());
+                println!(
+                    "[事件] 工具 {name} 结束（{status}），结果 {} 字符",
+                    result.len()
+                );
             }
             Event::TokenUsage {
                 iteration,

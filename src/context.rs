@@ -4,7 +4,7 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -44,7 +44,9 @@ pub struct Cancel {
 #[derive(Default)]
 struct CancelInner {
     cancelled: AtomicBool,
-    wakers: Mutex<Vec<Waker>>,
+    /// 等待者序号，用于 `Cancelled` drop 时精确摘除自己的 waker。
+    seq: AtomicU64,
+    wakers: Mutex<Vec<(u64, Waker)>>,
 }
 
 impl Cancel {
@@ -62,7 +64,7 @@ impl Cancel {
             let mut w = self.inner.wakers.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *w)
         };
-        for waker in wakers {
+        for (_, waker) in wakers {
             waker.wake();
         }
     }
@@ -74,20 +76,62 @@ impl Cancel {
 
     /// 等待取消发生。
     pub async fn cancelled(&self) {
-        Cancelled { cancel: self.clone() }.await
+        let token = self.inner.seq.fetch_add(1, Ordering::Relaxed);
+        Cancelled {
+            cancel: self.clone(),
+            token,
+            registered: false,
+        }
+        .await
     }
 }
 
+/// 单次等待的 future。drop 时按 `token` 摘除自己的 waker，否则 `select!`
+/// 这类反复创建又丢弃等待者的用法会把已失效的 waker 一直堆在令牌里。
 struct Cancelled {
     cancel: Cancel,
+    token: u64,
+    registered: bool,
 }
 
 impl Future for Cancelled {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.cancel.is_cancelled() {
+        let this = self.get_mut();
+        if this.cancel.is_cancelled() {
             return Poll::Ready(());
+        }
+        {
+            let mut wakers = this
+                .cancel
+                .inner
+                .wakers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match wakers.iter_mut().find(|(t, _)| *t == this.token) {
+                Some((_, slot)) => {
+                    if !slot.will_wake(cx.waker()) {
+                        *slot = cx.waker().clone();
+                    }
+                }
+                None => {
+                    wakers.push((this.token, cx.waker().clone()));
+                    this.registered = true;
+                }
+            }
+        }
+        if this.cancel.is_cancelled() {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for Cancelled {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
         }
         let mut wakers = self
             .cancel
@@ -95,13 +139,7 @@ impl Future for Cancelled {
             .wakers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
-            wakers.push(cx.waker().clone());
-        }
-        if self.cancel.is_cancelled() {
-            return Poll::Ready(());
-        }
-        Poll::Pending
+        wakers.retain(|(t, _)| *t != self.token);
     }
 }
 
@@ -201,7 +239,12 @@ mod tests {
         let mut values = Extensions::new();
         values.insert(Tenant(7));
         let cancel = Cancel::new();
-        let cx = RunCx::new(cancel.clone(), values, RunId::from("rt-1"), TaskId::from("task-1"));
+        let cx = RunCx::new(
+            cancel.clone(),
+            values,
+            RunId::from("rt-1"),
+            TaskId::from("task-1"),
+        );
         assert_eq!(cx.get::<Tenant>().map(|t| t.0), Some(7));
         assert!(cx.get::<Session>().is_none());
         assert_eq!(cx.run_id().as_str(), "rt-1");
@@ -221,6 +264,25 @@ mod tests {
         assert!(cancel.is_cancelled());
         cancel.cancelled().await;
         cancel.cancelled().await;
+    }
+
+    #[test]
+    fn dropped_waiter_is_unregistered() {
+        let cancel = Cancel::new();
+        {
+            let c = cancel.clone();
+            let fut = c.cancelled();
+            futures::pin_mut!(fut);
+            let waker = futures::task::noop_waker();
+            let mut ctx = Context::from_waker(&waker);
+            assert!(fut.as_mut().poll(&mut ctx).is_pending());
+            let held = cancel.inner.wakers.lock().unwrap().len();
+            assert_eq!(held, 1, "poll 后应登记一个等待者");
+        }
+        assert!(
+            cancel.inner.wakers.lock().unwrap().is_empty(),
+            "future 被 drop 后必须摘除自己的 waker，否则 select! 反复丢弃会持续堆积"
+        );
     }
 
     #[tokio::test]

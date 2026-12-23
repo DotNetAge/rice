@@ -27,7 +27,9 @@ async fn main() -> ExitCode {
     print!("思考: ");
     let _ = std::io::stdout().flush();
 
-    let mut agent = Agent::ask(question).tool(Bash::new()).on_event(|event| match event {
+    let mut agent = Agent::ask(question)
+        .tool(Bash::new())
+        .on_event(|event| match event {
             Event::ThinkingDelta(delta) | Event::ContentDelta(delta) => {
                 print!("{delta}");
                 let _ = std::io::stdout().flush();

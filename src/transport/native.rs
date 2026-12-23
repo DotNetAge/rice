@@ -18,7 +18,11 @@ pub(crate) struct NativeTransport;
 /// 不构成可变全局状态。
 fn shared_client() -> Result<&'static reqwest::Client, LlmError> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    match CLIENT.get_or_init(|| reqwest::Client::builder().build().map_err(|e| e.to_string())) {
+    match CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
         Ok(client) => Ok(client),
         Err(msg) => Err(LlmError::Transport(msg.clone())),
     }

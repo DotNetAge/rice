@@ -120,7 +120,7 @@ impl Tool for Bash {
                 }
                 Err(_) => {
                     kill_group(pid);
-                    return Err(format!("命令超时（上限 {timeout:?}）或被取消").into());
+                    return Err(format!("命令超时（上限 {timeout:?}）").into());
                 }
             }
         };
@@ -231,7 +231,10 @@ mod tests {
     fn metadata_matches_goagent() {
         let bash = Bash::new();
         assert_eq!(bash.name(), "bash");
-        assert_eq!(bash.description(), "在 shell 中执行命令，返回标准输出与标准错误");
+        assert_eq!(
+            bash.description(),
+            "在 shell 中执行命令，返回标准输出与标准错误"
+        );
         let schema = bash.parameters();
         assert_eq!(schema["properties"]["command"]["type"], "string");
         assert_eq!(schema["required"], json!(["command"]));
@@ -304,7 +307,9 @@ mod tests {
         assert!(err.contains("超时"), "超时命令应返回超时错误，得到 {err}");
         tokio::time::sleep(Duration::from_millis(200)).await;
         // 若只杀 bash 不杀进程组，后台 sleep 60 会驻留
-        let out = run(&Bash::new(), "pgrep -f '[s]leep 60' | head -1").await.unwrap();
+        let out = run(&Bash::new(), "pgrep -f '[s]leep 60' | head -1")
+            .await
+            .unwrap();
         assert!(
             out.trim().is_empty(),
             "子进程树应被整组击杀，仍发现存活进程: {out:?}"
@@ -346,10 +351,8 @@ mod tests {
             RunId::from("rt-test"),
             TaskId::from("rt-test"),
         );
-        let marker = std::env::temp_dir().join(format!(
-            "rice-bash-precancel-{}",
-            std::process::id()
-        ));
+        let marker =
+            std::env::temp_dir().join(format!("rice-bash-precancel-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
         let command = format!("touch {}", marker.display());
         let err = Bash::new()
@@ -372,7 +375,10 @@ mod tests {
         let err = run(&Bash::new(), "echo boom; echo bang 1>&2; exit 3")
             .await
             .unwrap_err();
-        assert!(err.starts_with("命令退出码 3\n"), "首行应是退出码，得到 {err:?}");
+        assert!(
+            err.starts_with("命令退出码 3\n"),
+            "首行应是退出码，得到 {err:?}"
+        );
         assert!(err.contains("boom"), "stdout 应随错误返回，得到 {err:?}");
         assert!(err.contains("bang"), "stderr 应随错误返回，得到 {err:?}");
     }
@@ -400,10 +406,7 @@ mod tests {
     #[test]
     fn merge_output_keeps_total_within_limit() {
         let half = BASH_OUTPUT_LIMIT / 2;
-        let (text, dropped) = merge_output(
-            (vec![b'a'; half], 0),
-            (vec![b'b'; half + 100], 0),
-        );
+        let (text, dropped) = merge_output((vec![b'a'; half], 0), (vec![b'b'; half + 100], 0));
         assert_eq!(dropped, 100, "合并后超出的部分应计入丢弃");
         assert!(text.len() <= BASH_OUTPUT_LIMIT + 200);
         assert!(text.contains("丢弃 100 字节"));

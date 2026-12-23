@@ -30,10 +30,10 @@ pub mod runtime;
 pub mod subagent;
 pub mod suspend;
 pub mod tool;
-#[cfg(feature = "openai")]
-pub(crate) mod transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tools;
+#[cfg(feature = "openai")]
+pub(crate) mod transport;
 
 pub use async_trait::async_trait;
 
@@ -45,11 +45,11 @@ pub use context::{Cancel, Extensions, RunCx};
 pub use error::{BoxError, Error, LlmError};
 pub use event::{Event, StopReason};
 pub use hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
-pub use llm::{ChatRequest, Chunk, Llm, LlmStream};
 #[cfg(feature = "openai")]
 pub use llm::OpenAi;
+pub use llm::{ChatRequest, Chunk, Llm, LlmStream};
 pub use message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage};
-pub use runtime::{new_run_id, Registry, RunHandle, RunId, Status, TaskId};
+pub use runtime::{Registry, RunHandle, RunId, Status, TaskId, new_run_id};
 pub use subagent::{
     SUBAGENT_TOOL_NAME, SubAgent, SubAgentDispatcher, SubAgentReceipt, SubAgentRequest,
 };

@@ -19,7 +19,7 @@ pub enum Role {
 
 impl Role {
     /// 线格式角色字符串。
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Role::System => "system",
             Role::Developer => "developer",
@@ -69,7 +69,7 @@ pub struct ToolCallDelta {
 }
 
 /// 工具声明（名称、描述、JSON Schema）。
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
@@ -177,7 +177,10 @@ mod tests {
             tool_call_id: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains("\"data\":\"QUJD\""), "图片数据应扁平序列化: {json}");
+        assert!(
+            json.contains("\"data\":\"QUJD\""),
+            "图片数据应扁平序列化: {json}"
+        );
         let back: Message = serde_json::from_str(&json).unwrap();
         assert_eq!(back, msg);
         assert_eq!(back.text(), "看图");
@@ -191,10 +194,7 @@ mod tests {
         };
         let cloned = original.clone();
         match (&original, &cloned) {
-            (
-                Part::Image { data: a, .. },
-                Part::Image { data: b, .. },
-            ) => assert!(
+            (Part::Image { data: a, .. }, Part::Image { data: b, .. }) => assert!(
                 std::sync::Arc::ptr_eq(a, b),
                 "图片载荷应共享底层缓冲，而不是复制"
             ),

@@ -190,7 +190,10 @@ mod tests {
         let done = serde_json::to_value(Event::ThinkingDone).unwrap();
         assert_eq!(done, json!({"type": "thinking_done"}));
 
-        let snap = serde_json::to_value(Event::MessagesSnapshot(Arc::from(vec![Message::user("hi")]))).unwrap();
+        let snap = serde_json::to_value(Event::MessagesSnapshot(Arc::from(vec![Message::user(
+            "hi",
+        )])))
+        .unwrap();
         let back: Event = serde_json::from_value(snap).unwrap();
         match back {
             Event::MessagesSnapshot(ms) => {

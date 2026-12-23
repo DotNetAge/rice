@@ -492,6 +492,7 @@ pub enum Event {
     ToolExecStart { name: String, call_id: String, args: Value },
     ToolExecEnd { name: String, call_id: String, duration: Duration,
                   success: bool, result: String, error: Option<String> },
+    MessageAppended(Message),
     MessagesSnapshot(Arc<[Message]>),
     Suspend(ExternalInputRequest),
     FinalAnswer(String),
@@ -598,7 +599,7 @@ impl RunCx {
 }
 
 #[derive(Clone)]
-pub struct Cancel { /* Arc<AtomicBool + Waker 列表> */ }
+pub struct Cancel { /* Arc<AtomicBool + 等待者表（序号, Waker）> */ }
 impl Cancel {
     pub fn new() -> Self;
     pub fn cancel(&self);
@@ -636,7 +637,7 @@ impl RunHandle {
     pub fn status(&self) -> Status;
     pub fn started_at(&self) -> Option<SystemTime>;
     pub fn ended_at(&self) -> Option<SystemTime>;
-    pub async fn done(&self);
+    pub fn done(&self) -> impl Future<Output = ()> + '_;   // 可多次 await；drop 时摘除自己的 waker
     pub fn reason(&self) -> Option<&str>;
     pub fn result(&self) -> Option<&str>;
     pub fn cancel(&self);
@@ -709,7 +710,9 @@ run(self) -> Result<Outcome, Error>:
   llm  = 注入的 Llm，或按配置构建 OpenAi（from_env + builder 覆盖）
   exec = 注入的 ToolExecutor，或 Toolbox(收集到的 .tool())
   hooks = 按 priority 稳定升序
-  messages = build_messages().await  // system? + history；images 附到最后一条（native 下阻塞读取走 spawn_blocking）
+  messages = build_messages().await  // system? + history + 首问；images 并入末尾 user 消息（native 下阻塞读取走 spawn_blocking）
+  for m in messages: emit MessageAppended(m)   // 起始上下文逐条广播，宿主可据此零重放重建会话
+  // 下文 append(m) 是唯一写入口：先 emit MessageAppended(m)，再 messages.push(m)
   tools = exec.tools()
   usage = Usage::default()
 
@@ -719,7 +722,7 @@ run(self) -> Result<Outcome, Error>:
       for h in hooks:
           match h.before_llm(cx, BeforeLlm{i, &messages, &tools}):
               Continue  => {}
-              Append(ms) => messages.extend(ms)        // 后续钩子与本轮请求立即可见
+              Append(ms) => for m in ms: append(m)     // 逐条广播后再入 messages，后续钩子与本轮请求立即可见
               Abort(r)  => { last_abort = Some(r); break outer }
               Fail(e)   => { loop_err = HookFailed(e); break outer }
       // 一轮模型调用（内部消费 LlmStream）
@@ -727,7 +730,7 @@ run(self) -> Result<Outcome, Error>:
       (msg, finish_reason, round_usage) = round(cx, llm, &messages, &tools)
       emit TokenUsage { iteration: i, usage: round_usage, duration: t0.elapsed() }
       usage += round_usage
-      messages.push(msg.clone())
+      append(msg.clone())
       // AfterLLM（顺序执行，语义同 BeforeLLM）
       for h in hooks: h.after_llm(cx, AfterLlm{...})
       // 无工具调用 → 终局
@@ -747,13 +750,13 @@ run(self) -> Result<Outcome, Error>:
               Err(e) => {
                   text = format!("工具执行失败: 参数解析失败: {e}")
                   emit ToolExecEnd { success: false, result: "", error: Some(e.to_string()), ... }
-                  messages.push(Message::tool(call.id, text))
+                  append(Message::tool(call.id, text))
                   continue
               }
           match exec.execute(cx, &call.name, args):
               Ok(Done(text)) => {
                   emit ToolExecEnd { success: true, result: text, error: None, ... }
-                  messages.push(Message::tool(call.id, text))
+                  append(Message::tool(call.id, text))
               }
               Ok(Suspend(mut req)) => {
                   req.tool_call_id = call.id
@@ -766,7 +769,7 @@ run(self) -> Result<Outcome, Error>:
               Err(e) => {
                   text = format!("工具执行失败: {e}")
                   emit ToolExecEnd { success: false, result: "", error: Some(e.to_string()), ... }
-                  messages.push(Message::tool(call.id, text))
+                  append(Message::tool(call.id, text))
               }
       emit LoopEnd { iteration: i }
       emit MessagesSnapshot(messages)
@@ -781,9 +784,10 @@ run(self) -> Result<Outcome, Error>:
 
 ### 5.2 行为细则
 
-- **消息序列**：`system?` + `history`（含挂起恢复时补入的 `role=tool`）。`Agent::ask(q)` 的历史初始为 `[user(q)]`；`.history(msgs)` 前插；`.resume(msgs)` 直接以 `msgs` 为历史、不追加新问题。`images` 只附在最后一条历史消息的 content 尾部（历史为空时无效果，与 goagent 一致）。
+- **消息序列**：`system?` + `history`（含挂起恢复时补入的 `role=tool`）。`Agent::ask(q)` 的历史初始为 `[user(q)]`；`.history(msgs)` 前插；`.resume(msgs)` 直接以 `msgs` 为历史、不追加新问题。`images` 并入末尾 user 消息的 content；末尾不是 user（`resume` 且历史以 assistant/tool 结尾）时另起一条 user 消息承载，NEVER 挂到 assistant/tool 上——那会把图片归给错误的一方。
 - **流式归一化**：`round()` 消费 `LlmStream`，把 `Chunk::Content` / `Thinking` / `ToolCall` 同时累积进消息并发出 `ContentDelta` / `ThinkingDelta` / `ToolUseDelta`；流结束后发一次 `ThinkingDone`。`Chunk::Done` 只出现一次，携带 `finish_reason` 与 `usage`。
 - **工具调用参数**：`arguments` 保持模型输出的原始 JSON 文本（不重排键序，保证上下文前缀稳定）；执行前解析为 `Value`，解析失败不调用工具，直接回传 `工具执行失败: 参数解析失败: <err>`。
+- **工具数量上界**：单轮工具调用数上限 64（`MAX_TOOL_CALLS_PER_TURN`）。`ToolCallDelta.index` 来自模型输出、属于不可信输入，越界 MUST 以 `Error::Llm(LlmError::Protocol)` 终止本轮，不按 index 扩容、不静默丢弃。
 - **快照**：`Arc<[Message]>` 不可变、零拷贝（`Vec<Message>` 转 `Arc<[Message]>` 时一次分配）。发出后内核继续追加不影响快照。终局三态（Answer / Suspended / Aborted）各自的上下文只转换一次 `Arc`，`Complete` 与 `Outcome` 共用同一份。
 - **持久化**：`MessageAppended` 是唯一为 append-only 落盘设计的通路，每条消息一次、O(1)；`MessagesSnapshot` 每轮重发全量快照（`Vec` 深拷贝），只适合调试与全量消费者。宿主重放 `MessageAppended` 得到的序列与 `Outcome::messages()` 逐条相等。
 - **历史只追加**：内核只 `push` 消息，从不删改已有消息；`Outcome::messages` 与 `MessagesSnapshot` 是宿主下一轮 `history`/`resume` 的唯一来源。
@@ -924,12 +928,12 @@ pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, LlmError>> 
 ### 7.3 依赖清单（保持最小）
 
 - 核心：`serde`、`serde_json`、`futures`、`async-trait`、`web-time`、`getrandom`
-- native：`reqwest`（`default-features = false`，`rustls-tls`、`json`、`stream`；进程级 `OnceLock` 共享连接池）、`tokio`（`io-util`、`process`、`time`、`macros`，供 Bash 与传输内部使用）、`libc`（unix 进程组）
+- native：`reqwest`（`default-features = false`，`rustls-tls`、`json`、`stream`；进程级 `OnceLock` 共享连接池）、`tokio`（`io-util`、`macros`、`process`、`rt`、`sync`、`time`，供 Bash、图片读取与传输内部使用；`sync` 原先靠 reqwest 间接启用，关闭 `openai` 后必须显式声明）、`libc`（unix 进程组）
 - wasm：`wasm-bindgen`、`wasm-bindgen-futures`、`js-sys`、`web-sys`（`Request`、`RequestInit`、`Response`、`ReadableStream`、`ReadableStreamDefaultReader`、`AbortController`、`AbortSignal`、`Headers`、`Window`）
 - dev：`tokio`（`rt-multi-thread`、`macros`、`time`、`io-util`、`net`）
 
 **feature 边界**：`default = ["openai"]`。`openai` 控制 `reqwest` 与 wasm 绑定（`wasm-bindgen` / `wasm-bindgen-futures` / `js-sys` / `web-sys`），关闭后不注入 `Llm` 时 `run()` 返回 `Error::Config`，`rice` 二进制因 `required-features` 不构建。`tokio` 不属于该 feature：Bash（`tokio::process`）与图片读取（`spawn_blocking`）依赖它，所以 native 侧始终存在。实测依赖规模（`cargo tree -e normal`）：默认 133 个 crate，`--no-default-features` 39 个，差额 94 个全部来自内置 HTTP 客户端。
-- 不使用：tokio 全量、hyper、anyhow、thiserror、tracing、uuid（run id 用 `getrandom` 16 字节转 hex，与 goagent 格式一致）
+- 不使用：tokio 全量、hyper、anyhow、thiserror、tracing、uuid（run id 用 `getrandom` 8 字节转 16 位 hex，与 goagent 格式一致）
 
 ## 八、模块结构
 
@@ -964,7 +968,8 @@ rice/
 │       └── rice.rs     # 全局命令 CLI（问题/思考/工具/最终答案）
 ├── tests/
 │   ├── cli.rs          # CLI 端到端测试（回环服务验证 AGENTS.md 注入）
-│   └── live.rs         # 真实端点集成测试（RICE_BASE_URL 门控，默认跳过）
+│   ├── live.rs         # 真实端点集成测试（RICE_BASE_URL 门控，默认跳过）
+│   └── session_persistence.rs  # 会话落盘/恢复契约（脚本化 Llm，不触网）
 ├── examples/
 │   ├── stream.rs       # 事件流打印
 │   ├── custom_tool.rs  # 自定义工具 + 挂起授权 + 恢复
@@ -973,6 +978,7 @@ rice/
 │   ├── usage_guide.rs  # 《Rice 使用指南》配套示例
 │   ├── tool_guide.rs   # 《工具开发指南》配套示例（--check 离线自检）
 │   ├── hook_guide.rs   # 《钩子开发指南》配套示例（--abort / --fail 离线自检）
+│   ├── session.rs      # 会话持久化：JSONL 追加落盘 + 重放恢复
 │   └── browser/        # 浏览器 wasm 示例（独立 crate）
 └── .agents/skills/     # 与三份指南同源的项目技能：rice-usage / rice-tool-dev / rice-hook-dev
 ```
@@ -981,7 +987,7 @@ rice/
 
 ## 九、测试结构
 
-默认 `cargo test` 不触网，共 110 个测试（104 个库测试 + 3 个 CLI 单元测试 + 1 个 CLI 端到端测试 + 1 个未设 `RICE_BASE_URL` 时直接通过的 live 测试 + 1 个会话持久化集成测试）+ 1 个文档测试，按职责分布：
+默认 `cargo test` 不触网，共 114 个测试（108 个库测试 + 3 个 CLI 单元测试 + 1 个 CLI 端到端测试 + 1 个未设 `RICE_BASE_URL` 时直接通过的 live 测试 + 1 个会话持久化集成测试）+ 1 个文档测试，按职责分布：
 
 1. **协议层单元测试**（`llm/sse.rs`、`llm/openai.rs`）：
    - `sse` 解码器：分片边界（跨 chunk 行、CRLF、多字节字符切断、注释行、`[DONE]`）。
@@ -992,9 +998,9 @@ rice/
    - 工具错误文本、未注册工具文本、参数解析失败文本；
    - 钩子优先级/稳定排序/Append/Abort/Fail/LIFO Abort 触发条件；
    - 挂起时序与恢复（`resume` 补 tool 消息后跑完）；
-   - `max_iterations`、取消令牌、Registry 状态机（Pending/Running/Completed/Failed/Cancelled、`by_task` 优先级、`fail/complete` 仅 Pending、终态保留与复用报错）。
+   - `max_iterations`、取消令牌、工具索引越界转协议错误、`resume` 带图片时另起 user 消息、等待者 drop 后摘除 waker、Registry 状态机（Pending/Running/Completed/Failed/Cancelled、`by_task` 优先级、`fail/complete` 仅 Pending、终态保留与复用报错）。
 3. **goagent 41 个测试的对应实现**（另含 Rust 侧补充测试：SSE EOF 刷新、工具间取消等）：`agent_test` → `agent.rs`、`events_test` → `event.rs`、`runtime_test` → `runtime.rs`、`runtimevalue_test` → `context.rs`、`subagent_test` → `subagent.rs`、`bash_test` → `tools/bash.rs`。
-4. **集成测试**：`tests/cli.rs` 起本机回环 HTTP 服务，运行 `rice` 二进制并断言工作目录 `AGENTS.md` 被作为 `system` 消息注入；`tests/live.rs` 仅在设置了 `RICE_BASE_URL` 时请求真实 OpenAI 兼容端点并断言流式输出，未设置时直接跳过。
+4. **集成测试**：`tests/session_persistence.rs` 用脚本化 `Llm` 跑两轮会话，断言 JSONL 只增量落盘、system 不重复、`reasoning` 被剥离；`tests/cli.rs` 起本机回环 HTTP 服务，运行 `rice` 二进制并断言工作目录 `AGENTS.md` 被作为 `system` 消息注入；`tests/live.rs` 仅在设置了 `RICE_BASE_URL` 时请求真实 OpenAI 兼容端点并断言流式输出，未设置时直接跳过。
 5. **wasm 编译检查**：`cargo check --target wasm32-unknown-unknown --lib` 与 `examples/browser` 的 wasm check 保证传输层与内核在无 tokio 目标下可编译；浏览器内的真实网络行为属于外部环境验证，见第十一章。
 
 ## 十、设计决策

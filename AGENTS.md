@@ -14,7 +14,7 @@
 - 功能范围与公开 API 以 `DESIGN.md` 为准，不擅自扩张；新增公开能力先更新 `DESIGN.md` 再实现。
 - 内核只做 ReAct 编排（调模型 → 执行工具 → 回传结果 → 再思考）；NEVER 加入会话存储、上下文压缩、RAG、沙箱、重试、并发调度、多 Provider。
 - 单一 `Message` 贯穿全链路；只内置 OpenAI 兼容 HTTP SSE 一种协议；流式是唯一 LLM 路径，自定义 `Llm` MUST 产出 `Chunk::Done`。
-- NEVER 引入全局单例、哨兵错误、`any` 载荷、tokio 公开类型。
+- NEVER 引入可变全局状态、哨兵错误、`any` 载荷、tokio 公开类型。允许的例外只有两类，且 MUST 就地注释说明为何不构成可变全局状态：不可变的进程级缓存（`transport::native` 的 `OnceLock<Client>`、`subagent` 的 `OnceLock<Value>` schema）、无副作用的原子计数（`runtime` 的 run id 兜底序号）。
 - 核心依赖仅 `futures` / `serde` / `serde_json` / `async-trait` / `web-time` / `getrandom`；新增依赖 MUST 同步 `DESIGN.md` 7.3。
 - `openai`（默认开启）MUST 覆盖且仅覆盖 `reqwest` 与 wasm 绑定；`tokio` NEVER 进该 feature（Bash 与图片读取必需）。关闭 `openai` MUST 仍可通过 `cargo clippy --no-default-features` 与 wasm check，且 `run()` 未注入 `Llm` 时返回 `Error::Config`（不得静默降级）。
 - native 专属 MUST `cfg` 隔离（`tools::Bash` 仅 native）；改动后 wasm 目标 MUST 可编译。
@@ -27,6 +27,8 @@
 - 配置优先级：builder > 环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL`（空串视为未设置）> 默认值。
 - 注入 `OpenAi`：模型名取 `ChatRequest.model`；`enable_thinking` 取 `OpenAi` 自身 `.thinking()`；`reasoning_content` 回传取 `.echo_reasoning()`（默认开启）。
 - `Outcome` 三态、`ToolOutcome::{Done,Suspend}`、`Error` 变体、`StopReason` 语义禁止随意增删；`Outcome::Aborted` 的 `stop()` 是 `Finished`。
+- **工具索引上界**：`ToolCallDelta.index` 属于不可信输入，单轮工具调用数上限 `MAX_TOOL_CALLS_PER_TURN = 64`；越界 MUST 转成 `Error::Llm(LlmError::Protocol)`，NEVER 静默丢弃或按 index 扩容。
+- **图片归属**：`.image()` 必须落在 user 消息上——末尾是 user 就并入，否则另起一条 user；NEVER 追加到 assistant / tool 消息。
 - `on_event` 同步执行，NEVER 阻塞或做长同步 IO；重复调用只保留最后一个。
 - **会话持久化**：内核不存会话。宿主落盘 MUST 只订阅 `Event::MessageAppended`（append-only），NEVER 每轮重写 `messages_snapshot`。失败路径（`Err`）没有 `messages` 载荷，上下文唯一来源是 `Event::Complete`；示例、指南、技能 NEVER 示范"只看 `run()` 返回值"的会话实现。
 - **上下文重建**：重放 `message_appended` MUST 与 `Outcome::messages()` 逐条相等（`agent::tests::message_appended_stream_rebuilds_exact_context` 守护）。历史首条为 `system` 时宿主 MUST NOT 再调 `.system(...)`；落盘 MUST 清空 `reasoning`，或宿主全局设 `.echo_reasoning(false)`。
@@ -60,6 +62,7 @@
 ## 7. 每次改动必跑（缺一不可）
 
 ```bash
+cargo fmt --check
 cargo test
 cargo clippy --all-targets
 cargo check --target wasm32-unknown-unknown --lib
@@ -70,7 +73,7 @@ cargo clippy --all-targets --no-default-features -- -D warnings
 cargo check --target wasm32-unknown-unknown --lib --no-default-features
 ```
 
-- 同一套门由 `.github/workflows/ci.yml` 在 push / PR 上自动执行（test / clippy / wasm / MSRV 1.88）；本地绿了不等于 CI 绿，CI 红必须修到绿再推。macOS 任务为信号不作阻塞门（GitHub hosted runner 容量问题与代码无关）。
+- 同一套门由 `.github/workflows/ci.yml` 在 push / PR 上自动执行（fmt / test / clippy / wasm / MSRV 1.88）；本地绿了不等于 CI 绿，CI 红必须修到绿再推。macOS 任务为信号不作阻塞门（GitHub hosted runner 容量问题与代码无关）。
 - 改指南或技能：`.agents/skills/rice-*/references/` 与对应指南保持同步，重新生成其目录索引，并确认技能校验通过（`ok=true`、`issues=0`）。
 - 改公开 API / 文案 / 默认值 / 事件顺序：按序同步 `src/` → 测试 → `DESIGN.md` → `USAGE.md`/`TOOL_GUIDE.md`/`HOOK_GUIDE.md` → `.agents/skills/rice-*/references/` → `examples/`，缺一即失败。
 - 真实端点验证仅在显式设置 `RICE_BASE_URL` 时执行（`cargo test --test live`、示例），NEVER 写入默认测试。

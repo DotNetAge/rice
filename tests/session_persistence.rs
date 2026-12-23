@@ -11,9 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream;
-use rice::{
-    Agent, ChatRequest, Chunk, Event, Llm, LlmError, LlmStream, Message, Role, RunCx,
-};
+use rice::{Agent, ChatRequest, Chunk, Event, Llm, LlmError, LlmStream, Message, Role, RunCx};
 
 /// 按调用顺序返回预设回答，每次都带一段思考内容用于验证剥离。
 struct Scripted {
@@ -56,11 +54,7 @@ fn load(path: &Path) -> Result<Vec<Message>, Box<dyn Error>> {
 }
 
 /// 与 `examples/session.rs` 相同的宿主逻辑：恢复历史 + 跳过已持久化条数 + 剥离 reasoning。
-async fn run_once(
-    path: &Path,
-    question: &str,
-    reply: &'static str,
-) -> Result<(), Box<dyn Error>> {
+async fn run_once(path: &Path, question: &str, reply: &'static str) -> Result<(), Box<dyn Error>> {
     let history = load(path)?;
     let has_system = history
         .first()
@@ -147,7 +141,10 @@ async fn session_appends_only_new_messages_across_runs() -> Result<(), Box<dyn E
 
     // 文件里不得出现 reasoning 字段名
     let raw = fs::read_to_string(&path)?;
-    assert!(!raw.contains("reasoning"), "落盘文件不应含 reasoning: {raw}");
+    assert!(
+        !raw.contains("reasoning"),
+        "落盘文件不应含 reasoning: {raw}"
+    );
 
     fs::remove_file(&path)?;
     Ok(())

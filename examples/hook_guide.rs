@@ -38,9 +38,7 @@ impl LoopHook for PolicyHook {
         );
         match self.mode {
             Mode::Abort => HookResult::Abort("策略演示：主动中止".into()),
-            Mode::Fail => HookResult::Fail(
-                std::io::Error::other("策略演示：钩子失败").into(),
-            ),
+            Mode::Fail => HookResult::Fail(std::io::Error::other("策略演示：钩子失败").into()),
             Mode::Normal => HookResult::Continue,
         }
     }

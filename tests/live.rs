@@ -41,7 +41,10 @@ async fn live_streaming_answer() {
         .expect("真实端点请求应成功");
 
     assert_eq!(out.stop(), StopReason::Finished);
-    assert!(deltas.load(Ordering::Relaxed) > 0, "应至少收到一个 content_delta");
+    assert!(
+        deltas.load(Ordering::Relaxed) > 0,
+        "应至少收到一个 content_delta"
+    );
     match &out {
         Outcome::Answer { text, messages, .. } => {
             assert!(!text.is_empty(), "最终答案不应为空");

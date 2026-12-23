@@ -161,12 +161,7 @@ impl ScriptedLlm {
     fn check() -> Self {
         let mut rounds = VecDeque::new();
         rounds.push_back(vec![
-            tool_delta(
-                0,
-                "call-1",
-                "word_count",
-                r#"{"text":"hello rust world"}"#,
-            ),
+            tool_delta(0, "call-1", "word_count", r#"{"text":"hello rust world"}"#),
             tool_delta(1, "call-2", "read_file", r#"{"path":"../etc/passwd"}"#),
             tool_delta(2, "call-3", "delete_file", r#"{"path":"/tmp/demo.txt"}"#),
             Chunk::Done {
@@ -207,12 +202,7 @@ fn tool_delta(index: usize, id: &str, name: &str, args: &str) -> Chunk {
 #[async_trait]
 impl Llm for ScriptedLlm {
     async fn stream(&self, _cx: &RunCx, _req: ChatRequest) -> Result<LlmStream, LlmError> {
-        let chunks = self
-            .rounds
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_default();
+        let chunks = self.rounds.lock().unwrap().pop_front().unwrap_or_default();
         Ok(Box::pin(stream::iter(chunks.into_iter().map(Ok))))
     }
 }
@@ -255,7 +245,10 @@ async fn run_check() -> Result<(), Box<dyn std::error::Error>> {
     print_messages(&messages);
 
     let mut history = messages.to_vec();
-    history.push(Message::tool(&request.tool_call_id, "已授权：删除操作已模拟完成"));
+    history.push(Message::tool(
+        &request.tool_call_id,
+        "已授权：删除操作已模拟完成",
+    ));
 
     let done = Agent::resume(history)
         .llm(llm)

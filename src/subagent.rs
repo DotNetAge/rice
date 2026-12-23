@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::context::RunCx;
 use crate::error::BoxError;
@@ -94,6 +94,14 @@ const SCHEMA: &str = r#"{
     "required": ["agent_name", "task"]
 }"#;
 
+/// 解析一次并缓存。这是编译期常量，解析失败属于代码错误，
+/// 必须立即暴露，不能静默退化成空 schema 让模型猜参数。
+fn schema() -> &'static Value {
+    static SCHEMA_VALUE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA_VALUE
+        .get_or_init(|| serde_json::from_str(SCHEMA).expect("SUBAGENT schema 常量必须是合法 JSON"))
+}
+
 #[async_trait]
 impl Tool for SubAgent {
     fn name(&self) -> &str {
@@ -105,7 +113,7 @@ impl Tool for SubAgent {
     }
 
     fn parameters(&self) -> Value {
-        serde_json::from_str(SCHEMA).unwrap_or_else(|_| json!({"type": "object"}))
+        schema().clone()
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
@@ -130,10 +138,7 @@ impl Tool for SubAgent {
             Err(e) => return Ok(ToolOutcome::Done(format!("派发失败：{e}"))),
         };
         if !receipt.accepted {
-            return Ok(ToolOutcome::Done(format!(
-                "派发被拒绝：{}",
-                receipt.reason
-            )));
+            return Ok(ToolOutcome::Done(format!("派发被拒绝：{}", receipt.reason)));
         }
         Ok(ToolOutcome::Done(format!(
             "子任务已受理并开始运行。跟踪句柄：{}。请用收集工具等待该句柄的结果，不要重复派发。",
@@ -151,9 +156,8 @@ mod tests {
     use crate::context::{Cancel, Extensions};
     use crate::runtime::{RunId, TaskId};
 
-    type RespondFn = Arc<
-        dyn Fn(SubAgentRequest, usize) -> Result<SubAgentReceipt, BoxError> + Send + Sync,
-    >;
+    type RespondFn =
+        Arc<dyn Fn(SubAgentRequest, usize) -> Result<SubAgentReceipt, BoxError> + Send + Sync>;
 
     #[derive(Clone)]
     struct FakeDispatcher {
@@ -172,9 +176,9 @@ mod tests {
         fn respond(
             mut self,
             f: impl Fn(SubAgentRequest, usize) -> Result<SubAgentReceipt, BoxError>
-                + Send
-                + Sync
-                + 'static,
+            + Send
+            + Sync
+            + 'static,
         ) -> Self {
             self.respond = Some(Arc::new(f));
             self
@@ -281,13 +285,20 @@ mod tests {
         let mut handles = std::collections::HashSet::new();
         for t in tasks {
             let (i, out) = t.await.unwrap();
-            assert!(out.contains("跟踪句柄："), "回执文本应携带跟踪句柄，得到 {out:?}");
+            assert!(
+                out.contains("跟踪句柄："),
+                "回执文本应携带跟踪句柄，得到 {out:?}"
+            );
             assert!(out.starts_with("子任务已受理并开始运行。"));
             handles.insert(handle_of(&out));
             let _ = i;
         }
         assert_eq!(handles.len(), 50, "并行派发应产生 50 个唯一句柄（不坍缩）");
-        assert_eq!(dispatcher.req_count(), 50, "Dispatcher 应收到 50 个请求（无丢失）");
+        assert_eq!(
+            dispatcher.req_count(),
+            50,
+            "Dispatcher 应收到 50 个请求（无丢失）"
+        );
     }
 
     #[tokio::test]
@@ -311,8 +322,8 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_receipt_is_relayed_to_model() {
-        let dispatcher = FakeDispatcher::new()
-            .respond(|_, _| Ok(SubAgentReceipt::rejected("并发上限已满")));
+        let dispatcher =
+            FakeDispatcher::new().respond(|_, _| Ok(SubAgentReceipt::rejected("并发上限已满")));
         let tool = SubAgent::new(dispatcher);
         let out = run_tool(&tool, args("worker", "task")).await;
         assert_eq!(out, "派发被拒绝：并发上限已满");
@@ -320,8 +331,7 @@ mod tests {
 
     #[tokio::test]
     async fn submit_error_is_relayed_to_model() {
-        let dispatcher =
-            FakeDispatcher::new().respond(|_, _| Err("派发通道已关闭".into()));
+        let dispatcher = FakeDispatcher::new().respond(|_, _| Err("派发通道已关闭".into()));
         let tool = SubAgent::new(dispatcher);
         let out = run_tool(&tool, args("worker", "task")).await;
         assert_eq!(out, "派发失败：派发通道已关闭");
@@ -333,7 +343,10 @@ mod tests {
         let tool = SubAgent::new(dispatcher.clone());
 
         let out = run_tool(&tool, serde_json::json!({"task": "x"})).await;
-        assert_eq!(out, "派发被拒绝：参数解析失败（missing field `agent_name`）");
+        assert_eq!(
+            out,
+            "派发被拒绝：参数解析失败（missing field `agent_name`）"
+        );
 
         let out = run_tool(&tool, serde_json::json!({"agent_name": "w"})).await;
         assert_eq!(out, "派发被拒绝：参数解析失败（missing field `task`）");

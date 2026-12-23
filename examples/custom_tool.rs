@@ -55,10 +55,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let out = match pending_question.take() {
             Some(q) => Agent::ask(q).tool(TransferMoney).run().await?,
-            None => Agent::resume(history.clone())
-                .tool(TransferMoney)
-                .run()
-                .await?,
+            None => {
+                Agent::resume(history.clone())
+                    .tool(TransferMoney)
+                    .run()
+                    .await?
+            }
         };
 
         match out {

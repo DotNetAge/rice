@@ -136,11 +136,11 @@ pub enum Status {
 }
 
 impl Status {
-    fn is_terminal(&self) -> bool {
+    fn is_terminal(self) -> bool {
         matches!(self, Status::Completed | Status::Failed | Status::Cancelled)
     }
 
-    fn as_str(&self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Status::Pending => "pending",
             Status::Running => "running",
@@ -156,6 +156,8 @@ struct Entry {
     task_id: OnceLock<TaskId>,
     reason: OnceLock<String>,
     result: OnceLock<String>,
+    /// 等待者序号，用于 `Done` drop 时精确摘除自己的 waker。
+    seq: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -164,7 +166,7 @@ struct State {
     started_at: Option<SystemTime>,
     ended_at: Option<SystemTime>,
     cancel: Option<Cancel>,
-    wakers: Vec<Waker>,
+    wakers: Vec<(u64, Waker)>,
 }
 
 impl Entry {
@@ -174,6 +176,7 @@ impl Entry {
             task_id: OnceLock::new(),
             reason: OnceLock::new(),
             result: OnceLock::new(),
+            seq: AtomicU64::new(0),
             state: Mutex::new(State {
                 status: Status::Pending,
                 started_at: None,
@@ -189,7 +192,7 @@ impl Entry {
     }
 }
 
-fn mark_terminal(state: &mut State, status: Status) -> Vec<Waker> {
+fn mark_terminal(state: &mut State, status: Status) -> Vec<(u64, Waker)> {
     if state.status.is_terminal() {
         return Vec::new();
     }
@@ -199,8 +202,8 @@ fn mark_terminal(state: &mut State, status: Status) -> Vec<Waker> {
     std::mem::take(&mut state.wakers)
 }
 
-fn wake_all(wakers: Vec<Waker>) {
-    for waker in wakers {
+fn wake_all(wakers: Vec<(u64, Waker)>) {
+    for (_, waker) in wakers {
         waker.wake();
     }
 }
@@ -243,8 +246,11 @@ impl RunHandle {
 
     /// 等待进入终态；可多次 await。
     pub fn done(&self) -> impl Future<Output = ()> + '_ {
+        let token = self.entry.seq.fetch_add(1, Ordering::Relaxed);
         Done {
             entry: self.entry.clone(),
+            token,
+            registered: false,
         }
     }
 
@@ -296,25 +302,48 @@ impl RunHandle {
     }
 }
 
+/// 单次等待的 future。drop 时按 `token` 摘除自己的 waker，否则反复丢弃
+/// 等待者（如 `select!`）会把已失效的 waker 一直堆在条目里。
 struct Done {
     entry: Arc<Entry>,
+    token: u64,
+    registered: bool,
 }
 
 impl Future for Done {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let mut state = self.entry.lock_state();
+        let this = self.get_mut();
+        let mut state = this.entry.lock_state();
         if state.status.is_terminal() {
             return Poll::Ready(());
         }
-        if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
-            state.wakers.push(cx.waker().clone());
+        match state.wakers.iter_mut().find(|(t, _)| *t == this.token) {
+            Some((_, slot)) => {
+                if !slot.will_wake(cx.waker()) {
+                    *slot = cx.waker().clone();
+                }
+            }
+            None => {
+                state.wakers.push((this.token, cx.waker().clone()));
+                this.registered = true;
+            }
         }
         if state.status.is_terminal() {
             return Poll::Ready(());
         }
         Poll::Pending
+    }
+}
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        let mut state = self.entry.lock_state();
+        state.wakers.retain(|(t, _)| *t != self.token);
     }
 }
 
@@ -540,8 +569,14 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(status).unwrap(), json!(want));
         }
-        assert_eq!(serde_json::to_value(RunId::from("rt-1")).unwrap(), json!("rt-1"));
-        assert_eq!(serde_json::to_value(TaskId::from("task-1")).unwrap(), json!("task-1"));
+        assert_eq!(
+            serde_json::to_value(RunId::from("rt-1")).unwrap(),
+            json!("rt-1")
+        );
+        assert_eq!(
+            serde_json::to_value(TaskId::from("task-1")).unwrap(),
+            json!("task-1")
+        );
         assert_eq!(RunId::from("rt-1").to_string(), "rt-1");
         assert_eq!(TaskId::from("task-1").to_string(), "task-1");
     }
@@ -723,6 +758,28 @@ mod tests {
         assert!(reg.by_task("task-b").is_none());
         reg.unregister("rt-a-4");
         assert_eq!(reg.by_task("task-a").unwrap().id(), "rt-a-2");
+    }
+
+    #[test]
+    fn dropped_done_is_unregistered() {
+        let reg = Registry::new();
+        let h = reg.register("rt-w2").unwrap();
+        {
+            let fut = h.done();
+            futures::pin_mut!(fut);
+            let waker = futures::task::noop_waker();
+            let mut ctx = std::task::Context::from_waker(&waker);
+            assert!(fut.as_mut().poll(&mut ctx).is_pending());
+            assert_eq!(
+                h.entry.lock_state().wakers.len(),
+                1,
+                "poll 后应登记一个等待者"
+            );
+        }
+        assert!(
+            h.entry.lock_state().wakers.is_empty(),
+            "Done 被 drop 后必须摘除自己的 waker"
+        );
     }
 
     #[test]

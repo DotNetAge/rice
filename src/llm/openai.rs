@@ -536,8 +536,14 @@ mod tests {
         assert_eq!(v["messages"][2]["reasoning_content"], "think");
         assert_eq!(v["messages"][2]["tool_calls"][0]["id"], "call_1");
         assert_eq!(v["messages"][2]["tool_calls"][0]["type"], "function");
-        assert_eq!(v["messages"][2]["tool_calls"][0]["function"]["name"], "echo");
-        assert_eq!(v["messages"][2]["tool_calls"][0]["function"]["arguments"], "{\"text\":\"hi\"}");
+        assert_eq!(
+            v["messages"][2]["tool_calls"][0]["function"]["name"],
+            "echo"
+        );
+        assert_eq!(
+            v["messages"][2]["tool_calls"][0]["function"]["arguments"],
+            "{\"text\":\"hi\"}"
+        );
         assert_eq!(v["messages"][3]["role"], "tool");
         assert_eq!(v["messages"][3]["tool_call_id"], "call_1");
         assert_eq!(v["tools"][0]["type"], "function");
@@ -578,7 +584,9 @@ mod tests {
             messages: vec![Message {
                 role: Role::User,
                 content: vec![
-                    Part::Text { text: "看图".into() },
+                    Part::Text {
+                        text: "看图".into(),
+                    },
                     Part::Image {
                         mime: "image/png".into(),
                         data: "QUJD".into(),
@@ -617,10 +625,17 @@ mod tests {
         let chunks: Vec<Chunk> = st.pending.drain(..).collect();
         assert!(matches!(&chunks[0], Chunk::Thinking(s) if s == "想"));
         assert!(matches!(&chunks[1], Chunk::Content(s) if s == "你"));
-        assert!(matches!(&chunks[2], Chunk::ToolCall(d) if d.index == 0 && d.id.as_deref() == Some("call_1") && d.name.as_deref() == Some("echo") && d.arguments.as_deref() == Some("{\"a\":")));
-        assert!(matches!(&chunks[3], Chunk::ToolCall(d) if d.index == 0 && d.id.is_none() && d.name.is_none() && d.arguments.as_deref() == Some("1}")));
+        assert!(
+            matches!(&chunks[2], Chunk::ToolCall(d) if d.index == 0 && d.id.as_deref() == Some("call_1") && d.name.as_deref() == Some("echo") && d.arguments.as_deref() == Some("{\"a\":"))
+        );
+        assert!(
+            matches!(&chunks[3], Chunk::ToolCall(d) if d.index == 0 && d.id.is_none() && d.name.is_none() && d.arguments.as_deref() == Some("1}"))
+        );
         match chunks.last().unwrap() {
-            Chunk::Done { finish_reason, usage } => {
+            Chunk::Done {
+                finish_reason,
+                usage,
+            } => {
                 assert_eq!(finish_reason, "tool_calls");
                 let u = usage.unwrap();
                 assert_eq!(u.total_tokens, 3);
@@ -633,9 +648,10 @@ mod tests {
     #[test]
     fn stream_state_maps_error_frame_and_refusal() {
         let mut st = StreamState::new(Box::pin(futures::stream::empty()));
-        let events = vec![
-            SseEvent { event: None, data: "{\"choices\":[{\"delta\":{\"refusal\":\"无法回答\"}}]}".into() },
-        ];
+        let events = vec![SseEvent {
+            event: None,
+            data: "{\"choices\":[{\"delta\":{\"refusal\":\"无法回答\"}}]}".into(),
+        }];
         st.handle_events(events).unwrap();
         assert!(matches!(st.pending.pop_front(), Some(Chunk::Content(s)) if s == "无法回答"));
 
@@ -654,10 +670,23 @@ mod tests {
         // Ollama OpenAI 兼容端点把思考增量放在 delta.reasoning，而非 reasoning_content
         let mut st = StreamState::new(Box::pin(futures::stream::empty()));
         st.handle_events(vec![
-            SseEvent { event: None, data: "{\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning\":\"Thinking\"}}]}".into() },
-            SseEvent { event: None, data: "{\"choices\":[{\"delta\":{\"content\":\"答\",\"reasoning\":\"\"}}]}".into() },
-            SseEvent { event: None, data: "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}".into() },
-            SseEvent { event: None, data: "[DONE]".into() },
+            SseEvent {
+                event: None,
+                data: "{\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning\":\"Thinking\"}}]}"
+                    .into(),
+            },
+            SseEvent {
+                event: None,
+                data: "{\"choices\":[{\"delta\":{\"content\":\"答\",\"reasoning\":\"\"}}]}".into(),
+            },
+            SseEvent {
+                event: None,
+                data: "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}".into(),
+            },
+            SseEvent {
+                event: None,
+                data: "[DONE]".into(),
+            },
         ])
         .unwrap();
         let chunks: Vec<Chunk> = st.pending.drain(..).collect();
@@ -669,8 +698,9 @@ mod tests {
     #[test]
     fn finish_stream_flushes_trailing_event_without_newline() {
         let mut st = StreamState::new(Box::pin(futures::stream::empty()));
-        st.decoder
-            .push(b"data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"}]}");
+        st.decoder.push(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"}]}",
+        );
         st.finish_stream().unwrap();
         let chunks: Vec<Chunk> = st.pending.drain(..).collect();
         assert!(matches!(&chunks[0], Chunk::Content(s) if s == "tail"));

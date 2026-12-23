@@ -65,7 +65,7 @@ cargo run --example usage_guide -- "请用 bash 查看当前目录下有哪些�
 |---|---|
 | `.system(text)` | 设置系统提示，非空时作为第一条 `system` 消息 |
 | `.tool(tool)` | 注册工具，可重复调用；使用内置 `Toolbox` 执行 |
-| `.image(path)` | 附加本地图片，可重复调用；`run()` 时读取并附到最后一条消息 |
+| `.image(path)` | 附加本地图片，可重复调用；`run()` 时读取并并入末尾 user 消息（末尾非 user 则另起一条） |
 | `.history(messages)` | 注入历史消息，置于当前问题之前；实现为前置拼接，多次调用时后调用的排在前面 |
 | `.model(name)` | 设置模型名；默认取 `RICE_MODEL` 或内置默认值 |
 | `.base_url(url)` | 设置端点基础地址（包含 `/v1`） |
@@ -133,6 +133,7 @@ pub enum Outcome {
 | `Error::HookFailed(String)` | 钩子返回 `HookResult::Fail` | `钩子执行失败: <原因>` |
 | `Error::Llm(LlmError)` | 模型调用失败 | 见下表 |
 | `Error::Config(String)` | 配置或输入错误（如图片读取失败） | 原始消息 |
+| `Error::Llm(LlmError::Protocol(..))` | 端点返回异常数据（SSE 解析失败、工具索引超出单轮上限 64） | 原始消息 |
 | `Error::State(String)` | 控制平面状态错误（ID 冲突、终态复用等） | 原始消息 |
 
 `LlmError` 四种：
@@ -170,13 +171,13 @@ pub struct Message {
 1. `.system(...)` 非空时生成一条 `system` 消息；
 2. `.history(...)` 中的消息；
 3. `.ask(question)` 时追加一条 `user` 消息（`Agent::resume` 不追加）；
-4. `.image(path)` 的图片追加到最后一条消息的 `content` 末尾。
+4. `.image(path)` 的图片并入末尾 user 消息的 `content`；若末尾是 assistant / tool 消息（`resume` 常见），另起一条只含图片的 user 消息——NEVER 把图片挂到 assistant / tool 上。
 
 图片细节：
 
 - 按扩展名推断 MIME：`png`、`webp`、`gif`、`bmp`，其余一律 `image/jpeg`。
 - 文件在 `run()` 时读取并 base64 编码；读取失败返回 `Error::Config("读取图片 <路径> 失败: <原因>")`。
-- 没有任何消息可附时图片被忽略；`.image()` 依赖本地文件读取，WASM 环境请直接构造带 `Part::Image` 的 `Message`。
+- 历史为空且没有问题时（`resume(Vec::new())` + `.image(...)`），会创建一条只含图片的 user 消息，不会静默丢弃；`.image()` 依赖本地文件读取，WASM 环境请直接构造带 `Part::Image` 的 `Message`。
 - 线格式中，单段文本发字符串，多段内容发 OpenAI 多模态数组（`image_url` 使用 `data:<mime>;base64,<data>`）。
 
 多轮对话：
@@ -592,7 +593,7 @@ let out = Agent::ask("把“列出当前目录文件”这个任务派发给子�
 5. 工具返回 `Err` 不会让 `run()` 失败，只会变成 `工具执行失败: ...` 回传给模型（`Bash` 的错误文本会带完整输出）；若模型一直失败直到轮数耗尽，最终是 `Error::MaxIterations`。
 6. 挂起后恢复必须补对应 `tool_call_id` 的 `tool` 消息；内核不会自动重跑挂起的工具。
 7. `.history()` 多次调用是前置拼接，后调用的排在前面；续聊时注意不要把旧的 `system` 消息和新的 `.system()` 重复叠加（见 7.3）。
-8. `.image()` 只附到最后一条消息，且依赖本地文件读取；WASM 环境请直接构造 `Message`。
+8. `.image()` 只会落在 user 消息上（末尾不是 user 就另起一条），且依赖本地文件读取；WASM 环境请直接构造 `Message`。
 9. 注入自定义 `OpenAi` 时，`enable_thinking` 由 `OpenAi` 自己的 `.thinking(...)` 决定，模型名由 Agent 的 `.model(...)` 决定。
 10. `Registry` 不会自动清理终态条目，长期运行的宿主需要定期 `unregister`；终态 ID 不可复用。
 11. 工具结果会进入上下文并在后续每一轮重新发送，工具输出应尽量精简并自行截断。

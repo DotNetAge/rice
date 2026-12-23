@@ -109,11 +109,11 @@ impl Llm for FixedLlm {
 
 ### 4. 消息构造顺序
 
-`run()` 固定按 `system?` → `history` → `question`（仅 `ask`）→ 图片附加到最后一条消息 生成上下文。
+`run()` 固定按 `system?` → `history` → `question`（仅 `ask`）→ 图片并入末尾 user 消息 生成上下文。
 
 - `Message::system / user / tool(call_id, text)` 构造；`message.text()` 拼接文本。
 - `.image(path)` 在 `run()` 时读本地文件转 base64，按扩展名推断 MIME（png/webp/gif/bmp，其余 jpeg），失败返回 `Error::Config`。WASM 不能读本地路径，直接构造带 `Part::Image` 的 `Message`。
-- 没有可附着的消息时图片被忽略。
+- 末尾不是 user 消息（`resume` 且历史以 assistant/tool 结尾）时另起一条只含图片的 user 消息，NEVER 挂到 assistant/tool 上。
 
 ### 5. 工具接入
 
