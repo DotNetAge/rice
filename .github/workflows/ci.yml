@@ -14,12 +14,15 @@ jobs:
   gates:
     name: 三重门（${{ matrix.os }}）
     runs-on: ${{ matrix.os }}
+    # GitHub 的 macOS hosted runner 经常排队拿不到机器（"not acquired by Runner"），
+    # 那是基础设施工况不是代码问题，因此 macOS 只作信号、不作阻塞门。
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 安装工具链（stable + clippy + wasm 目标）
         uses: dtolnay/rust-toolchain@stable
@@ -43,7 +46,7 @@ jobs:
     name: 浏览器示例（wasm）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -58,7 +61,7 @@ jobs:
     name: MSRV 1.88
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       # Cargo.lock 入库，MSRV 以锁定版本为准

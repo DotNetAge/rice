@@ -62,7 +62,7 @@ cargo check --target wasm32-unknown-unknown --lib
 cd examples/browser && cargo check --target wasm32-unknown-unknown
 ```
 
-- 同一套门由 `.github/workflows/ci.yml` 在 push / PR 上自动执行（test / clippy / wasm / MSRV 1.88）；本地绿了不等于 CI 绿，CI 红必须修到绿再推。
+- 同一套门由 `.github/workflows/ci.yml` 在 push / PR 上自动执行（test / clippy / wasm / MSRV 1.88）；本地绿了不等于 CI 绿，CI 红必须修到绿再推。macOS 任务为信号不作阻塞门（GitHub hosted runner 容量问题与代码无关）。
 - 改指南或技能：`.agents/skills/rice-*/references/` 与对应指南保持同步，重新生成其目录索引，并确认技能校验通过（`ok=true`、`issues=0`）。
 - 改公开 API / 文案 / 默认值 / 事件顺序：按序同步 `src/` → 测试 → `DESIGN.md` → `USAGE.md`/`TOOL_GUIDE.md`/`HOOK_GUIDE.md` → `.agents/skills/rice-*/references/` → `examples/`，缺一即失败。
 - 真实端点验证仅在显式设置 `RICE_BASE_URL` 时执行（`cargo test --test live`、示例），NEVER 写入默认测试。
