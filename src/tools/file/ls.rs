@@ -126,7 +126,7 @@ impl Tool for LsTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let args: LsArgs = parse_args("ls", args)?;
+        let args: LsArgs = parse_args("ls", &self.parameters(), &args)?;
         if cx.is_cancelled() {
             return Err(error::cancelled("ls").into());
         }

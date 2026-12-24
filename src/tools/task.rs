@@ -125,6 +125,7 @@ impl Tool for TaskWriteTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+        let args = super::args::normalize_args("task_write", &self.parameters(), &args)?;
         let store = task_store(cx, "task_write").map_err(BoxError::from)?;
         let tasks_value = match args.get("tasks") {
             Some(v) => v,
@@ -235,7 +236,8 @@ impl Tool for TaskListTool {
         })
     }
 
-    async fn execute(&self, cx: &RunCx, _args: Value) -> Result<ToolResult, BoxError> {
+    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+        super::args::normalize_args("task_list", &self.parameters(), &args)?;
         let store = task_store(cx, "task_list").map_err(BoxError::from)?;
         let items = store.load().map_err(|e| {
             error::guide(
@@ -459,5 +461,42 @@ mod tests {
 
         // 任何非法调用都不得写入
         assert!(store.load().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn accepts_six_key_styles_in_nested_objects_and_guides_unknown_param() {
+        let store: Arc<dyn TaskStore> = Arc::new(MemoryTaskStore::new());
+        let cx = with_store(store.clone());
+        let write = TaskWriteTool::new();
+        let out = write
+            .execute(
+                &cx,
+                json!({"Tasks": [{
+                    "Content": "step 1",
+                    "ActiveForm": "doing",
+                    "Status": "in_progress"
+                }]}),
+            )
+            .await
+            .unwrap();
+        assert!(text_of(out).contains("in_progress 1"));
+        let list = TaskListTool::new().execute(&cx, json!({})).await.unwrap();
+        assert!(text_of(list).contains("[in_progress] step 1（doing）"));
+
+        let err = write
+            .execute(
+                &cx,
+                json!({"Tasks": [{"Content": "x", "Statu": "pending"}]}),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(is_guided(&err) && err.contains("status"), "{err}");
+        let err = TaskListTool::new()
+            .execute(&cx, json!({"unnecessary": 1}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(is_guided(&err), "{err}");
     }
 }

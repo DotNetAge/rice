@@ -140,6 +140,7 @@ impl Tool for Bash {
         if cx.is_cancelled() {
             return Err(error::cancelled("bash").into());
         }
+        let args = super::args::normalize_args("bash", &self.parameters(), &args)?;
         let raw_args = args.clone();
         let parsed: BashArgs = match serde_json::from_value(args) {
             Ok(p) => p,
@@ -946,5 +947,31 @@ mod tests {
         assert_eq!(dropped, 100, "合并后超出的部分应计入丢弃");
         assert!(text.len() <= BASH_OUTPUT_LIMIT + 200);
         assert!(text.contains("丢弃 100 字节"));
+    }
+
+    #[tokio::test]
+    async fn accepts_six_key_styles_and_guides_unknown_param() {
+        let tool = Bash::new();
+        for key in ["Command", "command", "COMMAND"] {
+            let out = tool
+                .execute(&cx(), json!({key: "printf ok"}))
+                .await
+                .unwrap();
+            assert!(out.text.contains("ok"), "key={key}");
+        }
+        let out = tool
+            .execute(&cx(), json!({"Command": "printf ok", "WorkingDir": "."}))
+            .await
+            .unwrap();
+        assert!(out.text.contains("ok"));
+        let err = tool
+            .execute(&cx(), json!({"Comand": "printf ok"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("command") && err.contains("下一步我应该"),
+            "{err}"
+        );
     }
 }

@@ -1,0 +1,95 @@
+# rice
+
+**追求极致速度与性能、开箱即用的轻量化 Agent Harness。**
+
+[![CI](https://github.com/DotNetAge/rice/actions/workflows/ci.yml/badge.svg)](https://github.com/DotNetAge/rice/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![rust: 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://github.com/DotNetAge/rice)
+[![target: wasm32](https://img.shields.io/badge/wasm32--unknown--unknown-supported-green.svg)](#wasm)
+
+[使用指南](docs/USAGE.md) · [工具开发](docs/TOOL_GUIDE.md) · [钩子开发](docs/HOOK_GUIDE.md) · [命令行](CLI.md) · [设计文档](docs/DESIGN.md) · [English](README.md)
+
+rice 运行 Agent 的核心循环：调模型、执行工具、回传结果、继续思考，直到答完、停下来问人或中止。
+
+```console
+$ rice "src/ 里哪些文件提到了 TODO？"
+问题: src/ 里哪些文件提到了 TODO？
+思考: 用户要在 src/ 里搜索，我用 Bash 跑 grep…
+正在执行 bash, command="grep -rn TODO src/"
+[工具] 执行结束: bash (成功)
+      结果: src/agent.rs:120: // TODO: … 共 12 处
+
+回答: `grep -rn TODO src/` 命中 12 处，集中在 agent.rs 与 llm/openai.rs…
+```
+
+## 特色
+
+1. 安全，极致的性能
+2. 支持多轮思考循环调用 LLM
+3. 能作为轻量化 Agent Harness 嵌入你的应用，将你的应用升级为 AI 原生
+4. 提供最常用，并可产品化的通用工具
+5. 追求极致简单的使用方式，流行的链式调用
+6. 丰富实用的 API 可进行任意的应用级扩展，开发你的专属 Agent Harness
+7. 事件驱动 + 钩子机制，将 LLM 的思维循环变得透明而可扩展
+8. 自带 CLI，开箱即用
+
+## 示例
+
+```toml
+[dependencies]
+rice = { git = "https://github.com/DotNetAge/rice" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # 仅宿主自己的 main 需要
+```
+
+```rust
+use rice::{Agent, Bash, Event, Outcome};
+
+#[tokio::main]
+async fn main() -> Result<(), rice::Error> {
+    let out = Agent::ask("当前目录下有哪些文件？")
+        .tool(Bash::new())
+        .on_event(|e| {
+            if let Event::ContentDelta(d) = e {
+                print!("{d}");
+            }
+        })
+        .run()
+        .await?;
+
+    if let Outcome::Answer { text, .. } = out {
+        println!("\n{text}");
+    }
+    Ok(())
+}
+```
+
+配置只需三个环境变量（`RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL`），对接任意 OpenAI 兼容端点；默认指向本机 Ollama。其余全部可选：模型客户端、工具、执行器、钩子、会话、控制平面都是可插拔的 trait，见[使用指南](docs/USAGE.md)。
+
+## WASM
+
+同一个 crate 可编译到 `wasm32-unknown-unknown`：Agent 循环直接跑在浏览器里，对接允许跨域的端点。验证命令 `cargo check --target wasm32-unknown-unknown --lib`；`examples/browser/` 演示把回答流式写进 DOM。
+
+## 更多示例
+
+`examples/` 下 8 个可运行示例，与指南一一对应：
+
+```bash
+cargo run --example usage_guide          # API 全景
+cargo run --example stream -- "你好"     # 打印完整事件流
+cargo run --example custom_tool          # 自定义工具 + 授权 + 重起
+cargo run --example session -- /tmp/chat.jsonl "你好"   # 会话落盘
+```
+
+## 测试
+
+`cargo test` 共 173 个测试，默认不触网；`--features tools` 下库测试达 259 个。真实端点联调通过 `RICE_BASE_URL` 显式开启。
+
+## 状态
+
+当前版本 `0.1.0`，API 仍在收敛，破坏性变更以 `feat!` 提交标注。crates.io 上 `rice` 包名已被占用，暂以 git 依赖引入；定名后发布。
+
+欢迎贡献；小修之外的改动请先开 issue 讨论。
+
+## 许可
+
+MIT。

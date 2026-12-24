@@ -138,7 +138,7 @@ impl Tool for GrepTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let args: GrepArgs = parse_args("grep", args)?;
+        let args: GrepArgs = parse_args("grep", &self.parameters(), &args)?;
         if cx.is_cancelled() {
             return Err(error::cancelled("grep").into());
         }

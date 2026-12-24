@@ -78,7 +78,7 @@ impl Tool for WriteTool {
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         let raw_args = args.clone();
-        let args: WriteArgs = parse_args("write", args)?;
+        let args: WriteArgs = parse_args("write", &self.parameters(), &args)?;
         if cx.is_cancelled() {
             return Err(error::cancelled("write").into());
         }

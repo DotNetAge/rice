@@ -7,7 +7,7 @@ rust-version = "1.88"
 description = "最小化、可嵌入的 Agent Harness 库"
 license = "MIT"
 repository = "https://github.com/DotNetAge/rice"
-documentation = "https://docs.rs/rice"
+documentation = "https://github.com/DotNetAge/rice#readme"
 readme = "README.md"
 keywords = ["agent", "llm", "harness", "react", "openai"]
 categories = ["api-bindings", "asynchronous"]
@@ -17,12 +17,14 @@ include = [
     "tests/*.rs",
     "Cargo.toml",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE",
-    "DESIGN.md",
-    "DESIGN-TOOLS.md",
-    "USAGE.md",
-    "TOOL_GUIDE.md",
-    "HOOK_GUIDE.md",
+    "docs/DESIGN.md",
+    "docs/DESIGN-TOOLS.md",
+    "docs/DESIGN-SESSION.md",
+    "docs/USAGE.md",
+    "docs/TOOL_GUIDE.md",
+    "docs/HOOK_GUIDE.md",
     "CLI.md",
     "AGENTS.md",
 ]

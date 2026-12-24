@@ -113,7 +113,7 @@ async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError
 - `ExternalInputRequest::new(tool, args, details)` 只描述「要问什么」；`details` 放宿主自定义信息（授权范围、问题列表等），必须可序列化——它要跨进程、跨语言边界（GUI / TUI / WebSocket）。`ask_user` 在 `details.questions` 放归一化后的 `[{id, header, question, options}]`。
 - `tool_call_id` 在构造时为空，由内核在收尾前回填为对应 `tool_calls[i].id`。
 - 返回请求之后，内核立即把本次运行正常收尾：`Outcome::Stopped { reason: NeedsInput, request: Some(req), .. }`；不发 `ToolExecEnd`，不执行同轮剩余工具，这一轮也不提交。
-- 宿主补答复的方式：在 `out.messages()` 副本上追加 `Message::tool(&req.tool_call_id, reply.as_tool_text())`，再 `Agent::resume(history)` 重起一次运行。完整流程见 [USAGE.md](USAGE.md) 第八节与 `examples/custom_tool.rs`。
+- 宿主补答复的方式：在 `out.messages()` 副本上追加 `Message::tool(&req.tool_call_id, reply.as_tool_text())`，再 `Agent::resume(history)` 重起一次运行。完整流程见 [USAGE.md](USAGE.md) 第十一节与 `../examples/custom_tool.rs`。
 
 请求适用于「需要人决定是否放行」的工具；不要用 `std::thread::sleep` 或轮询等外部输入，那会占住循环且无法被取消。
 
@@ -401,19 +401,20 @@ let agent = Toolkit::new(workdir)
 - **文件类**：`ls` `read`（支持读图，需 `with_image_reading(true)`）`grep` `glob` 只读，声明 `supports_parallel() = true`；`write` `edit` 写前校验（注入 `FileState` 时）、受保护路径硬拒绝、工作目录外写走 `PermissionPolicy` 三态。上限集中在 `FileLimits`（各字符预算 20000，低于内核 `TOOL_RESULT_MAX_CHARS = 25000`）。
 - **任务类**（`task_write` / `task_list`）：全量替换清单（无 id、无状态机），回执只给摘要；`TaskStore` 未注入时返回 `missing_context` 引导错误。`Toolkit::task_tools(agent)` 可单独追加这两个工具。
 - **提问类**（`ask_user`）：只负责发出请求，不做 UI；一次 1–3 题、每题 2–3 个互斥选项、`header` ≤12 字符，`details.questions` 为归一化后的问题列表。约束：同轮只会有第一个请求生效，其余被丢弃（`DESIGN-TOOLS.md` §9.2）。
-- **模板库**：`Bash` 与文件/任务/提问类工具的错误全部经 `rice::tools::error` 构造（`guide` 三段式、`missing_param`、`invalid_value`、`missing_context`、`cancelled`、`command_failed` 等），自定义工具可直接复用。
+- **模板库**：所有工具（含 `Bash`、文件/任务/提问类及内核 `skill`）的错误统一经 `rice::tools::error` 构造（`guide` 三段式、`missing_param`、`invalid_value`、`unknown_param`、`missing_context`、`cancelled`、`command_failed` 等）；参数名解析统一经 `rice::tools::args` 全层级归一化，兼容六种命名法，自定义工具可直接复用。
 
 ## 十、编写建议
 
 1. **描述与 schema 面向模型**：说明“何时使用、参数含义、返回什么、有什么限制”；参数描述写清格式与示例值，减少模型猜测。
 2. **工具粒度适中**：一个工具做一件事；不要把几十种操作塞进一个 `action` 参数里，也不要拆得过碎导致模型要调用很多轮。
 3. **控制输出体积**：工具结果会进入上下文并在后续每轮重新发送，长输出会显著增加 token 成本；默认截断（如 2000 字符或 256 KiB）并告知模型已截断。
-4. **错误信息可行动**：用三段式说清动作、原因与下一步（参考工具集走 `tools::error` 模板：`我…。\n原因：…。\n下一步我应该：…。`）；不要把内部堆栈或敏感信息回传给模型。
+4. **错误信息可行动**：所有工具（含内核 `skill`）都必须走柔性异常，用三段式说清动作、原因与下一步（`tools::error` 模板：`我…。\n原因：…。\n下一步我应该：…。`）；不要把内部堆栈或敏感信息回传给模型。
 5. **校验所有输入**：路径穿越、绝对路径、超长字符串、非法枚举、负数、空值都要处理；不要 `unwrap`。
 6. **幂等与副作用**：模型可能重复调用同一工具；写操作要能识别重复或通过授权请求让宿主确认。内核不会自动去重。
 7. **高风险操作先问人**：删除、转账、发消息、执行不可逆命令等工具先返回 `ToolResult::needs_input(...)`，由宿主决定是否放行。
 8. **异步友好**：`execute` 是 `async fn`，长耗时操作要能被取消；阻塞 IO 用 `spawn_blocking` 或异步替代。
 9. **名称稳定**：工具名进入模型提示与历史，改名会让旧上下文里的调用失效；升级工具时尽量保持名称与参数兼容。
+10. **容忍参数名漂移**：用 `tools::args` 解析入参，兼容大驼峰、小驼峰、下划线、连字符、全小写、全大写（顶层与嵌套对象均归一化）；未知键不要静默忽略，按 `tools::error::unknown_param` 给出最接近的合法参数名。
 
 ## 十一、测试工具
 

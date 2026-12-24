@@ -2,41 +2,41 @@
 updated: 2026-12-24
 ---
 ## 目录
-- 一、引入 [L40-L61]
-  - feature 与裁剪 [L49-L61]
-- 二、最小可运行示例 [L63-L87]
-- 三、调用面速查 [L89-L164]
-  - 3.1 入口 [L91-L100]
-  - 3.2 Builder 方法 [L102-L118]
-  - 3.3 Outcome 两态 [L120-L139]
-  - 3.4 失败：`Failure` [L141-L151]
-  - 3.5 错误类型 [L153-L164]
-- 四、消息与上下文构造 [L166-L180]
-- 五、模型配置 [L182-L234]
-  - 5.1 默认值与环境变量 [L184-L197]
-  - 5.2 内置 OpenAI 兼容客户端 [L199-L214]
-  - 5.3 自定义模型客户端 [L216-L234]
-- 六、工具接入 [L236-L279]
-- 七、事件与流式输出 [L281-L332]
-  - 7.1 13 种事件 [L283-L301]
-  - 7.2 事件顺序基线 [L303-L312]
-  - 7.3 会话 [L314-L332]
-- 八、停下来问人 [L334-L355]
-- 九、取消 [L357-L371]
-- 十、控制平面 Registry [L373-L411]
-  - 10.1 状态机 [L398-L400]
-  - 10.2 RunHandle 方法 [L402-L411]
-- 十一、多 Agent：内核只给登记表 [L413-L487]
-  - 技能：`skill` 与 `SkillRegistry` [L456-L487]
-- 十二、WASM 目标 [L489-L493]
-- 十三、常见坑 [L495-L503]
-- 十四、配套示例 [L505-L533]
+- 一、引入 [L7-L14]
+  - feature 与裁剪 [L16-L28]
+- 二、最小可运行示例 [L30-L54]
+- 三、调用面速查 [L56-L56]
+  - 3.1 入口 [L58-L67]
+  - 3.2 Builder 方法 [L69-L85]
+  - 3.3 Outcome 两态 [L87-L106]
+  - 3.4 失败：`Failure` [L108-L118]
+  - 3.5 错误类型 [L120-L131]
+- 四、消息与上下文构造 [L133-L147]
+- 五、模型配置 [L149-L149]
+  - 5.1 默认值与环境变量 [L151-L164]
+  - 5.2 内置 OpenAI 兼容客户端 [L166-L181]
+  - 5.3 自定义模型客户端 [L183-L201]
+- 六、工具接入 [L203-L246]
+- 七、事件与流式输出 [L248-L248]
+  - 7.1 13 种事件 [L250-L268]
+  - 7.2 事件顺序基线 [L270-L279]
+  - 7.3 会话 [L281-L299]
+- 八、停下来问人 [L301-L322]
+- 九、取消 [L324-L338]
+- 十、控制平面 Registry [L340-L363]
+  - 10.1 状态机 [L365-L367]
+  - 10.2 RunHandle 方法 [L369-L378]
+- 十一、多 Agent：内核只给登记表 [L380-L421]
+  - 技能：`skill` 与 `SkillRegistry` [L423-L454]
+- 十二、WASM 目标 [L456-L460]
+- 十三、常见坑 [L462-L470]
+- 十四、配套示例 [L472-L500]
 
 # Rice 使用指南
 
 面向库使用者的说明：如何引入、配置、发起运行、读事件、处理终局、问人、取消、登记多个实例。所有 API 以当前 `src/` 为准，可运行示例在 `examples/usage_guide.rs`。
 
-相关文档：命令行见 [CLI.md](CLI.md)，工具开发见 [TOOL_GUIDE.md](TOOL_GUIDE.md)，钩子见 [HOOK_GUIDE.md](HOOK_GUIDE.md)，设计取舍见 [DESIGN.md](DESIGN.md)，会话设计见 [DESIGN-SESSION.md](DESIGN-SESSION.md)。
+相关文档：命令行见 [CLI.md](CLI.md)，工具开发见 [TOOL_GUIDE.md](TOOL_GUIDE.md)，钩子见 [HOOK_GUIDE.md](HOOK_GUIDE.md)，设计取舍见 [DESIGN.md](DESIGN.md)，宿主侧文件会话实现参考见 [DESIGN-SESSION.md](DESIGN-SESSION.md)。
 
 ## 一、引入
 
@@ -329,7 +329,7 @@ let out = Agent::ask("先看看 Cargo.toml")
 `Session` trait 六个成员：`id()` / `workdir()` / `sponsor()` / `responder()` / `append(&Message)` / `get() -> Vec<Message>`。协议上**不做**批量追加、按区间读取、回滚——那会逼出部分提交，而事务语义正是要避免它。
 
 - `MemorySession`：进程内，跑完即弃；`run()` 的默认载体。
-- `FileSession`（待实施，见 `DESIGN-SESSION.md`）：`.agents/sessions/` 下每会话一个 JSONL，按 id 反向读恢复。
+- 宿主侧落盘实现：内核不内置 `FileSession`；`DESIGN-SESSION.md` 给出宿主侧参考规范（`.agents/sessions/` 下每会话一个 JSONL、崩溃残行处理、按 id 反向读恢复），`examples/session.rs` 给出最小可运行范例。
 - 宿主也可自己实现 `Session`（远程、加密、共享存储），内核不知道差别。
 
 ## 八、停下来问人

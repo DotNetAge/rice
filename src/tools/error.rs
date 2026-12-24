@@ -76,6 +76,33 @@ pub fn invalid_value(tool: &str, name: &str, got: &str, hint: &str) -> String {
     )
 }
 
+/// 参数名归一化后仍无匹配：给出最接近的合法参数名（最多 3 个），无候选时列出合法参数名。
+pub fn unknown_param(tool: &str, got: &str, suggestions: &[String]) -> String {
+    if suggestions.is_empty() {
+        guide(
+            &format!("调用 {tool} 时参数 \"{got}\" 不在允许范围"),
+            "该工具没有这个参数（可能拼写有误）",
+            "对照工具参数说明使用合法参数名后重新调用",
+        )
+    } else {
+        let names: Vec<String> = suggestions.iter().map(|s| format!("\"{s}\"")).collect();
+        guide(
+            &format!("调用 {tool} 时参数 \"{got}\" 不在允许范围"),
+            "该工具没有这个参数（可能拼写有误）",
+            &format!("将 \"{got}\" 改为 {} 后重新调用", names.join(" 或 ")),
+        )
+    }
+}
+
+/// 同一对象里多个参数名归一化到同一个规范名：不静默覆盖。
+pub fn duplicate_param(tool: &str, canonical: &str, kept: &str, ignored: &str) -> String {
+    guide(
+        &format!("调用 {tool} 时参数 \"{kept}\" 与 \"{ignored}\" 指向同一个参数 \"{canonical}\""),
+        "多个写法的参数名归一化后冲突，无法判断该采用哪一个",
+        &format!("只保留 \"{canonical}\" 一个参数后重新调用"),
+    )
+}
+
 /// 资源不存在（`kind` 如「技能」「子任务」）。
 pub fn not_found(kind: &str, id: &str, hint: &str) -> String {
     guide(
@@ -261,7 +288,7 @@ fn similar_paths(path: &Path) -> Vec<String> {
     scored.into_iter().map(|(_, p)| p).collect()
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -399,6 +426,9 @@ mod tests {
             command_failed(2, ""),
             command_timeout(30),
             not_found("技能", "foo", "查看可用技能列表"),
+            unknown_param("read", "file_Path", &["file_path".to_string()]),
+            unknown_param("read", "xyz", &[]),
+            duplicate_param("read", "file_path", "file_path", "filePath"),
         ] {
             assert!(is_guided(&s), "每个模板都必须带下一步指引: {s}");
         }

@@ -1,13 +1,14 @@
 //! 内置工具与工具基础设施。
 //!
-//! - 跨平台、无条件编译：`error`（柔性异常处理模板）、`hash`（FNV-1a）、`path`（路径规范化与黑名单）、
-//!   `state`（宿主注入契约 trait）；`bash` 仅 native。
+//! - 跨平台、无条件编译：`error`（柔性异常处理模板）、`args`（参数名全层级归一化与柔性引导）、
+//!   `hash`（FNV-1a）、`path`（路径规范化与黑名单）、`state`（宿主注入契约 trait）；`bash` 仅 native。
 //! - `tools` feature 开启：`limits`（硬上限）、`memory`（内存状态实现）、`file`（六个文件工具，
 //!   native-only）、`toolkit`（注册 + 注入一体，native-only）。
 
 #[cfg(not(target_arch = "wasm32"))]
 mod bash;
 
+pub mod args;
 pub mod error;
 pub mod hash;
 pub mod path;

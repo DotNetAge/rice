@@ -19,12 +19,12 @@
 - 三个 feature 及其边界（`default = ["openai", "control"]`，`tools` 默认关闭）：`openai` 只覆盖 `reqwest` 与 wasm 绑定；`control` 只覆盖 `Registry` / `RunHandle` / `Status` / `Agent::registry()`；`tools` 覆盖参考工具集（9 个：六个文件工具、`task_write`/`task_list`、`ask_user`）、`Toolkit`、`tools::limits`/`memory`/`task`/`ask_user`/`toolkit`/`file` 与 native 可选依赖 `regex`/`globset`/`image`（`tools::error`/`hash`/`state`/`path` 与 `Bash` 能力补齐不随 feature 门控）。`tokio` NEVER 进任何 feature（Bash 与图片读取必需）。任何 feature 组合（`""` / `control` / `openai` / `tools` / 全开含 `tools`）MUST 编译零 error 零 warning，关闭 `openai` 时 `run()` 未注入 `Llm` MUST 返回 `Error::Config`（不得静默降级）。
 - 事件 MUST 经 `emit_with` 按需构造：没有 `on_event` 观察者时闭包不执行、事件不构造。NEVER 先把事件与 payload 克隆好再判断有没有观察者。
 - native 专属 MUST `cfg` 隔离（`tools::Bash` 仅 native）；改动后 wasm 目标 MUST 可编译。
-- 参考工具集（文件/任务/提问三类）规格以 `DESIGN-TOOLS.md` 为准，模型可见工具名 9 个新增 + 既有 `bash`，另有内核 `skill`，且 MUST 零内核感知：不新增事件、不改 ReAct 状态机、不引入全局状态；除 `DESIGN-TOOLS.md` §2.7（读图 user 消息）、§10.3（结果兜底）、§10.4（只读并发）三处已拍板内核扩展外，不改内核语义。工具状态 MUST 由宿主注入（`FileState` / `PermissionPolicy` / `TaskStore` / `SkillRegistry`），NEVER 引入包级可变全局表（Go 侧 `sync.Map` 那类写法在 rice 里禁止）。工具 `Err` 与不完整成功的回执 MUST 自带下一步指引，只陈述失败事实视为缺陷；`Err` MUST 经 `tools::error` 模板构造（既有 `Bash` 已同步迁移）。
+- 参考工具集（文件/任务/提问三类）规格以 `DESIGN-TOOLS.md` 为准，模型可见工具名 9 个新增 + 既有 `bash`，另有内核 `skill`，且 MUST 零内核感知：不新增事件、不改 ReAct 状态机、不引入全局状态；除 `DESIGN-TOOLS.md` §2.7（读图 user 消息）、§10.3（结果兜底）、§10.4（只读并发）三处已拍板内核扩展外，不改内核语义。工具状态 MUST 由宿主注入（`FileState` / `PermissionPolicy` / `TaskStore` / `SkillRegistry`），NEVER 引入包级可变全局表（Go 侧 `sync.Map` 那类写法在 rice 里禁止）。**所有工具**（含内核 `skill`、内置工具与自定义工具）的 `Err` 与不完整成功回执 MUST 自带下一步指引，只陈述失败事实视为缺陷；`Err` MUST 经 `tools::error` 模板构造；参数名解析 MUST 经 `tools::args::normalize_args`，全层级（顶层与嵌套对象、数组内对象）兼容大驼峰 / 小驼峰 / 下划线 / 连字符 / 全小写 / 全大写，精确匹配优先，未知键 MUST 走 `tools::error::unknown_param` 柔性引导，不得静默忽略。
 
 ## 3. 行为契约（逐字固定，禁止擅改）
 
 - 事件：13 种变体、`StopReason`（六值）、事件顺序以 `DESIGN.md` §3.6 为基线（正常轮 / 最终轮 / 问人 / 错误四条路径）。事件只承载本次事务的动态流：起始历史不广播，且没有全量快照事件。
-- 文案逐字：`工具执行失败: <err>`；`rice: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`工具调用未执行: 会话在结果返回前中断`；`命令退出码 <code>`（Bash 首行，其后换行附完整输出，再经 `tools::error::command_failed` 追加原因与下一步）；`skill` 的回执格式 `加载失败：…` / `[可用资源：…]` / `[可用工具：…]`。
+- 文案逐字：`工具执行失败: <err>`；`rice: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`工具调用未执行: 会话在结果返回前中断`；`命令退出码 <code>`（Bash 首行，其后换行附完整输出，再经 `tools::error::command_failed` 追加原因与下一步）；`skill` 的成功回执 `[可用资源：…]` / `[可用工具：…]`；失败路径统一走 `tools::error` 三段式柔性异常（原 `加载失败：…` 废弃）。
 - 默认值：`base_url=http://localhost:11434/v1`、`model=minicpm-v4.6:latest`、`api_key=ollama`、`temperature=0.7`、`timeout=600s`、`max_iterations=30`、`thinking=true`、`echo_reasoning=true`；Bash `timeout=120s`、输出上限 `262144` 字节。
 - 硬上限常量：SSE 单行 `MAX_BUFFER = 1 MiB`（超限 `LlmError::Protocol` 并中止解码）、HTTP 错误体 `ERROR_BODY_LIMIT = 4 KiB`（边读边丢）、单轮工具调用 `MAX_TOOL_CALLS_PER_TURN = 64`、单条工具结果 `TOOL_RESULT_MAX_CHARS = 25000` 字符（头尾保留；内置工具字符预算 20000 MUST 低于它）。前三条都不可放宽成「读完整段再截断」。
 - 配置优先级：builder > 环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL`（空串视为未设置）> 默认值。
@@ -92,7 +92,8 @@ cargo check --target wasm32-unknown-unknown --lib --no-default-features --featur
 
 - 同一套门由 `.github/workflows/ci.yml` 在 push / PR 上自动执行（fmt / test / clippy / wasm / MSRV 1.88）；本地绿了不等于 CI 绿，CI 红必须修到绿再推。macOS 任务为信号不作阻塞门（GitHub hosted runner 容量问题与代码无关）。
 - 改指南或技能：`.agents/skills/rice-*/references/` 与对应指南保持同步，重新生成其目录索引，并确认技能校验通过（`ok=true`、`issues=0`）。
-- 改公开 API / 文案 / 默认值 / 事件顺序：按序同步 `src/` → 测试 → `DESIGN.md` → `USAGE.md`/`TOOL_GUIDE.md`/`HOOK_GUIDE.md` → `.agents/skills/rice-*/references/` → `examples/`，缺一即失败；涉及参考工具集或三处内核扩展时同时更新 `DESIGN-TOOLS.md`。
+- 改公开 API / 文案 / 默认值 / 事件顺序：按序同步 `src/` → 测试 → `DESIGN.md` → `docs/USAGE.md`/`TOOL_GUIDE.md`/`HOOK_GUIDE.md` → `.agents/skills/rice-*/references/` → `examples/`，README 首屏文案有涉及再同步 README，缺一即失败；涉及参考工具集或三处内核扩展时同时更新 `DESIGN-TOOLS.md`。
+- README 文风铁则：README 是高星开源项目式的首屏（定义句 + badge + 链接行 + 演示 + 特色清单 + 一段上手代码 + 短节指针），完整参考表一律放 `docs/USAGE.md`；全文陈述句，直接明白，只陈述能力与事实；NEVER 使用修辞性对比句、口号、卖弄措辞；项目定义句「追求极致速度与性能、开箱即用的轻量化 Agent Harness」（英文 "A lightweight Agent Harness built for maximum speed and performance, ready to use out of the box"）与八条特色清单 MUST 逐字照抄用户定稿，NEVER 加粗改写、NEVER 追加佐证句或技术细节（用户给的是成品，不是素材）；README NEVER 写入不存在的能力（多 Agent 已移除，不得出现）；README 内示例输出 MUST 与 CLI/源码实际输出逐字一致。
 - 真实端点验证仅在显式设置 `RICE_BASE_URL` 时执行（`cargo test --test live`、`cargo test --features tools --test live_multi_agent`、示例），NEVER 写入默认测试。多 Agent / 问人 / 取消这类跨进程行为 MUST 由 live 测试覆盖，不得只用 mock 单测宣称可用。
 - live 测试文件 MUST 按它用到的能力做文件级 / 单项 feature 门控（`tests/live_multi_agent.rs` 整体 `#![cfg(feature = "control")]`，`ask_user` 那项再加 `#[cfg(feature = "tools")]`）：否则在 `--no-default-features` 的 feature 组合下 `--all-targets` 编译失败。
 - 测试 NEVER 依赖子进程吞吐或并发时序：截断/上限类断言 MUST 直接喂内存 reader（如 `read_capped(Some(&payload[..]))`）。端到端 shell 测试的 `timeout` MUST 显式设为秒级（15s 量级），出现「吃满 timeout 值」的耗时必须当成 bug 追，不得调大上限掩盖。
@@ -102,7 +103,7 @@ cargo check --target wasm32-unknown-unknown --lib --no-default-features --featur
 | 改动对象 | 先读 |
 |---|---|
 | 内核 / 类型 / 协议 / 传输 / WASM | `DESIGN.md` |
-| 应用 / 模型配置 / 事件 / 问人与重起 / 会话 | `USAGE.md`、`.agents/skills/rice-usage/SKILL.md` |
+| 应用 / 模型配置 / 事件 / 问人与重起 / 会话 | `docs/USAGE.md`、`.agents/skills/rice-usage/SKILL.md` |
 | 工具 / 自定义执行器 / Bash | `TOOL_GUIDE.md`、`.agents/skills/rice-tool-dev/SKILL.md` |
 | 钩子 | `HOOK_GUIDE.md`、`.agents/skills/rice-hook-dev/SKILL.md` |
 | CLI | `CLI.md`、`src/bin/rice.rs` |

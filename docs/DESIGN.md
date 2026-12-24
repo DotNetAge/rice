@@ -10,7 +10,7 @@ rice 是一个最小化、可嵌入的 Agent Harness 库：给它一个模型和
 2. **core 里只有协议，没有实现**：六个接口由宿主注入，实现随时可换。
 3. **「问人」不是一个状态**，它是运行结束的一个原因，不需要内核持有任何挂起态。
 
-**设计以本文为准，不以 `src/` 为准。** 本文是架构决定，代码是实现；实现与本文的差距只记在 `TODO.md`，正文不标注进度。文档分三层：本文是 core 总图，`DESIGN-TOOLS.md`（参考工具集）与 `DESIGN-SESSION.md`（会话的文件实现）是挂在它下面的两棵子树。
+**事实来源：`src/` 是已落地现状的权威，本文是架构权威。** 实现与本文的差距记在 `TODO.md`，正文不标注进度。文档分三层：本文是 core 总图，`DESIGN-TOOLS.md`（参考工具集）与 `DESIGN-SESSION.md`（宿主侧文件会话实现参考）是挂在它下面的两棵子树。
 
 ## 一、总体
 
@@ -44,7 +44,7 @@ rice 是一个最小化、可嵌入的 Agent Harness 库：给它一个模型和
 按优先级排列，冲突时上位覆盖下位：
 
 1. **简洁至上** — 调用面必须极简。常见用法三行以内；一切可选项有默认值、用消费式 builder 链式表达；不要求下游先学一套概念。
-2. **单一职责** — 内核只做 ReAct 循环编排，含事务内的瞬时故障重发。其余全部留给宿主。唯一的两处例外是会话协议（`Session` trait + 内存实现）与单轮连续只读工具的批处理，都已拍板（§六、§5.2）。
+2. **单一职责** — 内核只做 ReAct 循环编排，含事务内的瞬时故障重发。其余全部留给宿主。唯一的三处例外是会话协议（`Session` trait + 内存实现）、技能通道（`SkillRegistry` + `SkillTool`，§5.6）与单轮连续只读工具的批处理（§5.2），都已拍板。
 3. **最少可用、最简可用、最快可用** — 不为假设的未来需求加抽象；能用标准库 + 少量小依赖解决就不引入大框架；能静态排除的错误不放进运行时。
 
 几条不可让的约束：
@@ -131,7 +131,7 @@ classDiagram
 ```mermaid
 flowchart LR
     R["run()"] -->|"内置"| M["MemorySession<br/>进程内 · 跑完即弃"]
-    RW["run_with(&mut s)"] -->|"借用"| F["FileSession<br/>落盘 · 可恢复续聊"]
+    RW["run_with(&mut s)"] -->|"借用"| F["宿主 FileSession<br/>落盘 · 可恢复续聊"]
     RW -->|"借用"| C["宿主自定义<br/>远程 / 数据库 / 加密"]
     M -. "实现" .-> S["Session"]
     F -. "实现" .-> S
@@ -146,11 +146,11 @@ flowchart LR
 
 读图三条规则：
 
-1. 虚线箭头 = 「实现」。六个 `..|>` 与一个 `..>`（`Agent` 使用 `Session`）都跨在 `rice_core` / `rice_impl` 之间或指向内部接口，**没有一条从 `rice_core` 反向指向 `rice_impl`**——这就是内核单向依赖的全部含义。
+1. 虚线箭头 = 「实现」。四个 `..|>` 与一个 `..>`（`Agent` 使用 `Session`）都跨在 `rice_core` / `rice_impl` 之间或指向内部接口，**没有一条从 `rice_core` 反向指向 `rice_impl`**——这就是内核单向依赖的全部含义。
 2. 实线菱形 = 「持有」。`Agent` 持有一个 `Llm`、一个 `ToolExecutor`、若干 `Tool`、若干 `LoopHook`；`Toolbox` 持有 `Tool`；工具自己需要的外部能力（如 `SkillTool` 持有的 `SkillRegistry`）也以同样方式注入。持有关系可替换，换成什么由宿主在 builder 上决定。
 3. 空心三角在左 = 「被调用者」。`Agent` 是全图唯一的具体类型，其余六个都是 trait。凡是要加能力，位置只有两个：**换一个实现**，或者**给 `Agent` 加一个注入点**。
 
-六个接入点，各自对应后面的一章：
+五个接入点，各自对应后面的一章：
 
 | 接入点 | 换成什么 | 章节 |
 |---|---|---|
@@ -811,6 +811,8 @@ pub struct ToolSpec { pub name: String, pub description: String, pub parameters:
 pub struct Usage { pub prompt_tokens: u32, pub completion_tokens: u32, pub total_tokens: u32 }
 ```
 
+**大对象边界**：内核的 `Part::Image.data` 始终内嵌 base64，不做路径引用、不引入 `blobs/` 目录；`DESIGN-SESSION.md` §8.3 的路径引用方案不作为内核契约生效。宿主若要把大对象外置，可在应用层另增 `ImageHook` 对工具结果重塑后再推入上下文，内核保持最直接简单的形态。
+
 **一条规则：会变大的文本一律 `Arc<str>`。** 内核每轮都要把整份历史交给模型（`ChatRequest.messages`），终局还要转一次 `Arc<[Message]>` 快照。若文本是 `String`，每次复制都要重新分配并 memcpy 全部字节——而单条工具结果上限 25000 字符，十轮三十条就是近百 KB 的重复搬运。改成 `Arc<str>` 后 `Message::clone` 退化为"搬结构体 + 引用计数"，字节一次都不动。
 
 代价只有两处：构造时 `Arc::from`（与 `String` 的分配等价）、serde 需开 `rc` feature。规则覆盖 `Part::Text`、`Part::Image.mime`、`ToolCall::arguments`、`Message::reasoning`——这些字段都可能很大，也都会被反复复制。**`ToolCallDelta` 例外**：它是流式增量，生命周期只到一次累积结束，合入 `ToolCall` 时才转 `Arc<str>`。
@@ -953,7 +955,7 @@ pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, LlmError>> 
 |---|---|---|
 | `openai` | `reqwest`、wasm 绑定、`OpenAi` 客户端 | 传输层与内置客户端；不注入 `Llm` 时 `run()` 返回 `Error::Config`，`rice` 二进制因 `required-features` 不构建 |
 | `control` | `Registry` / `RunHandle` / `Status` 状态机、`Agent::registry()` | 控制平面类型与方法整体消失（`RunId` 仍保留，事件与 `Outcome` 照常带 id） |
-| `tools`（默认关） | `tools::file` 六个文件工具（`ls`/`read`/`grep`/`glob`/`write`/`edit`）、`tools::task`（`task_write`/`task_list`）、`tools::ask_user`、`Toolkit` 与 `Preset`（`Minimal`/`Standard`/`Full`）；`tools::state/memory/limits/path`；native 侧启用 `regex`/`globset`/`image` 可选依赖 | 参考工具集整体；`tools::error` 与 `Bash` 能力补齐不随此 feature 变化（始终编译） |
+| `tools`（默认关） | `tools::file` 六个文件工具（`ls`/`read`/`grep`/`glob`/`write`/`edit`）、`tools::task`（`task_write`/`task_list`）、`tools::ask_user`、`Toolkit` 与 `Preset`（`Minimal`/`Standard`/`Full`）；`tools::memory`/`limits`；native 侧启用 `regex`/`globset`/`image` 可选依赖 | 参考工具集整体；`tools::error`/`hash`/`path`/`state` 与 `Bash` 能力补齐不随此 feature 变化（始终编译） |
 
 `tokio` 不属于任何 feature：Bash（`tokio::process`）与图片读取（`spawn_blocking`）依赖它，所以 native 侧始终存在。实测依赖规模（`cargo tree -e normal`）：默认 133 个 crate，`--no-default-features` 39 个，差额 94 个全部来自内置 HTTP 客户端。不使用：tokio 全量、hyper、anyhow、thiserror、tracing、uuid（run id 用 `getrandom` 8 字节转 16 位 hex）。
 
@@ -1108,7 +1110,7 @@ let out = Agent::resume(msgs)
 默认构建只内置 `Bash`，且仅 native。
 
 ```rust
-tools::Bash::new().work_dir(p).timeout(d).with_env(k, v)
+tools::Bash::new().work_dir(p).timeout(d).with_env([("K", "v")])
 ```
 
 | 项 | 规格 |
@@ -1424,7 +1426,7 @@ impl RunCx {
 ```text
 rice/
 ├── Cargo.toml
-├── README.md / DESIGN.md / DESIGN-TOOLS.md / USAGE.md / TOOL_GUIDE.md / HOOK_GUIDE.md / CLI.md / AGENTS.md
+├── README.md / README.zh-CN.md / CLI.md / AGENTS.md（DESIGN.md / DESIGN-TOOLS.md / DESIGN-SESSION.md / USAGE.md / TOOL_GUIDE.md / HOOK_GUIDE.md 在 docs/ 下）
 ├── src/
 │   ├── lib.rs          # 平铺重导出全部公共类型；pub use async_trait::async_trait
 │   ├── agent.rs        # Agent builder + run() / run_with() 主循环
@@ -1558,7 +1560,7 @@ tool / hook / input / context
 6. **MSRV 1.88**：`rust-version` 取实测下限——`reqwest → url → icu_*` 的传递依赖要求 1.88，1.85 会在依赖解析阶段直接拒绝。
 7. **feature 分层而非拆包**：`openai` / `control` / `tools` 用 `cfg` 裁剪同一 crate 的公开面，不拆子 crate——依赖方向保持单向、调用面保持平铺；下游要更小的体积只需 `default-features = false` 后按需打开。
 8. **失败即上下文**：`Failure` 同时给出 `Error` 与中断时的快照，宿主不会因为一次失败丢掉整段会话；`From<Failure> for Error` 保留 `?` 的人体工学。
-9. **项目内技能与指南同源**：`.agents/skills/rice-usage`、`rice-tool-dev`、`rice-hook-dev` 的 `references/` 分别对应 `USAGE.md`、`TOOL_GUIDE.md`、`HOOK_GUIDE.md` 的裁剪版，随指南同步维护。
+9. **项目内技能与指南同源**：`.agents/skills/rice-usage`、`rice-tool-dev`、`rice-hook-dev` 的 `references/` 分别对应 `docs/USAGE.md`、`TOOL_GUIDE.md`、`HOOK_GUIDE.md` 的裁剪版，随指南同步维护。
 10. **参考工具集以单个 `tools` feature 门控**（默认关闭）：9 个工具（文件 6、任务 2、提问 1）与 `Toolkit` 归 `tools`；技能工具在内核（§5.6）；`tools::error` 与 `Bash` 能力补齐不依赖第三方库、始终编译，避免冻结文案随 feature 变化。
 11. **重试在核内，按错误语义分档**（§3.4）：`Transient`（408/425/429/5xx/传输中断/超时）立刻重发，最多 2 次；`NeedsUser`（400/401/402/403/404/413/422 及其它未列 4xx）直接 `Failure` 交宿主弹窗；`Fatal` 终结。
 12. **文本载荷一律 `Arc<str>`**（§4.1）。

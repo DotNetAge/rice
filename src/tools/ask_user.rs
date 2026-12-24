@@ -314,6 +314,7 @@ impl Tool for AskUserTool {
         if cx.is_cancelled() {
             return Err(error::cancelled("ask_user").into());
         }
+        let args = super::args::normalize_args("ask_user", &self.parameters(), &args)?;
         let raw_questions = match args.get("questions") {
             Some(v) => v,
             None => return Err(error::missing_param("ask_user", "questions").into()),
@@ -452,5 +453,35 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("取消信号"), "得到 {err}");
+    }
+
+    #[tokio::test]
+    async fn accepts_six_key_styles_in_nested_objects_and_guides_unknown_param() {
+        let tool = AskUserTool::new();
+        let out = tool
+            .execute(
+                &cx(),
+                json!({"Questions": [{
+                    "Header": "选择",
+                    "Question": "走哪条？",
+                    "Options": [{"Label": "A", "Description": "d"}, "B"]
+                }]}),
+            )
+            .await
+            .unwrap();
+        let details = out.request.unwrap().details;
+        assert_eq!(details["questions"][0]["header"], "选择");
+        assert_eq!(details["questions"][0]["options"][0]["label"], "A");
+        assert_eq!(details["questions"][0]["options"][1]["label"], "B");
+
+        let err = tool
+            .execute(&cx(), json!({"Questons": []}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("questions") && err.contains("下一步我应该"),
+            "{err}"
+        );
     }
 }

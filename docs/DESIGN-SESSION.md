@@ -1,10 +1,10 @@
 # rice 会话模块设计（DESIGN-SESSION）
 
-会话是 rice 的**必选模块**：内核产出 `session_id`，就必须持有它、解释它、能被它寻址。把会话完全外置给宿主，等于让内核生产自己管不住的标识——所有需要 join 的地方（结果回收、权限路由、上下文复用、跨重启恢复）都要靠调用方自觉。
+> **落地状态与边界**：本文是**宿主侧文件会话的实现参考规范**，不是内核契约。内核只提供 `Session` 协议与 `MemorySession`（始终编译，含 wasm），不内置落盘实现；`FileSession` / `FileSessionStore` 等文件实现由宿主按同一接口自行实现，可参考本文的目录布局、JSONL 格式与崩溃恢复策略。事实来源：`src/` > `DESIGN.md` > 本文；已落地状态见 `TODO.md`。
 
-本文只管一件事：**消息怎么可靠地存下去、怎么原样取回来。** 上下文策略（窗口、摘要、裁剪、检索）不在本文范围，也不在 `rice` 范围。
+本文只管一件事：**宿主需要落盘时，消息怎么可靠地存下去、怎么原样取回来。** 上下文策略（窗口、摘要、裁剪、检索）不在本文范围，也不在 `rice` 范围；大对象路径引用（§8.3）不属于内核契约，内核 `Part::Image.data` 保持 base64 内嵌，宿主可在应用层另增 `ImageHook` 对工具结果重塑后再推入上下文。
 
-**与既有文档的边界**：`DESIGN.md` 定义内核 ReAct 语义；`DESIGN-TOOLS.md` 定义工具规格与注入契约，其 §4.1「不引入 Session」按本文 §1.3 修订；`AGENTS.md` §2/§3 的会话红线按本文 §1.2 修订。
+**与既有文档的边界**：`DESIGN.md` 定义内核 ReAct 语义与 `Session` 协议；`DESIGN-TOOLS.md` 定义工具规格与注入契约；`AGENTS.md` §2/§3 的会话与文案红线以 `DESIGN.md` 和 `src/` 为准。本文 §1.2、§二、§7.3、§8.3、§九中关于「内核内置文件实现」的表述均按本段边界理解，不作为内核实现要求。
 
 ---
 
@@ -16,9 +16,10 @@
 
 ```mermaid
 flowchart LR
-    HOST["宿主"] -->|构造实现| IMPL["FileSession / MemorySession<br/>CursorSession / NullSession"]
+    HOST["宿主"] -->|构造文件实现| IMPL["FileSession / CursorSession / NullSession<br/>（宿主侧参考）"]
     HOST -->|run_with 借用| AGENT["Agent（core）"]
     AGENT -->|append / get| S["Session（core 协议）"]
+    M["MemorySession<br/>（内核默认）"] -. 实现 .-> S
     IMPL -. 实现 .-> S
 ```
 
@@ -38,8 +39,9 @@ direction TB
         }
         class SessionId {
             <<value>>
+            +new() SessionId
+            +from_string(str) SessionId
             +as_str() str
-            +parse(str) Result
         }
         class Identity {
             <<tagged union>>
@@ -56,9 +58,13 @@ direction TB
         }
     }
 
-    namespace store_side {
+    namespace core_impl {
+        class MemorySession
+    }
+
+    namespace host_reference {
         class SessionStore {
-            <<interface>>
+            <<host interface>>
             +create(sponsor, responder, workdir) Session
             +open(id) Session
             +list(filter) SessionMeta
@@ -67,11 +73,7 @@ direction TB
             <<readonly projection>>
         }
         class FileSessionStore
-    }
-
-    namespace impl_side {
         class FileSession
-        class MemorySession
         class NullSession
         class CursorSession {
             -inner Session
@@ -97,7 +99,7 @@ direction TB
 
 ### 0.3 三条读图规则
 
-1. **接口只有两个操作，身份是关联。** `id` / `workdir` / `sponsor` / `responder` 不是字段而是关联，四者自创建起不可变，用 `&self`；`append` / `get` 可变，用 `&mut self`。可变与不可变由签名自己声明，不靠文档约束。`get()` 取 `&mut`，是因为"当前该发什么"取决于压缩进度，而进度会变。
+1. **接口只有两个操作，身份是关联。** `id` / `workdir` / `sponsor` / `responder` 不是字段而是关联，四者自创建起不可变，用 `&self`；`append` / `get` 可变，用 `&mut self`。可变与不可变由签名自己声明，不靠文档约束。`get()` 取 `&mut` 是与 `append` 对称的借用形态（内核不内置压缩，宿主实现可用它维护读取游标或缓存）。
 2. **游标是装饰器，不是属性。** `CursorSession` 实现 `Session` 并聚合另一个 `Session`，游标是它的私有字段。由此可叠层：一层是一个窗口，两层是分层摘要，`Agent` 那边看到的始终只是一个 `Session`。
 3. **meta 没有消失，是降格为只读投影。** `SessionStore` 不继承 `Session`——前者是跨会话视野，后者是单会话视野。`SessionMeta` 只在 store 侧、只有读操作，它不是需要维护一致性的状态。所以"两个文件要保持一致 → 需要原子写 → 原子写只能重写 → 重写才需要 roll up"这条链条的起点不存在。
 
@@ -147,15 +149,11 @@ impl Session for FileSession {
 
 `next_seq` 是唯一的内存序号，因为写事件需要它；打开时反向读末行即可恢复，不需要额外文件。换成 `MemorySession`，`out` 和 `next_seq` 都不必存在；换成 `CursorSession`，连落盘都不需要有。
 
-### 1.2 内置什么、不内置什么
+### 1.2 内核提供什么、宿主规范提供什么
 
-| 内置 | 不内置 |
-|---|---|
-| `session_id` 生成与解析 | 上下文压缩 / 摘要 / 滑动窗口 |
-| 目录布局与归属 | 检索 / 向量化 / 排序 |
-| 事件流落盘（append-only） | 裁剪策略的自动应用 |
-| 原样读回 | 白名单 / 权限策略 |
-| 会话列举 | 成本统计 |
+| 内核（`src/session.rs`） | 宿主参考规范（本文） | 都不内置 |
+|---|---|---|
+| `Session` 协议、`SessionId` 生成与还原、`MemorySession` | 目录布局与归属、事件流 append-only 落盘、原样读回、会话列举 | 上下文压缩 / 摘要 / 滑动窗口、检索 / 向量化 / 排序、裁剪策略的自动应用、白名单 / 权限策略、成本统计 |
 
 界线一句话：**管「消息存在哪、怎么原样取回」，不管「取回来装不装得下」。**
 
@@ -165,17 +163,17 @@ impl Session for FileSession {
 
 本文的会话没有压缩游标、没有 KVStore、没有白名单、没有 PendingPermission——这四样都在 §1.2 第二列。所以 §4.1 的结论收窄，不被推翻：
 
-> 原文的担忧针对「状态容器式的 Session」，而本文的会话没有那四样东西，所以结论收窄：会话可以进内核，且默认实现由内核给；宿主仍可换成自己的（`Session` 是 trait）。副作用是 `DESIGN-TOOLS.md` §4.1 里「会话归宿主」的措辞要按此收窄，不再作为分界线。
+> 原文的担忧针对「状态容器式的 Session」，而本文的会话没有那四样东西。最终边界：`Session` 协议与 `MemorySession` 进内核，文件实现（`FileSession` / `FileSessionStore`）归宿主，本文提供其参考规范；`DESIGN-TOOLS.md` §4.1「不引入会话存储实现」的分界线保持有效。
 
 ---
 
-## 二、为什么必选
+## 二、为什么宿主通常需要落盘
 
-### 2.1 内核发出的标识，必须内核自己能寻址
+### 2.1 内核发出的标识，宿主按同一接口接住
 
 `Session` trait 的每个产出都带 `SessionId`：运行结束回传它、事件带着它、`Failure` 也带着它。宿主拿这个 id 要做的事只有一件——**把同一条会话线接上来继续**（下次启动、换个进程、另一台机器）。
 
-如果内核只会生成 id 而不知道怎么按 id 取回，这个 id 就是装饰性 UUID：下游每次都得自己保存映射、自己拼路径、自己处理损坏文件。内核既然发了这个标识，就必须自带一套「按 id 找回」的默认实现；否则每个宿主都要重写一遍同样易错的东西。
+内核生成 `SessionId` 并提供 `Session` 协议与 `MemorySession`；按 id 找回的落盘实现由宿主按同一接口提供。这样内核不引入文件 I/O 依赖，而宿主可以复用本文的参考布局与崩溃恢复策略，不必每次从零设计。
 
 ### 2.2 工作目录即会话根
 
@@ -195,7 +193,7 @@ impl Session for FileSession {
 | 身份与会话的对应 | 各写一套映射表 |
 | 成本归集、按会话隔离状态 | 各写一套 |
 
-结果是同一份 JSONL 追加逻辑、同一套崩溃残行处理、同一种原子写被实现很多遍，且彼此不兼容。内核给一份默认实现（`MemorySession` + `FileSession`），不需要的人实现 `Session` trait 换掉即可——这才是「可裁剪」与「不用重复写」同时成立。
+结果是同一份 JSONL 追加逻辑、同一套崩溃残行处理、同一种原子写被实现很多遍，且彼此不兼容。本文给出一份宿主侧参考实现（`FileSession`），内核只给 `Session` 协议与 `MemorySession`：不需要落盘的人直接用内存实现，需要落盘的人按同一 trait 接入或参考本文——「可裁剪」与「不用重复写」同时成立。
 
 ---
 
@@ -302,7 +300,7 @@ impl Session for FileSession {
 四条已被 `examples/session.rs` 与 `tests/session_persistence.rs` 验证并固定：
 
 1. **只落 `Event::MessageAppended` 对应的消息**，append 一行；禁止每轮重写全量快照。
-2. **恢复时跳过文件已有条数**：起始上下文会经事件重新广播一次，不跳就会把历史写成两份。
+2. **恢复时跳过文件已有条数**：起始历史不广播事件（`DESIGN.md` §3.6），事件只承载本次事务内新产生的消息；跳过已有条数是为了不把起始历史与本次增量混写。
 3. **历史首条是 `system` 时不得再调 `.system(...)`**，否则上下文出现两条 system。
 4. **落盘前清空 `reasoning`**：严格 OpenAI 兼容端点拒绝回传思考内容。
 
@@ -447,15 +445,11 @@ FileSession::create(...).fsync(false)    // 默认 true
 
 fsync 的开关粒度是**单个会话句柄**，不是全局配置——同一个进程里审计会话可以开、临时会话可以关。
 
-### 7.3 feature 与 wasm
+### 7.3 目标与 wasm
 
-`std::fs` 在 `wasm32-unknown-unknown` 下不存在：
-
-- `session` feature 默认开启，**native 专属**；wasm 目标下该模块 `cfg` 剔除。
-- 不造内存后端的假实现——浏览器的持久化该由宿主选（IndexedDB / OPFS），库不该替它决定。
-- wasm 下 `message_appended` 事件照常广播，宿主可自行落盘，能力与今天一致。
-
-`session` 不依赖 `openai` / `control`，任何 feature 组合下 `cargo check` 必须零 error 零 warning。
+- 内核的 `Session` 协议与 `MemorySession` 随内核无条件编译（含 `wasm32-unknown-unknown`），**没有 `session` feature**，也不对 wasm 做 `cfg` 剔除；`SessionId::new()` 用 `web-time` 取时钟。
+- 本文的 `FileSession` 依赖 `std::fs`，属宿主侧 native 参考实现；浏览器的持久化该由宿主选（IndexedDB / OPFS），内核不替它决定。
+- wasm 下 `message_appended` 事件照常广播，宿主可自行落盘，能力与 native 一致。
 
 ---
 
@@ -475,9 +469,11 @@ fsync 的开关粒度是**单个会话句柄**，不是全局配置——同一�
 
 这比任何形容词都硬，一条命令就能验证。它保证后来的所有机制（窗口、摘要、记忆、索引）都在派生区做实验——**做错了删掉重算，永远碰不到源头**。
 
-### 8.3 大对象
+### 8.3 大对象（宿主侧参考，非内核契约）
 
-图片、文件、视频这类大对象**不写进会话文件**：原文件落在该会话自己的 `blobs/` 目录下，`messages` 里只写路径引用。
+内核的 `Part::Image.data` 始终内嵌 base64，不做路径引用、不引入 `blobs/` 目录。宿主若要把大对象外置，应在应用层另增 `ImageHook` 对工具结果重塑后再推入上下文，内核保持最直接简单的形态。
+
+以下是宿主自行实现外置存储时的参考布局，不作为 `rice` 的契约：图片、文件、视频这类大对象不写进会话文件，原文件落在该会话自己的 `blobs/` 目录下，`messages` 里只写路径引用。
 
 ```
 .agents/sessions/01JD3K7M-9F2A4C1E.jsonl
@@ -486,38 +482,37 @@ fsync 的开关粒度是**单个会话句柄**，不是全局配置——同一�
 
 - 引用是相对会话目录的路径，会话整体搬走仍然可用；
 - 文件名用内容哈希，同一张图重复出现只存一份；
-- 组装请求时由传输层按引用把原文件读成字节再编码，内核不在上下文里持有大块 base64；
+- 组装请求时由宿主的应用层（如 `ImageHook`）按引用读回原文件并转 base64 后再推入上下文；内核传输层不感知路径引用；
 - 会话文件因此只随消息条数增长，不随贴图体积增长；`list` / `get` 也不会因为读历史而一次性加载几十兆字节。
 
 ---
 
-## 九、实施计划
+## 九、现状与宿主侧实施参考
 
-**阶段 A（与工具集阶段 A 合并）**
+**内核已落地（`src/session.rs`）**
 
-1. `session` 模块：`Session`（trait）/ `SessionId` / `Identity` / `SessionStore`（trait）/ `SessionMeta`，另加四个参考实现 `FileSession` / `MemorySession` / `NullSession` / `CursorSession`；
-2. `SessionStore` 侧：`create`（`create_new` 原子创建）/ `open`（反向读恢复）/ `list`；`Session` 侧只有 `append` / `get`；
-3. 末行截断与中间坏行报错；
-4. `.agents/sessions/` 目录创建 + `.gitignore` 未忽略时的警告；
-5. `Agent::run_with(self, &mut dyn Session)`，内部按切片下标增量追加；
-6. 把 `examples/session.rs` 改写为使用内置模块，保留其三条规则的演示价值；
-7. `tests/session_persistence.rs` 保留为回归基线，新增：残行截断、中间坏行报错、改名不丢会话、`run_with` 增量不重不漏、`list` 排序、`CursorSession` 叠层后 `get` 返回的上下文正确、引用式图片能按路径读回原文件。
+1. `Session` trait（六成员：四个身份只读访问器 + `append` / `get`）、`SessionId`（`new` / `from_string` / `as_str`）、`Identity`、`MemorySession`；始终编译（含 wasm）。
+2. `Agent::run_with(&mut dyn Session)` 与默认 `run()`（内部 `MemorySession::default()`），两条路共用同一 `exec_loop`；事务成功才提交。
+3. `Event::MessageAppended` 与 `message_appended` 事件流；起始历史不广播。
 
-**同步义务**
+**宿主侧参考实现（本文，不纳入内核）**
 
-- `AGENTS.md` §2/§3：把「NEVER 加入会话存储」收窄为「NEVER 加入上下文策略（压缩/裁剪/检索）」；「内核不存会话」改为「内核提供寻址与 append-only 落盘，不提供裁剪」。
-- `DESIGN-TOOLS.md` §4.1：按本文 §1.3 修订。
-- `DESIGN.md` §2 不做清单与模块清单同步增补。
-- `.agents/skills/rice-usage`：会话用法改为内置模块，不再示范手写订阅。
+1. `FileSession` / `FileSessionStore` / `SessionMeta` / `NullSession` / `CursorSession`：按 §1.1、§3、§4、§7 的目录布局、JSONL 格式、崩溃残行处理与 fsync 策略实现。
+2. `examples/session.rs` 与 `tests/session_persistence.rs` 是宿主手写 `FileSession` 的可运行范例与回归基线。
+3. 大对象外置（§8.3）若要启用，由应用层 `ImageHook` 在结果入上下文前重塑，不改内核 `Part::Image`。
+
+**同步义务**：`AGENTS.md` §2/§3、`DESIGN.md` §1/§6 的会话红线以 `DESIGN.md` 和 `src/` 为准，本文不要求改动内核红线；差距记在 `TODO.md`。
 
 ---
 
 ## 十、拍板结论
+
+下表为宿主侧文件实现的参考选择，内核契约以 `src/session.rs` 与 `DESIGN.md` 为准。
 
 | 项 | 结论 |
 |---|---|
 | 目录名 | `.agents/sessions/`，与 `.agents/skills`、`.agents/notes` 同族 |
 | `tail` | 不提供。协议只有 `append` / `get`；要看最近几条自己截，长为代价换协议最小 |
 | fsync 默认 | 默认开，`FileSession::fsync(false)` 可关；粒度是单会话句柄 |
-| 大对象 | 原文件放该会话的 `blobs/`，`messages` 只存路径引用（§8.3） |
+| 大对象 | 内核 `Part::Image.data` 保持 base64 内嵌；宿主可在应用层另增 `ImageHook` 重塑工具结果后再推入上下文（§8.3 的 `blobs/` 仅为宿主参考布局） |
 | 源头 / 派生 | 会话文件与大对象是不可重建的真相，只增不删；索引、摘要、缓存、成本统计全是派生，随时可删重算（§8.2 判据不变） |

@@ -99,7 +99,7 @@ impl Tool for GlobTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let args: GlobArgs = parse_args("glob", args)?;
+        let args: GlobArgs = parse_args("glob", &self.parameters(), &args)?;
         if cx.is_cancelled() {
             return Err(error::cancelled("glob").into());
         }

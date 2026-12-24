@@ -46,7 +46,13 @@ direction TB
             +file_state(s) Self
             +policy(p) Self
             +tasks(t) Self
+            +skills(r) Self
             +preset(p) Self
+            +with_limits(l) Self
+            +bash_timeout(d) Self
+            +bash_env(vars) Self
+            +task_tools(agent) Agent
+            +skill_tool(agent, r) Agent
             +install(agent) Agent
         }
     }
@@ -230,7 +236,7 @@ goharness `ToolInfo` 的 `Tags`、`SecurityLevel`、`IsIdempotent`、`IsReadOnly
 **description 预算（硬约束）**：工具描述与 schema 是每轮都进请求的固定成本，必须设上限并用测试断言：
 
 - 单工具 `description()` ≤ 1200 字符（约 300 token）；schema 的 `description` 字段只写参数含义，≤ 200 字符。
-- 全量 `Toolbox::specs()` 序列化后 ≤ 约 3–4k token（按字符数断言，中文按 1 字符计）；超预算的测试失败，倒逼删减纪律文案或拆 preset。
+- 分层字符预算（按字符数断言，与 `src/tools/toolkit.rs` 的门禁一致）：`Standard` 全量 `Toolbox::specs()` < 12000 字符，`Full` < 15000 字符；超预算的测试失败，倒逼删减纪律文案或拆 preset。
 - **描述里引用的工具名必须在同一注册集内**：`Minimal` 预设没有 `grep`/`glob`，`bash` 描述不能写「请用 glob/grep」；要么按预设提供不同描述常量，要么纪律文案不点名未注册工具（由 `Toolkit` 选择与预设匹配的描述）。
 
 ### 2.3 返回值：一种形态，三个配料
@@ -412,6 +418,7 @@ pub fn guide_short(action: &str, next: &str) -> String {
 - **R9** 可覆盖授权（`ToolResult::needs_input`）与硬拒绝（Guided Err）严格分离（§2.5），硬拒绝必须写明「批准也无法继续」。
 - **R10** 引导方向遵循「续跑优先」：能继续既有工作（缩小范围、分页、修正参数、复用会话）就不引导重新开始；只在无锚点时引导新建/重新派发。
 - **R11** **原因可省**：`missing_param` / `invalid_value` 两类的原因就是错误本身，允许用 `guide_short` 省略原因行（模板表中标注「原因可省」）；`invalid_args` 保留原因行（serde 报错是模型修正参数的唯一线索，经 `with_detail` 截断到 120 字符）；其余模板的原因必须写，且不得与动作重复。
+- **R12** **全工具统一**：柔性异常适用于**所有工具**，包括 `tools` feature 的文件 / 任务 / 提问工具、无条件编译的 `Bash`，以及内核 `skill`；不因工具归属内核或工具集而采用不同强度的错误回执。
 
 ### 3.3 模板（`tools::error` 提供构造器，禁止各工具自拼文案）
 
@@ -428,13 +435,26 @@ pub fn guide_short(action: &str, next: &str) -> String {
 | `cancelled(tool)` | 运行被取消 | `我执行 <tool> 时收到取消信号，已停止。\n原因：运行被取消。\n下一步我应该：不要重试；等待用户下一步指示。` |
 | `command_failed(code, output)` | `bash` 非零退出（首行 `命令退出码 <code>` 冻结，输出保留现场） | `命令退出码 {code}\n{output}\n原因：命令以非零状态退出（退出码 {code}）。\n下一步我应该：根据上面的输出定位并修正问题后再执行；如果输出显示缺少依赖或权限，先补齐依赖或调整权限。`（输出为空时原因改为「命令以非零状态退出且没有输出」） |
 | `command_timeout(seconds)` | `bash` 超时且无任何输出 | `我执行 bash 命令时超时，超过 {seconds} 秒未完成，已终止进程组。\n原因：命令在超时上限内没有产生任何输出。\n下一步我应该：把命令拆成更小的步骤，或调大 timeout（上限 300 秒）后重试。`（有部分输出时走 `Done` + `[已超时：超过 N 秒被终止，输出可能不完整]`，§5.7） |
+| `unknown_param(tool, got, suggestions)` | 参数名归一化后仍无匹配 | `我调用 <tool> 时参数 "<got>" 不在允许范围。\n原因：该工具没有这个参数（可能拼写有误）。\n下一步我应该：将 "<got>" 改为 "<建议>" 后重新调用。`（最多 3 个候选；无近似候选时列出该工具的合法参数名） |
+| `duplicate_param(tool, canonical, kept, ignored)` | 多个参数名归一化到同一规范名 | `我调用 <tool> 时参数 "<kept>" 与 "<ignored>" 指向同一个参数 "<canonical>"。\n原因：多个写法的参数名归一化后冲突，无法判断该采用哪一个。\n下一步我应该：只保留 "<canonical>" 一个参数后重新调用。` |
 
-所有工具（含 `Bash`）一律使用上表构造器。
+所有工具（含 `Bash` 与内核 `skill`）一律使用上表构造器；内核 `skill` 的失败路径复用 `missing_param` / `invalid_value` / `not_found` / `guide`，不另立文案体系。
 
 ### 3.4 测试要求
 
-- `tools::error` 单测：`guide` / `guide_short` 格式、`with_detail` 120 字符截断、`file_error` 四类分类、`R3` 不二次包装。
-- 每个工具：**每个 `Err` 分支**至少一条断言「回执含 `下一步我应该`」；每个「不完整成功」分支断言标记存在。
+- `tools::error` 单测：`guide` / `guide_short` 格式、`with_detail` 120 字符截断、`file_error` 四类分类、`R3` 不二次包装、`unknown_param` 候选排序。
+- 每个工具：**每个 `Err` 分支**至少一条断言「回执含 `下一步我应该`」；每个「不完整成功」分支断言标记存在；参数名归一化至少覆盖 6 种命名法、嵌套对象、精确匹配优先、未知键引导。
+
+### 3.5 参数名全命名法兼容（全层级归一化 + 柔性引导）
+
+**目的**：模型输出 JSON 参数时经常在大小写与分隔符上漂移。工具层应容忍六种命名法，把「参数名拼错」变成自动纠正或精确引导，而不是裸报错重试。
+
+- **六种命名法等价**：`PascalCase`、`camelCase`、`snake_case`、`kebab-case`、`全小写`、`全大写` 视为同一个参数名。例：`FilePath` / `filePath` / `file_path` / `file-path` / `filepath` / `FILEPATH` 全部归一化为 `file_path`。
+- **归一化算法**：按非 ASCII 字母数字字符（ `_` `-` 空格等）切分，并在「小写或数字 → 大写」及「连续大写 → 大写后跟小写」处插边界，全部转小写后用 `_` 连接；已有的单个 `_` 分隔符保留。非 ASCII 键原样保留。
+- **全层级覆盖**：输入 JSON 对象的**每一层**——顶层、嵌套对象、数组中的对象——都做键归一化；值（含字符串内容）原样保留。由 `tools::args` 公共层统一提供，各工具不得各写一套解析。
+- **匹配优先级**：同一 canonical 键命中多个输入键时，精确等于 canonical 名的键优先；否则取输入顺序第一个。重复键不静默互相覆盖，按 `unknown_param` / 柔性引导提示保留了哪个。
+- **未知键处理**：不静默丢弃，也不以裸 `serde` 错误结束；用归一化后的编辑距离与前缀相似度找最接近的合法参数名，经 `error::unknown_param` 返回「错误事实 + 原因 + 下一步我应该」（最多 3 个候选；无候选时列出该工具全部合法参数名）。
+- **与内核的边界**：`ToolCall.arguments` 仍是模型输出的原始 JSON 文本，原样进入历史与事件；归一化只作用于工具入口的解析副本，**不改写上下文**（`DESIGN.md` §4.1、`AGENTS.md` §1）。
 
 ---
 
@@ -442,7 +462,7 @@ pub fn guide_short(action: &str, next: &str) -> String {
 
 ### 4.1 工具不感知会话，也不设 Scope 键
 
-会话是内核的事（`Session` trait + `MemorySession` / `FileSession`，见 `DESIGN-SESSION.md`），**不进工具签名**：`Tool::execute` 拿不到 `Session`，也看不到 `SessionId`。
+会话协议是内核的事（`Session` trait + `MemorySession`，落盘实现归宿主，见 `DESIGN-SESSION.md`），**不进工具签名**：`Tool::execute` 拿不到 `Session`，也看不到 `SessionId`。
 
 - **注入实例即作用域**：`FileState` / `TaskStore` / `PermissionPolicy` / `SkillRegistry` 的实例就是作用域边界。宿主想按会话隔离，就按会话构造实例并注入；想共享，就注入同一个实例。工具不猜会话。
 - **授权不需要会话**：宿主策略对象可接到自己的会话白名单上；工具只调用 `decide`（§4.2）。
@@ -532,7 +552,7 @@ let agent = toolkit.install(Agent::ask("...")); // 注册工具 + 以 Arc<dyn Tr
 ```
 
 - `Toolkit` 内部固定用 `Arc<dyn Trait>` 键注入，键与工具读取时的类型永远一致；未提供的依赖按 §4.3 降级（不报错、不 panic）。
-- `preset(Preset)` 决定注册集合（§1.2）；也可 `.file_tools()` / `.task_tools()` / `.skill_tool(registry)` 逐类增删。`skill` 需要宿主提供 registry，未提供时不注册（不报错）。
+- `preset(Preset)` 决定注册集合（§1.2）；也可在 `install` 后按需追加 `.task_tools(agent)` 或 `.skill_tool(agent, registry)`（两者均为 `&self` 方法，不重复注册）。`skill` 需要宿主提供 registry，未提供时不注册（不报错）。
 - `Toolkit` 是便利层不是强制层：不用它，手写 `.tool()` + `.value()` 一样工作。
 
 ---
@@ -649,8 +669,8 @@ let agent = toolkit.install(Agent::ask("...")); // 注册工具 + 以 Arc<dyn Tr
 ### 5.8 依赖与 feature
 
 - `grep` 需要 `regex`，`glob` 需要 `globset`，`read` 读图需要 `image`（`default-features = false`，features = `png` `jpeg` `gif` `bmp` `webp`）。三者均为 **native 可选依赖**，由单个 `tools` feature 开启（**已拍板**，§十三 第 4 条）；`tools` 不加入默认 feature（默认构建保持零额外依赖）。新增依赖同步 `DESIGN.md` 7.3。`image` 的编译时间与体积是真实代价，若后续敏感可再拆 `tools-images`。`tokio` 已是 native 非可选依赖（`DESIGN.md` 7.3），不随 `tools` 变化。
-- **`tools` feature 的边界**：门控 9 个新增工具（文件 / 任务 / 提问）与 `Toolkit` / `state` / `memory` / `limits` / `path`；`skill` 属内核，不在 `tools` 内。`tools::error` 与 `bash` 的能力补齐（`timeout`/`working_dir`/`with_env`/错误模板）不依赖第三方库，**无条件编译**——否则关闭 `tools` 时 `bash` 行为与冻结文案会随 feature 变化，`AGENTS.md` §3 无法只写一套契约。
-- **wasm 门控调整**：`src/lib.rs` 的 `pub mod tools` 无条件编译，模块内再按目标 cfg 划分：`bash` 与文件类（`file`/`toolkit`）native-only，`error`/`hash`/`path`/`state` 跨平台，`limits`/`memory`/`task` 随 `tools` feature 提供（`task_write`/`task_list` 跨平台可用，`ask_user` 与 `file`/`toolkit` 一样 native-only；阶段 C 的新工具在 wasm 下仍可使用 `tools::error`）。
+- **`tools` feature 的边界**：门控 9 个新增工具（文件 / 任务 / 提问）与 `Toolkit` / `memory` / `limits`；`skill` 属内核，不在 `tools` 内。`tools::error` / `hash` / `path` / `state` 与 `bash` 的能力补齐（`timeout`/`working_dir`/`with_env`/错误模板）不依赖第三方库，**无条件编译**——否则关闭 `tools` 时 `bash` 行为与冻结文案会随 feature 变化，`AGENTS.md` §3 无法只写一套契约。
+- **wasm 门控调整**：`src/lib.rs` 的 `pub mod tools` 无条件编译，模块内再按目标 cfg 划分：`bash` 与文件类（`file`/`toolkit`）及 `ask_user` native-only，`error`/`hash`/`path`/`state` 跨平台无条件编译，`limits`/`memory`/`task` 随 `tools` feature 提供（`task_write`/`task_list` 跨平台可用）。
 - base64 不引依赖：复用内核 `base64_encode`（§2.7）。
 
 ---
@@ -889,7 +909,7 @@ pub trait ToolExecutor: Send + Sync {
 | 返回值 | `any` + 宿主格式化 + `MetaProvider` 旁路 | `Done(ToolResult { text, images })`；无结构化 meta 旁路 | 格式化责任单一；单结构体不加变体（§2.3） |
 | 读取去重 / 负缓存 | 有（包级缓存） | 不做 | 短回执不自解释；省一次 stat 抵不上失效风险（§十三 7） |
 | 读前写状态 | 包级 `sync.Map` | 注入 `FileState`（3 方法，当前 mtime/hash 由工具传入，内置 `MemoryFileState`，显式注入；FNV-1a 64 位哈希，无依赖） | 禁全局可变状态（§4.2） |
-| 作用域 | `sessionID` + 压缩游标 | 无 `Scope`：注入实例即作用域，会话句柄为不透明字符串 | rice 无会话、无压缩（§4.1） |
+| 作用域 | `sessionID` + 压缩游标 | 无 `Scope`：注入实例即作用域，会话句柄为不透明字符串 | 内核仅有 `Session` 协议 + `MemorySession`，无落盘、无压缩（§4.1） |
 | 任务工具 | `update_plan`：`explanation` + `plan[{step, status}]` 全量替换，回执 `Plan updated` | 单 `task_write` 全量替换 + `task_list`；无 `id`/`explanation`/依赖图/状态机/owner/metadata；回执只给摘要 | 形状对齐 Codex，去掉无消费者的字段与回显（§7.2、§7.3） |
 | 工具并发 | 读写锁按 `supports_parallel` 并发，结果按调用顺序收集 | 连续只读调用成批 `join_all` 并发、写类为屏障，结果按序回填 | 延迟从「和」降到「最大值」（§10.4） |
 | 结果截断 | 保留头尾，中间 `…N tokens truncated…` | 保留头尾，中间 `…已截断 N 字符…`；内核与工具共用实现 | 末尾是报错现场，只砍尾会丢证据（§10.3） |
@@ -930,7 +950,7 @@ pub trait ToolExecutor: Send + Sync {
 - `Toolkit` 的 `Preset::Full` 注册 `Standard` + `task_write`/`task_list`/`ask_user`；宿主再注入 `skills(registry)` 时追加 `skill`，没注入就跳过（不报错）。
 - 破坏性：无（新增模块与常量，不改既有公开 API）。
 
-### 阶段 C（0.4.0）：技能类 + 子代理收集（已落地）
+### 阶段 C（0.4.0）：技能类（已落地）
 
 - `SkillRegistry` / `SkillDoc` / `SkillSummary` / `SkillTool` 在 `src/skill.rs`，始终编译：技能机制归内核，目录扫描与 frontmatter 解析归宿主（§6.1）。
 - 派发 / 收集协议（`SubAgent`、`SubAgentDispatcher`、`SubAgentCollector`、`CollectResultsTool`）不属本库，已删除；多 Agent 编排归应用层（§8、`DESIGN.md` §九）。
@@ -944,7 +964,7 @@ pub trait ToolExecutor: Send + Sync {
 - `AGENTS.md`：§2 红线（「并发调度」「参考工具集零内核感知/不改 Message」加已拍板的三个例外；feature 清单加入 `tools`）；§3 冻结契约（`Tool::execute` 签名与 `ToolResult` 字段、`Bash` 文案、`TOOL_RESULT_MAX_CHARS`）；§7 CI 门（feature 组合从 5 种扩为含 `tools` 的 6 种，wasm 追加 `--features tools` 检查）；§8 路由表（「15 个」与 PascalCase 旧名改 snake_case 11 个）。
 - `TOOL_GUIDE.md` 与 `rice-tool-dev` 参考：`Done(String)` → `Done(ToolResult)`、§八 Bash 参数表与错误文案、新增 `supports_parallel` 说明。
 - `CLI.md`：`bash` 的 `timeout` / `working_dir` 说明。
-- `Cargo.toml`：`include` 列表补 `DESIGN-TOOLS.md`（当前未打包）。
+- `Cargo.toml`：`include` 列表补 `DESIGN-SESSION.md`（当前未打包）。
 
 ### 后续议题（0.5+，未排期）
 
@@ -963,7 +983,7 @@ pub trait ToolExecutor: Send + Sync {
 1. **授权闭环：重入式**（§2.5）。宿主批准后追加「已获授权，请重新调用该工具（参数不变）」并 `Agent::resume`，模型多一轮重调即放行。授权闭环本身零内核改动（本版另有三处已拍板内核扩展：§2.7 读图、§10.3 兜底、§10.4 并发）；**零额外轮次（resume-execute）本版不做**，留待后续内核版本评估。
 2. **`read` 读图：内核加图片通道 + 内联压缩**（§2.7、§5.2）。`ToolResult { text, images, request }`；内核把图片作为紧随工具结果后的 user 消息追加（对齐 goharness `ImageHook`，避免 OpenAI `role=tool` 不接受图片）；`read` 用 `image` crate 解码，长边 ≤ 512、最近邻缩放、JPEG 质量 90/85/70 分档，SVG 原样回传；`image_reading` 默认关闭；不写 `FileState`。需同步改 `DESIGN.md`。
 3. **命名：工具名字符串全 snake_case，结构体 PascalCase + `Tool` 后缀**（§1.1）。既有 `bash` 工具名与 `Bash` 结构体不变。
-4. **feature：单个 `tools` feature**（§5.8），覆盖 9 个新增工具、`bash` 参数补齐与 `tools::*` 支撑模块（`skill` 属内核，不在其中）；`regex` / `globset` / `image` 均为其开启的 native 可选依赖；后续遇依赖或体积敏感再拆。
+4. **feature：单个 `tools` feature**（§5.8），覆盖 9 个新增工具与 `tools::limits`/`memory`/`task`/`ask_user`/`file`/`toolkit` 及 native 可选依赖 `regex`/`globset`/`image`；`tools::error`/`hash`/`path`/`state` 与 `bash` 能力补齐无条件编译，`skill` 属内核，不在其中；后续遇依赖或体积敏感再拆。
 5. **内存状态实现内置、需显式注入**（§4.2、§7.1）。`MemoryFileState` / `MemoryTaskStore` 随 `tools` feature 提供；不注入按 §4.3 降级（任务工具 `missing_context`，读前写不启用）。
 6. **`bash` 随阶段 A 补齐 per-call `timeout` / `working_dir` 与环境注入**（§5.7，已落地）。`timeout` 缺省 120s、上限 300s；`working_dir` 必须解析到 `WorkDir` 内且不构成沙箱；`Bash::with_env` 追加/覆盖环境变量；同步 `AGENTS.md` §3、`CLI.md`、`TOOL_GUIDE.md`。
 7. **不做读去重、负缓存与 `Scope`**（§4.1、§10.1）。`FileState` 只保留读前写 3 个方法；实例即作用域；回执必须自解释。

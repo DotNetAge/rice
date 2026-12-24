@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::context::RunCx;
 use crate::error::BoxError;
 use crate::tool::{TRUNCATE_MARKER, Tool, ToolResult, truncate_middle};
+use crate::tools::{args, error};
 
 /// 技能工具名（模型可见，snake_case）。
 pub const SKILL_TOOL_NAME: &str = "skill";
@@ -93,11 +94,27 @@ impl Tool for SkillTool {
     }
 
     async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let Some(name) = args.get("name").and_then(Value::as_str) else {
-            return Ok(ToolResult::text("加载失败：name 必须是字符串"));
+        let args = args::normalize_args(SKILL_TOOL_NAME, &schema(), &args)?;
+        let Some(name_val) = args.get("name") else {
+            return Err(error::missing_param(SKILL_TOOL_NAME, "name").into());
         };
-        if name.is_empty() {
-            return Ok(ToolResult::text("加载失败：name 不能为空"));
+        let Some(name) = name_val.as_str() else {
+            return Err(error::invalid_value(
+                SKILL_TOOL_NAME,
+                "name",
+                &name_val.to_string(),
+                "name 必须是技能目录中的字符串名字",
+            )
+            .into());
+        };
+        if name.trim().is_empty() {
+            return Err(error::invalid_value(
+                SKILL_TOOL_NAME,
+                "name",
+                "\"\"",
+                "name 不能为空，按技能目录中的名字填写",
+            )
+            .into());
         }
         let doc = match self.registry.get(name) {
             Ok(Some(doc)) => doc,
@@ -109,15 +126,20 @@ impl Tool for SkillTool {
                     .map(|s| s.name)
                     .collect();
                 let hint = if available.is_empty() {
-                    "当前没有可用技能".to_string()
+                    "当前没有可用技能；先告知用户或检查宿主装配".to_string()
                 } else {
-                    format!("可用技能：{}", available.join(", "))
+                    format!("改用已注册的技能：{}", available.join(", "))
                 };
-                return Ok(ToolResult::text(format!(
-                    "加载失败：没有名为 {name} 的技能。{hint}"
-                )));
+                return Err(error::not_found("技能", name, &hint).into());
             }
-            Err(e) => return Ok(ToolResult::text(format!("加载失败：{e}"))),
+            Err(e) => {
+                return Err(error::guide(
+                    "调用 skill 时技能注册表读取失败",
+                    &error::with_detail("宿主注入的技能注册表返回错误", e),
+                    "检查技能注册表的实现，或把错误信息告知用户",
+                )
+                .into());
+            }
         };
 
         let mut text = truncate_middle(&doc.instructions, SKILL_MAX_CHARS, TRUNCATE_MARKER);
@@ -186,30 +208,52 @@ mod tests {
 
     #[tokio::test]
     async fn missing_name_lists_catalog() {
-        let out = tool(Some(doc()))
+        let err = tool(Some(doc()))
             .execute(&cx(), json!({"name": "nope"}))
             .await
-            .unwrap();
-        assert!(out.text.starts_with("加载失败：没有名为 nope 的技能"));
-        assert!(out.text.contains("可用技能：demo"));
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("技能 \"nope\""), "{err}");
+        assert!(err.contains("demo"), "{err}");
+        assert!(err.contains("下一步我应该"), "{err}");
     }
 
     #[tokio::test]
     async fn empty_registry_says_so() {
-        let out = tool(None)
+        let err = tool(None)
             .execute(&cx(), json!({"name": "x"}))
             .await
-            .unwrap();
-        assert!(out.text.contains("当前没有可用技能"));
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("当前没有可用技能"), "{err}");
+        assert!(err.contains("下一步我应该"), "{err}");
     }
 
     #[tokio::test]
     async fn bad_args_are_rejected_not_panicked() {
         let t = tool(Some(doc()));
         for args in [json!({}), json!({"name": ""}), json!({"name": 1})] {
-            let out = t.execute(&cx(), args).await.unwrap();
-            assert!(out.text.starts_with("加载失败："), "{}", out.text);
+            let err = t.execute(&cx(), args).await.unwrap_err().to_string();
+            assert!(err.contains("下一步我应该"), "{}", err);
         }
+    }
+
+    #[tokio::test]
+    async fn accepts_six_key_styles_and_guides_unknown_param() {
+        let t = tool(Some(doc()));
+        for key in ["Name", "name", "NAME"] {
+            let out = t.execute(&cx(), json!({key: "demo"})).await.unwrap();
+            assert!(out.text.starts_with("# 正文"), "key={key}");
+        }
+        let err = t
+            .execute(&cx(), json!({"Nam": "demo"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("name") && err.contains("下一步我应该"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

@@ -229,7 +229,7 @@ impl Tool for EditTool {
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         let raw_args = args.clone();
-        let args: EditArgs = parse_args("edit", args)?;
+        let args: EditArgs = parse_args("edit", &self.parameters(), &args)?;
         if cx.is_cancelled() {
             return Err(error::cancelled("edit").into());
         }

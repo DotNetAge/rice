@@ -93,7 +93,7 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let args: ReadArgs = parse_args("read", args)?;
+        let args: ReadArgs = parse_args("read", &self.parameters(), &args)?;
         if cx.is_cancelled() {
             return Err(error::cancelled("read").into());
         }
@@ -543,5 +543,33 @@ mod tests {
         assert_eq!(schema["required"], json!(["file_path"]));
         // schema 必填字段必须能被 struct 解析出来（模型给了值不能被静默忽略）
         assert!(schema["properties"]["file_path"].is_object());
+    }
+
+    #[tokio::test]
+    async fn accepts_six_key_styles_and_guides_unknown_param() {
+        let dir = temp_dir("read-keynorm");
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let tool = ReadTool::new(&dir);
+        for key in [
+            "FilePath",
+            "filePath",
+            "file_path",
+            "file-path",
+            "filepath",
+            "FILEPATH",
+            "path",
+        ] {
+            let out = tool.execute(&cx(), json!({key: "a.txt"})).await.unwrap();
+            assert!(out.text.contains("hello"), "key={key}");
+        }
+        let err = tool
+            .execute(&cx(), json!({"FilePat": "a.txt"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("file_path") && err.contains("下一步我应该"),
+            "{err}"
+        );
     }
 }

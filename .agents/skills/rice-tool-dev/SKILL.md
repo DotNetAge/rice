@@ -16,7 +16,7 @@ metadata:
 
 工具通过 `Tool` trait 声明名称、描述、JSON Schema 与异步执行逻辑，返回 `ToolResult`（文本 / 图片 / 问人请求）或 `Err`（回传模型失败信息）。完整说明与示例见 [references/tool-guide.md](references/tool-guide.md)。
 
-本文与源码同步：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、`tools::error` 三段式回执；`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write`/`task_list`/`ask_user`；`skill`（内核 `src/skill.rs`）由宿主实现 `SkillRegistry` 后经 `Toolkit` 或 `.tool(...)` 注册；派发与多 Agent 编排不在本库（`DESIGN.md` §九）。
+本文与源码同步：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、**所有工具统一 `tools::error` 三段式柔性异常**、`tools::args` 参数名全层级归一化（兼容大驼峰 / 小驼峰 / 下划线 / 连字符 / 全小写 / 全大写，未知键柔性引导）；`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write`/`task_list`/`ask_user`；`skill`（内核 `src/skill.rs`）由宿主实现 `SkillRegistry` 后经 `Toolkit` 或 `.tool(...)` 注册；派发与多 Agent 编排不在本库（`DESIGN.md` §九）。
 
 ## 何时使用
 
@@ -69,14 +69,15 @@ impl Tool for WordCount {
     }
 
     async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+        let args = rice::tools::args::normalize_args("word_count", &self.parameters(), &args)?;
         let Some(text) = args.get("text").and_then(Value::as_str) else {
-            return Err("缺少 text 参数（必须是字符串）".into());
+            return Err(rice::tools::error::missing_param("word_count", "text").into());
         };
         let chars = text.chars().count();
         let words = text.split_whitespace().count();
         Ok(ToolResult::text(format!(
             "字符数: {chars}, 词数: {words}"
-        ))))
+        )))
     }
 }
 ```
@@ -99,12 +100,13 @@ impl Tool for WordCount {
 工具必须自己校验：
 
 ```rust
+let args = rice::tools::args::normalize_args("word_count", &self.parameters(), &args)?;
 let Some(text) = args.get("text").and_then(Value::as_str) else {
-    return Err("缺少 text 参数（必须是字符串）".into());
+    return Err(rice::tools::error::missing_param("word_count", "text").into());
 };
 ```
 
-禁止 `args["x"].as_str().unwrap()`；对路径、命令、URL、ID 做边界校验；错误信息写清缺什么、允许范围与修正方向。内置工具统一用 `tools::error` 三段式（动作 / 原因 / 下一步），自定义工具建议照此格式。
+禁止 `args["x"].as_str().unwrap()`；对路径、命令、URL、ID 做边界校验；错误信息写清缺什么、允许范围与修正方向。**所有工具（含内核 `skill`、内置工具与自定义工具）必须使用 `tools::error` 三段式柔性异常（动作 / 原因 / 下一步）**，不得裸返回「加载失败」或「请重试」；参数名解析统一走 `tools::args::normalize_args(tool, &self.parameters(), &args)`，它把顶层与嵌套对象的键归一化到 canonical snake_case（兼容大驼峰、小驼峰、下划线、连字符、全小写、全大写）、精确匹配优先，未知键经 `tools::error::unknown_param` 给出最接近的合法参数名与下一步引导。
 
 ### 4. 读取 RunCx 与宿主注入值
 
@@ -114,20 +116,27 @@ let Some(text) = args.get("text").and_then(Value::as_str) else {
 use std::path::{Component, Path};
 
 async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+    let args = rice::tools::args::normalize_args("read_allowed", &self.parameters(), &args)?;
     let Some(rel) = args.get("path").and_then(Value::as_str) else {
-        return Err("缺少 path 参数（必须是字符串）".into());
+        return Err(rice::tools::error::missing_param("read_allowed", "path").into());
     };
     let Some(cfg) = cx.get::<AppConfig>() else {
-        return Err("宿主未注入 AppConfig".into());
+        return Err(rice::tools::error::missing_context("read_allowed", "AppConfig").into());
     };
     let rel_path = Path::new(rel);
     if rel_path.is_absolute()
         || rel_path.components().any(|c| matches!(c, Component::ParentDir))
     {
-        return Err("路径越界：只允许读取允许目录内的相对路径".into());
+        return Err(rice::tools::error::guide(
+            "尝试读取允许目录外的路径",
+            "路径越界，工具只允许读取配置目录内的相对路径",
+            "改用允许目录内的相对路径后重新调用",
+        )
+        .into());
     }
-    let content = std::fs::read_to_string(cfg.allowed_dir.join(rel_path))
-        .map_err(|e| format!("读取失败: {e}"))?;
+    let target = cfg.allowed_dir.join(rel_path);
+    let content = std::fs::read_to_string(&target)
+        .map_err(|e| rice::tools::error::file_error("读取", &target, &e))?;
     let shown: String = content.chars().take(2000).collect();
     Ok(ToolResult::text(shown))
 }

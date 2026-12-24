@@ -30,8 +30,18 @@ pub use ls::LsTool;
 pub use read::ReadTool;
 pub use write::WriteTool;
 
-/// 解析工具参数：缺必填字段给 `missing_param`，其余给 `invalid_args`（含截断后的 serde 原因）。
-pub(super) fn parse_args<T: DeserializeOwned>(tool: &str, args: Value) -> Result<T, String> {
+/// 解析工具参数：先按 schema 做全层级命名法归一化与未知键引导，再反序列化；
+/// 缺必填字段给 `missing_param`，其余给 `invalid_args`（含截断后的 serde 原因）。
+pub(super) fn parse_args<T: DeserializeOwned>(
+    tool: &str,
+    schema: &Value,
+    args: &Value,
+) -> Result<T, String> {
+    let aliases: &[(&str, &str)] = match tool {
+        "read" | "write" | "edit" => &[("path", "file_path")],
+        _ => &[],
+    };
+    let args = super::args::normalize_args_with_aliases(tool, schema, args, aliases)?;
     match serde_json::from_value::<T>(args) {
         Ok(v) => Ok(v),
         Err(e) => {
@@ -257,7 +267,8 @@ mod tests {
             #[allow(dead_code)]
             file_path: String,
         }
-        let err = parse_args::<Args>("read", json!({})).unwrap_err();
+        let schema = json!({"type": "object", "properties": {"file_path": {"type": "string"}}});
+        let err = parse_args::<Args>("read", &schema, &json!({})).unwrap_err();
         assert!(
             err.starts_with("我调用 read 时缺少参数 \"file_path\"。"),
             "得到 {err}"
@@ -272,7 +283,8 @@ mod tests {
             #[allow(dead_code)]
             file_path: String,
         }
-        let err = parse_args::<Args>("read", json!({"file_path": 42})).unwrap_err();
+        let schema = json!({"type": "object", "properties": {"file_path": {"type": "string"}}});
+        let err = parse_args::<Args>("read", &schema, &json!({"file_path": 42})).unwrap_err();
         assert!(err.contains("我调用 read 时参数无法解析。"), "得到 {err}");
         assert!(err.contains("原因："));
         assert!(err.contains("下一步我应该："));

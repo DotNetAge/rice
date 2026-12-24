@@ -31,7 +31,7 @@ updated: 2026-12-24
 
 说明 `LoopHook` 的执行时机、顺序、四种返回值语义、`AbortReason` 与收尾规则，并给出可运行示例与常见模式。配套示例为 `examples/hook_guide.rs`，基础示例为 `examples/hooks.rs`。
 
-相关文档：[USAGE.md](USAGE.md)（库使用）、[TOOL_GUIDE.md](TOOL_GUIDE.md)（工具开发）、[DESIGN.md](DESIGN.md)（设计）。
+相关文档：`docs/USAGE.md`（库使用）、[TOOL_GUIDE.md](TOOL_GUIDE.md)（工具开发）、[DESIGN.md](DESIGN.md)（设计）。
 
 ## 一、钩子能做什么、不能做什么
 
