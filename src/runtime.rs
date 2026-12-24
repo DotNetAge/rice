@@ -1,4 +1,4 @@
-//! 运行实例控制平面：`Registry`、`RunHandle`、`Status`、`RunId`、`TaskId`。
+//! 运行实例控制平面：`Registry`、`RunHandle`、`Status`、`RunId`。
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,49 +66,6 @@ impl std::ops::Deref for RunId {
     }
 }
 
-/// 任务归属 ID：一次任务跨多轮运行（挂起恢复、续跑）共享同一 TaskId。
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TaskId(String);
-
-impl TaskId {
-    /// 字符串视图。
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for TaskId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl From<&str> for TaskId {
-    fn from(s: &str) -> Self {
-        TaskId(s.to_string())
-    }
-}
-
-impl From<String> for TaskId {
-    fn from(s: String) -> Self {
-        TaskId(s)
-    }
-}
-
-impl AsRef<str> for TaskId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for TaskId {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
 static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 生成随机运行实例 ID：`rt-` + 16 位十六进制。
@@ -137,7 +94,7 @@ pub enum Status {
     Pending,
     /// 循环执行中。
     Running,
-    /// 正常结束（含钩子中止与挂起返回）。
+    /// 正常结束（含回答、工具循环终止、轮数耗尽、钩子中止与停下来问人）。
     Completed,
     /// 失败（错误 / 轮数耗尽 / 启动前失败）。
     Failed,
@@ -165,7 +122,6 @@ impl Status {
 #[cfg(feature = "control")]
 struct Entry {
     id: RunId,
-    task_id: OnceLock<TaskId>,
     reason: OnceLock<String>,
     result: OnceLock<String>,
     /// 等待者序号，用于 `Done` drop 时精确摘除自己的 waker。
@@ -187,7 +143,6 @@ impl Entry {
     fn new(id: RunId) -> Self {
         Self {
             id,
-            task_id: OnceLock::new(),
             reason: OnceLock::new(),
             result: OnceLock::new(),
             seq: AtomicU64::new(0),
@@ -236,15 +191,6 @@ impl RunHandle {
     /// 运行实例 ID。
     pub fn id(&self) -> &str {
         self.entry.id.as_str()
-    }
-
-    /// 任务归属 ID；未显式指定时等于 `id()`。
-    pub fn task_id(&self) -> &str {
-        self.entry
-            .task_id
-            .get()
-            .map(|t| t.as_str())
-            .unwrap_or(self.entry.id.as_str())
     }
 
     /// 当前状态。
@@ -420,50 +366,6 @@ impl Registry {
         })
     }
 
-    /// 按任务 ID 定位实例：进行中优先，同类取最新（启动 / 结束时间）。
-    pub fn by_task(&self, task_id: &str) -> Option<RunHandle> {
-        let entries = self.entries();
-        let mut best: Option<&Arc<Entry>> = None;
-        for entry in entries.values() {
-            let effective = entry
-                .task_id
-                .get()
-                .map(|t| t.as_str())
-                .unwrap_or(entry.id.as_str());
-            if effective != task_id {
-                continue;
-            }
-            best = Some(match best {
-                None => entry,
-                Some(current) => {
-                    let cur_status = current.lock_state().status;
-                    let new_status = entry.lock_state().status;
-                    match (cur_status.is_terminal(), new_status.is_terminal()) {
-                        (true, false) => entry,
-                        (false, true) => current,
-                        (true, true) => {
-                            if entry.lock_state().ended_at > current.lock_state().ended_at {
-                                entry
-                            } else {
-                                current
-                            }
-                        }
-                        (false, false) => {
-                            if entry.lock_state().started_at > current.lock_state().started_at {
-                                entry
-                            } else {
-                                current
-                            }
-                        }
-                    }
-                }
-            });
-        }
-        best.map(|entry| RunHandle {
-            entry: entry.clone(),
-        })
-    }
-
     /// 全部实例快照。
     pub fn list(&self) -> Vec<RunHandle> {
         self.entries()
@@ -514,12 +416,7 @@ impl Registry {
     }
 
     /// 内核接管入口：Pending → Running，或自动新建并直接进入 Running。
-    pub(crate) fn acquire(
-        &self,
-        id: &RunId,
-        task_id: &TaskId,
-        cancel: Cancel,
-    ) -> Result<RunHandle, Error> {
+    pub(crate) fn acquire(&self, id: &RunId, cancel: Cancel) -> Result<RunHandle, Error> {
         let mut entries = self.entries();
         if let Some(entry) = entries.get(id.as_str()) {
             let mut state = entry.lock_state();
@@ -528,7 +425,6 @@ impl Registry {
                     state.status = Status::Running;
                     state.started_at = Some(SystemTime::now());
                     state.cancel = Some(cancel);
-                    let _ = entry.task_id.set(task_id.clone());
                     return Ok(RunHandle {
                         entry: entry.clone(),
                     });
@@ -555,7 +451,6 @@ impl Registry {
             state.started_at = Some(SystemTime::now());
             state.cancel = Some(cancel);
         }
-        let _ = entry.task_id.set(task_id.clone());
         entries.insert(id.as_str().to_string(), entry.clone());
         Ok(RunHandle { entry })
     }
@@ -568,9 +463,8 @@ mod tests {
     use std::time::Duration;
 
     #[cfg(feature = "control")]
-    fn acquire(reg: &Registry, id: &str, task: &str) -> RunHandle {
-        reg.acquire(&RunId::from(id), &TaskId::from(task), Cancel::new())
-            .unwrap()
+    fn acquire(reg: &Registry, id: &str) -> RunHandle {
+        reg.acquire(&RunId::from(id), Cancel::new()).unwrap()
     }
 
     #[test]
@@ -600,12 +494,7 @@ mod tests {
             serde_json::to_value(RunId::from("rt-1")).unwrap(),
             json!("rt-1")
         );
-        assert_eq!(
-            serde_json::to_value(TaskId::from("task-1")).unwrap(),
-            json!("task-1")
-        );
         assert_eq!(RunId::from("rt-1").to_string(), "rt-1");
-        assert_eq!(TaskId::from("task-1").to_string(), "task-1");
     }
 
     #[cfg(feature = "control")]
@@ -614,7 +503,6 @@ mod tests {
         let reg = Registry::new();
         let h = reg.register("rt-1").unwrap();
         assert_eq!(h.id(), "rt-1");
-        assert_eq!(h.task_id(), "rt-1");
         assert_eq!(h.status(), Status::Pending);
         assert!(h.started_at().is_none());
         assert!(h.ended_at().is_none());
@@ -692,14 +580,13 @@ mod tests {
     fn acquire_moves_pending_to_running_and_rejects_conflicts() {
         let reg = Registry::new();
         reg.register("rt-1").unwrap();
-        let h = acquire(&reg, "rt-1", "task-1");
+        let h = acquire(&reg, "rt-1");
         assert_eq!(h.status(), Status::Running);
         assert!(h.started_at().is_some());
-        assert_eq!(h.task_id(), "task-1");
 
         // 运行中再次接管报错
         let err = reg
-            .acquire(&RunId::from("rt-1"), &TaskId::from("task-1"), Cancel::new())
+            .acquire(&RunId::from("rt-1"), Cancel::new())
             .err()
             .expect("运行中再次接管应报错");
         assert!(matches!(err, Error::State(_)));
@@ -707,7 +594,7 @@ mod tests {
         // 终态后不可复用
         h.settle(false, false);
         let err = reg
-            .acquire(&RunId::from("rt-1"), &TaskId::from("task-1"), Cancel::new())
+            .acquire(&RunId::from("rt-1"), Cancel::new())
             .err()
             .expect("终态后不可复用");
         assert!(matches!(err, Error::State(_)));
@@ -718,10 +605,9 @@ mod tests {
     #[test]
     fn auto_created_entry_is_running() {
         let reg = Registry::new();
-        let h = acquire(&reg, "rt-auto", "task-auto");
+        let h = acquire(&reg, "rt-auto");
         assert_eq!(h.status(), Status::Running);
         assert!(h.started_at().is_some());
-        assert_eq!(h.task_id(), "task-auto");
         assert_eq!(reg.list().len(), 1);
     }
 
@@ -729,15 +615,15 @@ mod tests {
     #[test]
     fn settle_priority_and_terminal_retention() {
         let reg = Registry::new();
-        let h = acquire(&reg, "rt-s1", "t");
+        let h = acquire(&reg, "rt-s1");
         h.settle(true, true);
         assert_eq!(h.status(), Status::Cancelled);
 
-        let h = acquire(&reg, "rt-s2", "t");
+        let h = acquire(&reg, "rt-s2");
         h.settle(false, true);
         assert_eq!(h.status(), Status::Failed);
 
-        let h = acquire(&reg, "rt-s3", "t");
+        let h = acquire(&reg, "rt-s3");
         h.settle(false, false);
         assert_eq!(h.status(), Status::Completed);
         // 已终态再结算不覆盖
@@ -753,9 +639,7 @@ mod tests {
     fn cancel_on_running_triggers_token_and_terminal_is_noop() {
         let reg = Registry::new();
         let cancel = Cancel::new();
-        let h = reg
-            .acquire(&RunId::from("rt-run"), &TaskId::from("t"), cancel.clone())
-            .unwrap();
+        let h = reg.acquire(&RunId::from("rt-run"), cancel.clone()).unwrap();
         h.cancel();
         assert!(cancel.is_cancelled());
         assert_eq!(h.status(), Status::Running);
@@ -764,36 +648,6 @@ mod tests {
         // 终态后 cancel 为 no-op
         h.cancel();
         assert_eq!(h.status(), Status::Cancelled);
-    }
-
-    #[cfg(feature = "control")]
-    #[test]
-    fn by_task_prefers_active_then_latest_ended() {
-        let reg = Registry::new();
-        let h1 = acquire(&reg, "rt-a-1", "task-a");
-        h1.settle(false, false);
-
-        let h2 = acquire(&reg, "rt-a-2", "task-a");
-        assert_eq!(reg.by_task("task-a").unwrap().id(), "rt-a-2");
-
-        std::thread::sleep(Duration::from_millis(2));
-        let h3 = acquire(&reg, "rt-a-3", "task-a");
-        assert_eq!(reg.by_task("task-a").unwrap().id(), "rt-a-3");
-
-        // 全部终态时返回最近结束的一轮
-        h3.settle(false, false);
-        std::thread::sleep(Duration::from_millis(2));
-        h2.settle(false, false);
-        assert_eq!(reg.by_task("task-a").unwrap().id(), "rt-a-2");
-
-        // 进行中优先于终态
-        std::thread::sleep(Duration::from_millis(2));
-        let _h4 = acquire(&reg, "rt-a-4", "task-a");
-        assert_eq!(reg.by_task("task-a").unwrap().id(), "rt-a-4");
-
-        assert!(reg.by_task("task-b").is_none());
-        reg.unregister("rt-a-4");
-        assert_eq!(reg.by_task("task-a").unwrap().id(), "rt-a-2");
     }
 
     #[cfg(feature = "control")]
@@ -870,7 +724,6 @@ mod tests {
                         let _ = h.status();
                         let _ = h.started_at();
                         let _ = h.ended_at();
-                        let _ = h.task_id();
                     }
                 }
             }));
@@ -878,7 +731,7 @@ mod tests {
         for i in 0..50 {
             let id = format!("rt-race-{i}");
             reg.register(&id).unwrap();
-            let h = acquire(&reg, &id, "race-task");
+            let h = acquire(&reg, &id);
             h.settle(false, i % 2 == 0);
             if i == 0 {
                 reg.register("rt-race").ok();

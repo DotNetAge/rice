@@ -19,6 +19,7 @@ include = [
     "README.md",
     "LICENSE",
     "DESIGN.md",
+    "DESIGN-TOOLS.md",
     "USAGE.md",
     "TOOL_GUIDE.md",
     "HOOK_GUIDE.md",
@@ -36,20 +37,17 @@ path = "src/bin/rice.rs"
 required-features = ["openai"]
 
 [[example]]
-name = "subagent"
-required-features = ["subagent"]
-
-[[example]]
 name = "usage_guide"
 required-features = ["control"]
 
 [features]
-default = ["openai", "control", "subagent"]
+default = ["openai", "control"]
 # 控制平面：`Registry` / `RunHandle` / `Status` 与 `Agent::registry`。
 # 关掉后内核只有一次性 `run()`，不再提供跨任务登记、查询与取消。
 control = []
-# 子代理派发协议，依赖控制平面（回执里带任务跟踪句柄）。
-subagent = ["control"]
+# 参考工具集（文件类 + 任务类 + 提问类）：默认关闭。
+# 开启后额外引入 native 可选依赖 regex / globset / image（wasm 目标下这些依赖不参与编译）。
+tools = ["dep:regex", "dep:globset", "dep:image"]
 # 内置 OpenAI 兼容客户端。关掉后内核只剩 futures/serde，零 HTTP 依赖，
 # 宿主必须用 .llm(...) 注入自己的实现。
 openai = [
@@ -71,6 +69,10 @@ web-time = "1"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"], optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+# `tools` feature 开启的可选依赖：grep 的正则、glob 的匹配、read 读图的编解码。
+regex = { version = "1", optional = true }
+globset = { version = "0.4", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

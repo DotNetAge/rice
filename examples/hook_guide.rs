@@ -148,8 +148,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("终局: {:?}", out.stop());
             match out {
                 Outcome::Answer { text, .. } => println!("回答: {text}"),
-                Outcome::Aborted { reason, .. } => println!("中止原因: {reason}"),
-                Outcome::Suspended { request, .. } => println!("挂起: {request:?}"),
+                Outcome::Stopped {
+                    request, detail, ..
+                } => match (request, detail) {
+                    (Some(req), _) => println!("需要回答: {req:?}"),
+                    (None, Some(reason)) => println!("中止原因: {reason}"),
+                    (None, None) => println!("已停止"),
+                },
             }
         }
         Err(e) => {

@@ -76,7 +76,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     println!("AfterLLM 调用次数: {}", calls.load(Ordering::Relaxed));
-    if let Outcome::Aborted { reason, .. } = out {
+    if let Outcome::Stopped {
+        detail: Some(reason),
+        ..
+    } = out
+    {
         println!("已中止: {reason}");
     }
     Ok(())

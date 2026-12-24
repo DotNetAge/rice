@@ -56,12 +56,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     msg.content.len(),
                     msg.tool_calls.len()
                 ),
-                Event::MessagesSnapshot(ms) => {
-                    println!("{n:02} messages_snapshot len={}", ms.len())
-                }
-                Event::Suspend(req) => println!(
-                    "{n:02} suspend kind={} tool={} call_id={}",
-                    req.kind, req.tool_name, req.tool_call_id
+                Event::NeedsInput(req) => println!(
+                    "{n:02} needs_input tool={} call_id={}",
+                    req.tool_name, req.tool_call_id
                 ),
                 Event::FinalAnswer(text) => println!("{n:02} final_answer {text:?}"),
                 Event::Stop(reason) => println!("{n:02} stop {reason:?}"),
@@ -75,8 +72,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Outcome::Answer { text, usage, .. } => {
             println!("\n答案: {text}\n用量: {usage:?}");
         }
-        Outcome::Suspended { request, .. } => println!("\n挂起: {request:?}"),
-        Outcome::Aborted { reason, .. } => println!("\n中止: {reason}"),
+        Outcome::Stopped {
+            request, detail, ..
+        } => match (request, detail) {
+            (Some(req), _) => println!("\n需要回答: {req:?}"),
+            (None, Some(reason)) => println!("\n中止: {reason}"),
+            (None, None) => println!("\n已停止"),
+        },
     }
     Ok(())
 }

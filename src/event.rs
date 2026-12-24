@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::input::ExternalInputRequest;
 use crate::message::{Message, ToolCallDelta, Usage};
-use crate::suspend::ExternalInputRequest;
 
 /// 一次思考循环的停止原因。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,11 +21,13 @@ pub enum StopReason {
     MaxIterations,
     /// 出错终止。
     Error,
-    /// 工具需要外部输入，循环挂起。
-    Suspended,
+    /// 工具要求人给一个输入，本次运行就此收尾。
+    NeedsInput,
+    /// 钩子主动中止。
+    HookAbort,
 }
 
-/// 循环对外广播的事件。序列化形态 `{"type": "...", "data": ...}` 与 goagent 事件名一致。
+/// 循环对外广播的事件。序列化形态 `{"type": "...", "data": ...}`，`type` 即变体的 snake_case 名。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
@@ -60,7 +62,7 @@ pub enum Event {
         /// 解析后的参数；参数解析失败时为 `null`。
         args: Value,
     },
-    /// 工具执行完成（挂起路径不发）。
+    /// 工具执行完成（问人路径不发，工具没有真正执行）。
     ToolExecEnd {
         /// 工具名。
         name: String,
@@ -75,19 +77,16 @@ pub enum Event {
         /// 失败原因；成功时为 `None`。
         error: Option<String>,
     },
-    /// 单条消息进入上下文。data：该 `Message`。
+    /// 单条消息在**本次事务内**新产生。data：该 `Message`（共享同一份载荷）。
     ///
-    /// 每条消息**首次**进入本次运行的上下文时发射一次，含运行起始的
-    /// system / 历史 / 首问。宿主持久化会话时按此事件 append 即可得到完整
-    /// 上下文流，无需每轮重写全量快照。
-    MessageAppended(Message),
-    /// 迭代边界消息快照：每轮循环末与挂起前发射。
-    MessagesSnapshot(Arc<[Message]>),
-    /// 工具需要外部输入，循环挂起。
-    Suspend(ExternalInputRequest),
+    /// 起始历史不广播——历史由 `Session` 提供，事件不是它的第二份副本。
+    /// **不得**据它做持久化：逐条落盘等于逐条提交，失败轮会留下脏数据。
+    MessageAppended(Arc<Message>),
+    /// 工具要求人给一个输入。data：`ExternalInputRequest`。
+    NeedsInput(ExternalInputRequest),
     /// 最终答案文本。
     FinalAnswer(String),
-    /// 循环停止。每轮 + 终局都会发；终局为 finished / error / max_iterations / suspended。
+    /// 循环停止。每轮 + 终局都会发；终局为 finished / needs_input / hook_abort / error / max_iterations。
     Stop(StopReason),
     /// 对话完成（所有终止路径各一次），携带完整上下文。
     Complete(Arc<[Message]>),
@@ -99,7 +98,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn event_type_names_align_with_goagent() {
+    fn event_type_names_are_stable() {
         let events = vec![
             (Event::ThinkingDelta(String::new()), "thinking_delta"),
             (Event::ContentDelta(String::new()), "content_delta"),
@@ -142,20 +141,12 @@ mod tests {
                 "tool_exec_end",
             ),
             (
-                Event::MessageAppended(Message::user("hi")),
+                Event::MessageAppended(Arc::new(Message::user("hi"))),
                 "message_appended",
             ),
             (
-                Event::MessagesSnapshot(Arc::from(vec![Message::user("hi")])),
-                "messages_snapshot",
-            ),
-            (
-                Event::Suspend(ExternalInputRequest::permission(
-                    "bash",
-                    Value::Null,
-                    Value::Null,
-                )),
-                "suspend",
+                Event::NeedsInput(ExternalInputRequest::new("bash", Value::Null, Value::Null)),
+                "needs_input",
             ),
             (Event::FinalAnswer("a".into()), "final_answer"),
             (Event::Stop(StopReason::Finished), "stop"),
@@ -168,13 +159,14 @@ mod tests {
     }
 
     #[test]
-    fn stop_reason_wire_values_align_with_goagent() {
+    fn stop_reason_wire_values_are_stable() {
         for (reason, want) in [
             (StopReason::Finished, "finished"),
             (StopReason::ToolLoop, "tool_loop"),
             (StopReason::MaxIterations, "max_iterations"),
             (StopReason::Error, "error"),
-            (StopReason::Suspended, "suspended"),
+            (StopReason::NeedsInput, "needs_input"),
+            (StopReason::HookAbort, "hook_abort"),
         ] {
             assert_eq!(serde_json::to_value(reason).unwrap(), json!(want));
         }
@@ -205,15 +197,12 @@ mod tests {
         let done = serde_json::to_value(Event::ThinkingDone).unwrap();
         assert_eq!(done, json!({"type": "thinking_done"}));
 
-        let snap = serde_json::to_value(Event::MessagesSnapshot(Arc::from(vec![Message::user(
-            "hi",
-        )])))
-        .unwrap();
-        let back: Event = serde_json::from_value(snap).unwrap();
+        let appended =
+            serde_json::to_value(Event::MessageAppended(Arc::new(Message::user("hi")))).unwrap();
+        let back: Event = serde_json::from_value(appended).unwrap();
         match back {
-            Event::MessagesSnapshot(ms) => {
-                assert_eq!(ms.len(), 1);
-                assert_eq!(ms[0].text(), "hi");
+            Event::MessageAppended(msg) => {
+                assert_eq!(msg.text(), "hi");
             }
             other => panic!("意外事件: {other:?}"),
         }

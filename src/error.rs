@@ -10,6 +10,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// 一次运行失败的原因。
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// 达到最大思考轮数，仍未得到最终答案。
     MaxIterations,

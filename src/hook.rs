@@ -40,7 +40,7 @@ pub enum HookResult {
     Continue,
     /// 向对话尾部追加消息后继续（立即进入本轮请求与后续快照）。
     Append(Vec<Message>),
-    /// 立即中止循环，视为正常结束（`Outcome::Aborted`）。
+    /// 立即中止循环，视为正常结束（`Outcome::Stopped { reason: HookAbort }`）。
     Abort(String),
     /// 以错误终止循环。
     Fail(BoxError),

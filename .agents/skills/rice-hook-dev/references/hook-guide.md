@@ -1,38 +1,37 @@
 ---
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## 目录
-
-- 一、钩子能做什么、不能做什么 [L37-L56]
-- 二、执行模型 [L57-L106]
-  - 2.1 注册与排序 [L59-L64]
-  - 2.2 每轮时序 [L65-L88]
-  - 2.3 收尾与 LIFO [L89-L106]
-- 三、Trait 与入参 [L107-L153]
-  - 3.1 `BeforeLlm` [L126-L133]
-  - 3.2 `AfterLlm` [L134-L143]
-  - 3.3 `RunCx` [L144-L153]
-- 四、`HookResult` 四态 [L154-L187]
-  - 4.1 `Append` 的细节 [L163-L170]
-  - 4.2 `Abort` 与 `Fail` 的区别 [L171-L177]
-  - 4.3 `AbortReason` [L178-L187]
-- 五、完整示例 [L188-L335]
-  - 5.1 运行与实测输出 [L280-L335]
-- 六、典型模式 [L336-L417]
-  - 6.1 每轮注入规则（只注入一次） [L338-L350]
-  - 6.2 审计与指标 [L351-L374]
-  - 6.3 按策略中止 [L375-L387]
-  - 6.4 轮数/预算保护 [L388-L402]
-  - 6.5 LIFO 资源清理 [L403-L417]
-- 七、与事件的分工 [L418-L429]
-- 八、注意事项 [L430-L444]
-- 九、测试钩子 [L445-L470]
+- 一、钩子能做什么、不能做什么 [L35-L53]
+- 二、执行模型 [L55-L103]
+  - 2.1 注册与排序 [L57-L61]
+  - 2.2 每轮时序 [L63-L85]
+  - 2.3 收尾与 LIFO [L87-L103]
+- 三、Trait 与入参 [L105-L150]
+  - 3.1 `BeforeLlm` [L124-L130]
+  - 3.2 `AfterLlm` [L132-L140]
+  - 3.3 `RunCx` [L142-L150]
+- 四、`HookResult` 四态 [L152-L184]
+  - 4.1 `Append` 的细节 [L161-L167]
+  - 4.2 `Abort` 与 `Fail` 的区别 [L169-L174]
+  - 4.3 `AbortReason` [L176-L184]
+- 五、完整示例 [L186-L332]
+  - 5.1 运行与实测输出 [L278-L332]
+- 六、典型模式 [L334-L414]
+  - 6.1 每轮注入规则（只注入一次） [L336-L347]
+  - 6.2 审计与指标 [L349-L371]
+  - 6.3 按策略中止 [L373-L384]
+  - 6.4 轮数/预算保护 [L386-L399]
+  - 6.5 LIFO 资源清理 [L401-L414]
+- 七、与事件的分工 [L416-L426]
+- 八、注意事项 [L428-L441]
+- 九、测试钩子 [L443-L467]
 
 # 钩子开发指南
 
 说明 `LoopHook` 的执行时机、顺序、四种返回值语义、`AbortReason` 与收尾规则，并给出可运行示例与常见模式。配套示例为 `examples/hook_guide.rs`，基础示例为 `examples/hooks.rs`。
 
-相关主题：库使用见 `rice/USAGE.md`，工具开发见 `rice/TOOL_GUIDE.md`，设计见 `rice/DESIGN.md`。
+相关文档：[USAGE.md](USAGE.md)（库使用）、[TOOL_GUIDE.md](TOOL_GUIDE.md)（工具开发）、[DESIGN.md](DESIGN.md)（设计）。
 
 ## 一、钩子能做什么、不能做什么
 
@@ -42,7 +41,7 @@ updated: 2026-12-23
 
 - 在请求前追加提醒、约束、上下文（`BeforeLLM` + `HookResult::Append`）；
 - 观察每轮输入与输出，做审计、指标统计、日志（`BeforeLLM` / `AfterLLM`）；
-- 按策略主动中止循环，返回正常终局 `Outcome::Aborted`（`HookResult::Abort`）；
+- 按策略主动中止循环，返回正常终局 `Outcome::Stopped { reason: HookAbort, .. }`（`HookResult::Abort`）；
 - 以错误终止循环，返回 `Err(Error::HookFailed)`（`HookResult::Fail`）；
 - 在错误 / 钩子中止 / 轮数耗尽收尾时按 LIFO 顺序做清理（`abort`）。
 
@@ -51,8 +50,8 @@ updated: 2026-12-23
 - 修改或删除已有消息、重排消息；只能向尾部追加；
 - 改写模型本轮输出文本或工具结果（`HookResult` 没有 Replace 变体）；
 - 修改本轮工具定义列表（`BeforeLlm.tools` 是只读切片）；
-- 挂起等待外部输入（挂起只能由工具返回 `ToolOutcome::Suspend` 触发）；
-- 在正常 `Answer` 或 `Suspended` 路径上触发 `abort` 回调（见第四节）。
+- 停下来等外部输入（只有工具返回 `ToolResult::needs_input` 才可能发生）；
+- 在正常 `Answer` 或 `Stopped` 路径上触发 `abort` 回调（见第四节）。
 
 ## 二、执行模型
 
@@ -72,13 +71,13 @@ for iteration in 0..max_iterations:
         Append(msgs) → 立即追加到 messages 末尾，后续钩子与本轮请求可见
         Abort(reason) → 记录原因，跳过同阶段剩余钩子，结束循环
         Fail(err) → 记录 HookFailed，跳过同阶段剩余钩子，结束循环
-    调用模型（流式）→ TokenUsage 事件 → assistant 消息写入 messages
+    调用模型（流式）→ TokenUsage 事件 → MessageAppended → assistant 消息写入 messages
     AfterLLM 钩子（priority 升序）:
         Continue / Append / Abort / Fail，语义同上
     若 assistant 没有 tool_calls:
         FinalAnswer → Complete → Stop(Finished) → 返回 Outcome::Answer
     否则:
-        Stop(ToolLoop) → 串行执行工具 → LoopEnd → MessagesSnapshot
+        Stop(ToolLoop) → 串行执行工具 → LoopEnd
 ```
 
 - `iteration` 从 `0` 开始，每轮递增。
@@ -96,7 +95,7 @@ for iteration in 0..max_iterations:
 
 `abort` 按与 `priority` 相反的顺序执行（LIFO），且对**全部已注册钩子**执行，包括本轮尚未执行到 `before_llm` 的钩子。`abort` 的返回值是 `()`，不能改变终局。
 
-正常 `Outcome::Answer` 与挂起 `Outcome::Suspended` 直接返回，不调用任何钩子的 `abort`。如果需要在所有路径上释放资源，请使用事件 `Complete` / `Stop` 或运行结束后的宿主代码，不要只依赖 `abort`。
+正常 `Outcome::Answer` 与 `Outcome::Stopped` 直接返回，不调用任何钩子的 `abort`。如果需要在所有路径上释放资源，请使用事件 `Complete` / `Stop` 或运行结束后的宿主代码，不要只依赖 `abort`。
 
 事件与钩子的相对顺序（收尾阶段）：
 
@@ -146,7 +145,7 @@ pub trait LoopHook: Send + Sync {
 钩子可通过 `cx` 读取：
 
 - `cx.get::<T>()`：宿主通过 `.value(v)` 注入的值（按类型为键）；
-- `cx.run_id()`、`cx.task_id()`；
+- `cx.run_id()`；
 - `cx.is_cancelled()`、`cx.cancelled().await`。
 
 钩子实例在整个运行期间复用（`&self`），需要跨轮累计状态时使用 `Arc<AtomicUsize>`、`Arc<Mutex<_>>` 等内部可变性，不能依赖 `&mut self`。
@@ -157,7 +156,7 @@ pub trait LoopHook: Send + Sync {
 |---|---|---|---|
 | `Continue` | 继续执行 | 两处 | 正常进入下一步 |
 | `Append(Vec<Message>)` | 向 `messages` 末尾追加消息后继续 | 两处 | 消息进入上下文；本轮/后续轮次可见 |
-| `Abort(String)` | 立即结束循环，视为正常结束 | 两处 | `Ok(Outcome::Aborted { reason, .. })`；`stop()` 为 `Finished`；`Stop(Finished)` |
+| `Abort(String)` | 立即结束循环，视为正常结束 | 两处 | `Ok(Outcome::Stopped { reason: HookAbort, detail: Some(reason), .. })`；`Stop(HookAbort)` |
 | `Fail(BoxError)` | 以错误结束循环 | 两处 | `Err(Error::HookFailed(e.to_string()))`；`Stop(Error)` |
 
 ### 4.1 `Append` 的细节
@@ -170,7 +169,7 @@ pub trait LoopHook: Send + Sync {
 
 ### 4.2 `Abort` 与 `Fail` 的区别
 
-- `Abort` 是“策略性正常结束”：调用方拿到 `Ok(Outcome::Aborted)`，可以读取 `reason` 与 `messages`；`stop()` 返回 `Finished`，事件为 `Complete` + `Stop(Finished)`。适合“内容不合规”“超过策略限制”“用户主动停止”等预期内终止。
+- `Abort` 是“策略性正常结束”：调用方拿到 `Ok(Outcome::Stopped { reason: HookAbort, .. })`，可以读取 `detail`（钩子给的理由）与 `messages`；事件为 `Complete` + `Stop(HookAbort)`。适合“内容不合规”“超过策略限制”“用户主动停止”等预期内终止。
 - `Fail` 是“钩子自身出错”：调用方拿到 `Err(Error::HookFailed(msg))`，事件为 `Complete` + `Stop(Error)`；`abort` 钩子收到的原因是 `AbortReason::Error("钩子执行失败: <msg>")`。适合审计后端不可用、必要的上下文加载失败等异常情况。
 - 两者都会跳过同阶段剩余钩子，并触发全部钩子的 `abort`（LIFO）。
 - 在 `BeforeLLM` 返回 `Abort` 或 `Fail` 时，本轮不会调用模型，也不会发 `ThinkingDone`、`TokenUsage` 事件；只发 `Complete` 与 `Stop`。
@@ -383,7 +382,7 @@ async fn before_llm(&self, _cx: &RunCx, input: &BeforeLlm<'_>) -> HookResult {
 }
 ```
 
-返回 `Abort` 后不会请求模型，调用方得到 `Outcome::Aborted` 与 `reason`。
+返回 `Abort` 后不会请求模型，调用方得到 `Outcome::Stopped { reason: HookAbort, detail }`。
 
 ### 6.4 轮数/预算保护
 
@@ -413,7 +412,7 @@ async fn abort(&self, _cx: &RunCx, reason: AbortReason) {
 }
 ```
 
-再次强调：`abort` 只在错误、钩子中止、轮数耗尽时调用，正常 `Answer` 与 `Suspended` 不会调用。资源清理如需覆盖所有路径，请同时在宿主侧使用 `Drop` 守卫或监听 `Event::Complete`。
+再次强调：`abort` 只在错误、钩子中止、轮数耗尽时调用，正常 `Answer` 与 `Stopped` 不会调用。资源清理如需覆盖所有路径，请同时在宿主侧使用 `Drop` 守卫或监听 `Event::Complete`。
 
 ## 七、与事件的分工
 
@@ -434,11 +433,11 @@ async fn abort(&self, _cx: &RunCx, reason: AbortReason) {
 3. 钩子内不要再次调用同一个 `Agent` 或向同一运行时递归发起长时间对话，容易造成资源竞争与不可控成本。
 4. 钩子内发生 panic 会直接打断任务；外部错误用 `HookResult::Fail` 返回，不要 `unwrap`。
 5. 同一阶段某个钩子 `Abort` / `Fail` 后，排在后面的钩子不会执行；但收尾时全部钩子的 `abort` 都会按 LIFO 执行。
-6. 正常 `Answer` 与 `Suspended` 不触发 `abort`；需要全路径清理请配合事件或宿主代码。
+6. 正常 `Answer` 与 `Stopped` 不触发 `abort`；需要全路径清理请配合事件或宿主代码。
 7. `AfterLLM` 的 `Append` 在无工具调用时不会发送给模型；在有工具调用时会插在 assistant 消息与工具结果之间，注意端点兼容性。
 8. `BeforeLLM` 的 `Append` 每轮都追加会持续膨胀上下文并增加 token 成本；只追加一次或按明确条件追加。
 9. 钩子不能改写模型输出、工具结果、工具列表或已有消息，只能追加、中止或报错。
-10. `HookResult::Abort` 的终局是 `Ok(Outcome::Aborted)` 且 `stop()` 为 `Finished`；需要让调用方拿到 `Err` 时用 `Fail`。
+10. `HookResult::Abort` 的终局是 `Ok(Outcome::Stopped { reason: HookAbort, .. })`；需要让调用方拿到 `Err` 时用 `Fail`。
 11. 多个钩子同优先级时按注册顺序执行（稳定排序），不要依赖未文档化的顺序。
 12. 取消会触发 `abort` 钩子，原因为 `AbortReason::Error("运行已取消")`；`max_iterations` 耗尽时原因为 `AbortReason::MaxIterations`。
 
@@ -457,7 +456,7 @@ let out = Agent::ask("hi")
 
 - 验证排序：`before_llm` 记录顺序应为 priority 升序；`abort` 记录顺序应为降序。
 - 验证 `Append`：在后续钩子或 `messages` 中检查追加内容。
-- 验证 `Abort`：`matches!(out, Outcome::Aborted { .. })`，并确认模型未被调用（可用自定义 `Llm` 计数）。
+- 验证 `Abort`：`matches!(out, Outcome::Stopped { reason: StopReason::HookAbort, .. })`，并确认模型未被调用（可用自定义 `Llm` 计数）。
 - 验证 `Fail`：`matches!(err, Error::HookFailed(_))`。
 - 验证 `max_iterations`：设置 `.max_iterations(1)`，让模型每轮都返回工具调用，确认 `abort` 收到 `AbortReason::MaxIterations` 且 `run()` 返回 `Error::MaxIterations`。
 

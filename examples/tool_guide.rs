@@ -1,4 +1,4 @@
-//! 《工具开发指南》配套示例：自定义 Tool、错误处理、配置注入、挂起授权与 ToolExecutor。
+//! 《工具开发指南》配套示例：自定义 Tool、错误处理、配置注入、请求授权与 ToolExecutor。
 //!
 //! 用法：
 //!   cargo run --example tool_guide -- --check   # 离线：脚本化模型依次调用三个工具，不访问网络
@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use futures::stream;
 use rice::{
     Agent, BoxError, ChatRequest, Chunk, Event, ExternalInputRequest, Llm, LlmError, LlmStream,
-    Message, Outcome, RunCx, Tool, ToolCallDelta, ToolOutcome, Toolbox, Usage,
+    Message, Outcome, RunCx, Tool, ToolCallDelta, ToolResult, Toolbox, Usage,
 };
 use serde_json::{Value, json};
 
@@ -45,13 +45,13 @@ impl Tool for WordCount {
         })
     }
 
-    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
+    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         let Some(text) = args.get("text").and_then(Value::as_str) else {
             return Err("缺少 text 参数（必须是字符串）".into());
         };
         let chars = text.chars().count();
         let words = text.split_whitespace().count();
-        Ok(ToolOutcome::Done(format!("字符数: {chars}, 词数: {words}")))
+        Ok(ToolResult::text(format!("字符数: {chars}, 词数: {words}")))
     }
 }
 
@@ -79,7 +79,7 @@ impl Tool for ReadFile {
         })
     }
 
-    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
+    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         let Some(rel) = args.get("path").and_then(Value::as_str) else {
             return Err("缺少 path 参数（必须是字符串）".into());
         };
@@ -104,11 +104,11 @@ impl Tool for ReadFile {
         } else {
             ""
         };
-        Ok(ToolOutcome::Done(format!("{shown}{suffix}")))
+        Ok(ToolResult::text(format!("{shown}{suffix}")))
     }
 }
 
-// ── 工具三：挂起等待宿主授权 ──
+// ── 工具三：返回授权请求、停下来等宿主决定 ──
 
 struct DeleteFile;
 
@@ -132,8 +132,8 @@ impl Tool for DeleteFile {
         })
     }
 
-    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
-        Ok(ToolOutcome::Suspend(ExternalInputRequest::permission(
+    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+        Ok(ToolResult::needs_input(ExternalInputRequest::new(
             "delete_file",
             args,
             json!({"reason": "删除文件不可恢复，需要用户确认"}),
@@ -231,17 +231,19 @@ async fn run_check() -> Result<(), Box<dyn std::error::Error>> {
         .run()
         .await?;
 
-    let Outcome::Suspended {
-        request, messages, ..
+    let Outcome::Stopped {
+        request: Some(request),
+        messages,
+        ..
     } = out
     else {
-        return Err("预期第三个工具触发挂起".into());
+        return Err("预期第三个工具要求人决定".into());
     };
     println!(
-        "挂起: kind={} 工具={} 参数={}",
-        request.kind, request.tool_name, request.arguments
+        "需要人决定: 工具={} 参数={}",
+        request.tool_name, request.arguments
     );
-    println!("挂起前上下文:");
+    println!("收尾前的上下文:");
     print_messages(&messages);
 
     let mut history = messages.to_vec();
@@ -332,25 +334,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("\n回答: {text}");
                 break;
             }
-            Outcome::Suspended {
-                request, messages, ..
+            Outcome::Stopped {
+                request: Some(request),
+                messages,
+                ..
             } => {
                 approvals += 1;
                 if approvals > 3 {
-                    println!("挂起次数过多，停止");
+                    println!("问人次数过多，停止");
                     break;
                 }
                 println!(
-                    "\n挂起请求: kind={} 工具={} 参数={} 详情={}",
-                    request.kind, request.tool_name, request.arguments, request.details
+                    "\n需要人决定: 工具={} 参数={} 详情={}",
+                    request.tool_name, request.arguments, request.details
                 );
                 let decision = "已授权：删除操作已模拟完成";
                 println!("宿主裁决: {decision}");
                 history = messages.to_vec();
                 history.push(Message::tool(&request.tool_call_id, decision));
             }
-            Outcome::Aborted { reason, .. } => {
-                println!("\n中止: {reason}");
+            Outcome::Stopped { detail, .. } => {
+                println!("\n中止: {}", detail.unwrap_or_default());
                 break;
             }
         }

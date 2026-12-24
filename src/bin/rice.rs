@@ -67,8 +67,13 @@ async fn main() -> ExitCode {
 
     match result {
         Ok(Outcome::Answer { text, .. }) => println!("\n\n回答: {text}"),
-        Ok(Outcome::Suspended { request, .. }) => println!("\n\n挂起: {request:?}"),
-        Ok(Outcome::Aborted { reason, .. }) => println!("\n\n中止: {reason}"),
+        Ok(Outcome::Stopped {
+            request, detail, ..
+        }) => match (request, detail) {
+            (Some(req), _) => println!("\n\n需要你回答: {req:?}"),
+            (None, Some(reason)) => println!("\n\n中止: {reason}"),
+            (None, None) => println!("\n\n已停止"),
+        },
         Err(e) => {
             eprintln!("\n错误: {e}");
             return ExitCode::from(1);

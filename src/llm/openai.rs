@@ -390,12 +390,14 @@ fn to_wire_message(msg: &Message, echo_reasoning: bool) -> WireMessage {
         // 省掉整个字段会直接 400，而不是当成空内容。
         [] if msg.role == Role::Assistant && !msg.tool_calls.is_empty() => None,
         [] => Some(WireContent::Text(String::new())),
-        [Part::Text { text }] => Some(WireContent::Text(text.clone())),
+        [Part::Text { text }] => Some(WireContent::Text(text.to_string())),
         parts => {
             let mut out = Vec::with_capacity(parts.len());
             for part in parts {
                 match part {
-                    Part::Text { text } => out.push(WirePart::Text { text: text.clone() }),
+                    Part::Text { text } => out.push(WirePart::Text {
+                        text: text.to_string(),
+                    }),
                     Part::Image { mime, data } => out.push(WirePart::ImageUrl {
                         image_url: ImageUrl {
                             url: format!("data:{mime};base64,{data}"),
@@ -417,7 +419,7 @@ fn to_wire_message(msg: &Message, echo_reasoning: bool) -> WireMessage {
                     kind: "function",
                     function: WireFunction {
                         name: tc.name.clone(),
-                        arguments: tc.arguments.clone(),
+                        arguments: tc.arguments.to_string(),
                     },
                 })
                 .collect(),
@@ -427,7 +429,10 @@ fn to_wire_message(msg: &Message, echo_reasoning: bool) -> WireMessage {
         role: msg.role.as_str(),
         content,
         reasoning_content: if echo_reasoning {
-            msg.reasoning.clone().filter(|s| !s.is_empty())
+            msg.reasoning
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
         } else {
             None
         },

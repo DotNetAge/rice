@@ -1,4 +1,4 @@
-//! 会话持久化：每条消息 append 进 JSONL，下次运行从文件重放恢复上下文。
+//! 会话持久化：把 [`Session`] 实现成 JSONL 文件，跑完即落盘、下次直接从文件恢复。
 //!
 //! 用法：
 //!
@@ -7,21 +7,88 @@
 //! cargo run --example session -- /tmp/chat.jsonl 接着说
 //! ```
 //!
-//! 两条必须遵守的规则，都由这个例子演示：
+//! 这个例子只演示一条规则：**落盘是 [`Session`] 的职责，不是事件的职责**。
 //!
-//! 1. 落盘只订阅 `Event::MessageAppended`，不要每轮重写全量快照。
-//! 2. 起始上下文也会广播一次，所以恢复时要跳过文件里已有的条数，否则历史会重复。
-//! 3. 历史里已有 `system` 时不要再调 `.system(...)`，否则上下文会出现两条 system；
-//!    `reasoning` 落盘即剥离，避免严格 OpenAI 兼容端点拒绝回传的思考内容。
+//! 内核在「这一轮确定成功」之后才调 `append`，所以文件里永远只有成功轮次；
+//! 事件只做事务内的动态流（给界面看），宿主不该拿它当第二份存档——
+//! 那样既会重复落盘，也会把失败轮次写进去。
+//!
+//! 剩下两条由实现自己注意：
+//!
+//! 1. 历史里已有 `system` 时不要再调 `.system(...)`，否则上下文会出现两条 system。
+//! 2. `reasoning` 落盘即剥离，避免严格 OpenAI 兼容端点拒绝回传的思考内容。
 
 use std::error::Error;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
-use rice::{Agent, Bash, Event, Message, Outcome};
+use rice::{Agent, Bash, Error as RiceError, Identity, Message, Outcome, Session, SessionId};
+
+/// 一个文件会话：`get` 读全量、`append` 追一行。
+struct FileSession {
+    id: SessionId,
+    workdir: PathBuf,
+    sponsor: Identity,
+    responder: Identity,
+    messages: Vec<Message>,
+    path: PathBuf,
+}
+
+impl FileSession {
+    fn open(path: impl Into<PathBuf>) -> Result<Self, Box<dyn Error>> {
+        let path = path.into();
+        let workdir = std::env::current_dir()?;
+        Ok(Self {
+            id: SessionId::from_string("file-session"),
+            workdir,
+            sponsor: Identity::Human("user".into()),
+            responder: Identity::Agent("rice".into()),
+            messages: load(&path)?,
+            path,
+        })
+    }
+}
+
+impl Session for FileSession {
+    fn id(&self) -> &SessionId {
+        &self.id
+    }
+
+    fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
+    fn sponsor(&self) -> &Identity {
+        &self.sponsor
+    }
+
+    fn responder(&self) -> &Identity {
+        &self.responder
+    }
+
+    fn append(&mut self, msg: &Message) -> Result<(), RiceError> {
+        // 思考内容不回传：落盘前剥离（在克隆上改，不动内核手里那条）。
+        let mut stored = msg.clone();
+        stored.reasoning = None;
+        let line = serde_json::to_string(&stored)
+            .map_err(|e| RiceError::State(format!("序列化消息失败: {e}")))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| RiceError::State(format!("打开会话文件失败: {e}")))?;
+        writeln!(file, "{line}").map_err(|e| RiceError::State(format!("写入会话失败: {e}")))?;
+        file.flush()
+            .map_err(|e| RiceError::State(format!("刷新会话失败: {e}")))?;
+        self.messages.push(stored);
+        Ok(())
+    }
+
+    fn get(&mut self) -> Result<Vec<Message>, RiceError> {
+        Ok(self.messages.clone())
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -36,59 +103,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
 
-    // ── 恢复：逐行读回消息 ──
-    let history = load(&path)?;
-    let has_system = history
+    let mut session = FileSession::open(&path)?;
+    let has_system = session
+        .get()?
         .first()
         .is_some_and(|m| matches!(m.role, rice::Role::System));
 
-    // ── 落盘：append 模式，事件来了就追加一行 ──
-    let file = Arc::new(Mutex::new(
-        OpenOptions::new().create(true).append(true).open(&path)?,
-    ));
-    // 起始上下文会重新广播已持久化的历史，按条数跳过，只落新增部分。
-    let skip = Arc::new(AtomicUsize::new(history.len()));
-
-    let mut agent = Agent::ask(question).tool(Bash::new()).on_event({
-        let file = Arc::clone(&file);
-        let skip = Arc::clone(&skip);
-        move |event| {
-            let Event::MessageAppended(mut msg) = event else {
-                return;
-            };
-            // 已持久化的历史跳过；新问题与后续消息照常落盘。
-            if skip
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
-            {
-                return;
-            }
-            // 思考内容不回传：落盘时剥离。
-            msg.reasoning = None;
-            let Ok(line) = serde_json::to_string(&msg) else {
-                return;
-            };
-            if let Ok(mut f) = file.lock() {
-                let _ = writeln!(f, "{line}");
-            }
-        }
-    });
-
+    let mut agent = Agent::ask(question).tool(Bash::new());
     // 历史里已有 system 就不再设，避免重复。
     if !has_system {
         agent = agent.system("你是一个简洁的助手。");
     }
-    agent = agent.history(history);
 
-    let out = agent.run().await?;
-    let _ = file.lock().map(|mut f| f.flush());
+    let out = agent.run_with(&mut session).await?;
 
     match out {
         Outcome::Answer { text, usage, .. } => {
             println!("{text}\n\n[用量] {usage:?}\n[会话] {}", path.display());
         }
-        Outcome::Suspended { request, .. } => println!("挂起: {request:?}"),
-        Outcome::Aborted { reason, .. } => println!("中止: {reason}"),
+        Outcome::Stopped {
+            request, detail, ..
+        } => match (request, detail) {
+            (Some(req), _) => println!("需要回答: {req:?}"),
+            (None, Some(reason)) => println!("中止: {reason}"),
+            (None, None) => println!("已停止"),
+        },
     }
     Ok(())
 }

@@ -23,7 +23,7 @@ metadata:
 - 按策略主动中止循环，或以错误终止循环
 - 在异常收尾时按 LIFO 顺序清理资源
 
-工具实现用 `rice-tool-dev` 技能；库整体使用、事件与挂起恢复用 `rice-usage` 技能。
+工具实现用 `rice-tool-dev` 技能；库整体使用、事件与「停下来问人」用 `rice-usage` 技能。
 
 ## 核心决策路由
 
@@ -31,7 +31,7 @@ metadata:
 
 钩子能做：追加消息（`Append`）、观察输入输出、主动中止（`Abort`）、以错误结束（`Fail`）、收尾清理（`abort`）。
 
-钩子不能做：修改/删除/重排已有消息、改写本轮模型文本或工具结果、修改工具列表、挂起等待外部输入（挂起只能由工具返回 `ToolOutcome::Suspend`）、在正常 `Answer` 或 `Suspended` 路径触发 `abort`。
+钩子不能做：修改/删除/重排已有消息、改写本轮模型文本或工具结果、修改工具列表、停下来等外部输入（只有工具返回 `ToolResult::needs_input` 才可能发生）、在正常 `Answer` 或 `Stopped` 路径触发 `abort`。
 
 ### 2. 执行时序
 
@@ -46,12 +46,12 @@ metadata:
     AfterLLM 钩子（priority 升序）:
         语义同上；此时 messages 已含本轮 assistant 输出，尚无工具结果
     无 tool_calls → final_answer → complete → stop(finished) → Outcome::Answer
-    有 tool_calls → stop(tool_loop) → 串行执行工具 → loop_end → messages_snapshot
+    有 tool_calls → stop(tool_loop) → 串行执行工具 → loop_end
 ```
 
 - `priority()` 默认 `0`，数值越小越先执行；同优先级保持注册顺序。
 - `abort` 按与 priority 相反顺序（LIFO）执行，且对全部已注册钩子执行，包括本轮尚未运行 `before_llm` 的钩子。
-- 只有三类路径调用 `abort`：错误（模型错误、取消、钩子 `Fail`）、钩子 `Abort`、达到 `max_iterations`。正常 `Answer` 与 `Suspended` 直接返回，不调用 `abort`。
+- 只有三类路径调用 `abort`：错误（模型错误、取消、钩子 `Fail`）、钩子 `Abort`、达到 `max_iterations`。正常 `Answer` 与 `Stopped` 直接返回，不调用 `abort`。
 - 收尾事件顺序：`complete` 事件 → `abort` 钩子（LIFO，无事件）→ `stop` 事件。
 
 ### 3. HookResult 四态
@@ -60,7 +60,7 @@ metadata:
 |---|---|---|
 | `Continue` | 继续 | 正常进入下一步 |
 | `Append(Vec<Message>)` | 向 `messages` 末尾追加后继续 | 消息进入上下文 |
-| `Abort(String)` | 立即结束，视为正常终局 | `Ok(Outcome::Aborted { reason, .. })`；`stop()` 为 `Finished`；事件 `complete` + `stop(finished)` |
+| `Abort(String)` | 立即结束，视为正常终局 | `Ok(Outcome::Stopped { reason: HookAbort, detail: Some(reason), .. })`；事件 `complete` + `stop(hook_abort)` |
 | `Fail(BoxError)` | 以错误结束 | `Err(Error::HookFailed(e.to_string()))`；事件 `complete` + `stop(error)` |
 
 `Abort` 与 `Fail` 的区别：`Abort` 是预期内策略终止，调用方拿到 `Ok` 与 `reason`；`Fail` 是钩子自身出错，调用方拿到 `Err`。两者都跳过同阶段剩余钩子并触发全部钩子的 `abort`。
@@ -98,7 +98,7 @@ pub trait LoopHook: Send + Sync {
 
 - `BeforeLlm`：`iteration: usize`、`messages: &[Message]`（当前完整上下文）、`tools: &[ToolSpec]`（本轮工具定义）。
 - `AfterLlm`：`iteration`、`content: &str`（仅工具调用时为空串）、`reasoning: &str`（无则 `""`）、`finish_reason: &str`、`tool_calls: &[ToolCall]`。
-- `RunCx`：`get::<T>()`（读取 `.value()` 注入值）、`run_id()`、`task_id()`、`is_cancelled()`、`cancelled().await`。
+- `RunCx`：`get::<T>()`（读取 `.value()` 注入值）、`run_id()`、`is_cancelled()`、`cancelled().await`。
 - 钩子以 `&self` 跨轮复用；状态用 `Arc<AtomicUsize>`、`Arc<Mutex<_>>`，不使用 `&mut self`。
 
 ### 6. 最小钩子模板
@@ -163,7 +163,7 @@ let out = Agent::ask(question)
 
 ### 7. Append 的细节
 
-- `BeforeLLM` 追加：立即进入 `messages`，同阶段后续钩子、本轮模型请求、后续快照都可见；消息保留在上下文中，后续每轮重发。
+- `BeforeLLM` 追加：立即进入 `messages`，同阶段后续钩子、本轮模型请求、终局 `Complete` 都可见；消息保留在上下文中，后续每轮重发。
 - `AfterLLM` 追加：
   - 本轮无工具调用：循环立即以 `Answer` 结束，追加消息进入 `messages` 与 `complete`，不会发送给模型。
   - 本轮有工具调用：追加消息位于 assistant 消息与后续工具结果消息之间；严格校验 `tool_call` 与 `tool` 相邻顺序的端点可能拒绝。工具轮需要追加时改在下一轮 `BeforeLLM` 追加。
@@ -202,7 +202,7 @@ async fn before_llm(&self, _cx: &RunCx, input: &BeforeLlm<'_>) -> HookResult {
 
 轮数/预算保护：硬上限用 `.max_iterations(n)`；自定义条件在 `BeforeLLM` 按 `iteration` 返回 `Abort`。`AfterLlm` 没有 token 用量字段，按 token 预算控制时在 `on_event` 中监听 `Event::TokenUsage` 累计到共享状态，再由下一轮 `BeforeLLM` 读取并中止。
 
-LIFO 资源清理：在 `BeforeLLM` 登记资源，在 `abort` 逆序释放；正常 `Answer` 与 `Suspended` 不调用 `abort`，全路径清理同时配合 `Event::Complete` 或宿主 `Drop` 守卫。
+LIFO 资源清理：在 `BeforeLLM` 登记资源，在 `abort` 逆序释放；正常 `Answer` 与 `Stopped` 不调用 `abort`，全路径清理同时配合 `Event::Complete` 或宿主 `Drop` 守卫。
 
 ## 参考与验证
 
@@ -223,7 +223,7 @@ cargo test
 
 - 禁止在钩子中改写、删除、重排已有消息；只允许 `Append`。
 - 禁止把 `AfterLLM` 的 `Append` 当作会发送给模型的注入，除非本轮确有工具调用且端点接受插入位置。
-- 禁止依赖 `abort` 处理正常完成或挂起路径的资源释放。
+- 禁止依赖 `abort` 处理正常完成或问人路径的资源释放。
 - 禁止在 `BeforeLLM` 无条件重复追加消息。
 - 禁止在钩子中 panic；外部错误用 `HookResult::Fail` 返回。
 - 禁止在钩子中执行长时间阻塞操作或递归调用同一个 `Agent`。
@@ -234,7 +234,7 @@ cargo test
 | 现象 | 原因 | 动作 |
 |---|---|---|
 | 钩子顺序不对 | `priority` 数值理解反了或同优先级依赖注册顺序 | 数值越小越先；同优先级保持注册顺序；用日志确认 |
-| `abort` 没被调用 | 终局是 `Answer` 或 `Suspended` | 改用 `Event::Complete` 或宿主侧清理覆盖全路径 |
+| `abort` 没被调用 | 终局是 `Answer` 或 `Stopped` | 改用 `Event::Complete` 或宿主侧清理覆盖全路径 |
 | 提醒没进模型请求 | 在 `AfterLLM` 追加且本轮无工具调用 | 改在 `BeforeLLM` 追加 |
 | 端点报 tool 消息顺序错误 | `AfterLLM` 在工具轮追加了消息 | 移除该追加，改到下一轮 `BeforeLLM` 或 `System` 注入 |
 | 调用方拿不到 `Err` | 使用了 `Abort` | 需要错误终局时改用 `HookResult::Fail` |

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use crate::runtime::{RunId, TaskId};
+use crate::runtime::RunId;
 
 /// 类型安全的运行时值槽：类型本身就是键。
 #[derive(Default)]
@@ -148,16 +148,14 @@ pub struct RunCx {
     cancel: Cancel,
     values: Extensions,
     run_id: RunId,
-    task_id: TaskId,
 }
 
 impl RunCx {
-    pub(crate) fn new(cancel: Cancel, values: Extensions, run_id: RunId, task_id: TaskId) -> Self {
+    pub(crate) fn new(cancel: Cancel, values: Extensions, run_id: RunId) -> Self {
         Self {
             cancel,
             values,
             run_id,
-            task_id,
         }
     }
 
@@ -179,11 +177,6 @@ impl RunCx {
     /// 本次运行的实例 ID。
     pub fn run_id(&self) -> &RunId {
         &self.run_id
-    }
-
-    /// 本次运行的任务归属 ID。
-    pub fn task_id(&self) -> &TaskId {
-        &self.task_id
     }
 
     /// 仅供内置 OpenAI 客户端读取取消令牌。
@@ -239,16 +232,10 @@ mod tests {
         let mut values = Extensions::new();
         values.insert(Tenant(7));
         let cancel = Cancel::new();
-        let cx = RunCx::new(
-            cancel.clone(),
-            values,
-            RunId::from("rt-1"),
-            TaskId::from("task-1"),
-        );
+        let cx = RunCx::new(cancel.clone(), values, RunId::from("rt-1"));
         assert_eq!(cx.get::<Tenant>().map(|t| t.0), Some(7));
         assert!(cx.get::<Session>().is_none());
         assert_eq!(cx.run_id().as_str(), "rt-1");
-        assert_eq!(cx.task_id().as_str(), "task-1");
         assert!(!cx.is_cancelled());
         cancel.cancel();
         assert!(cx.is_cancelled());

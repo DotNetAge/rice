@@ -42,12 +42,15 @@ pub enum Part {
     /// 纯文本片段。
     Text {
         /// 文本内容。
-        text: String,
+        ///
+        /// 用 `Arc<str>` 而非 `String`：上下文每轮都要整体复制给模型与快照，
+        /// 共享底层缓冲让复制只搬指针。
+        text: Arc<str>,
     },
     /// 图片片段（多模态输入）。
     Image {
         /// MIME 类型，如 `image/png`。
-        mime: String,
+        mime: Arc<str>,
         /// base64 编码的图片数据。
         ///
         /// 用 `Arc<str>` 而非 `String`：图片是上下文里唯一体积可达兆级的字段，
@@ -64,7 +67,7 @@ pub struct ToolCall {
     /// 工具名。
     pub name: String,
     /// 原始 JSON 文本，按模型输出原样保留。
-    pub arguments: String,
+    pub arguments: Arc<str>,
 }
 
 /// 流式工具调用增量。
@@ -126,7 +129,7 @@ pub struct Message {
     pub content: Vec<Part>,
     /// 模型输出的思考内容，独立于 `content`；是否回传由 `.echo_reasoning` 控制。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<String>,
+    pub reasoning: Option<Arc<str>>,
     /// 本条 assistant 消息发起的工具调用。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
@@ -137,7 +140,7 @@ pub struct Message {
 
 impl Message {
     /// 构造 system 消息。
-    pub fn system(text: impl Into<String>) -> Self {
+    pub fn system(text: impl Into<Arc<str>>) -> Self {
         Self {
             role: Role::System,
             content: vec![Part::Text { text: text.into() }],
@@ -148,7 +151,7 @@ impl Message {
     }
 
     /// 构造 user 消息。
-    pub fn user(text: impl Into<String>) -> Self {
+    pub fn user(text: impl Into<Arc<str>>) -> Self {
         Self {
             role: Role::User,
             content: vec![Part::Text { text: text.into() }],
@@ -162,7 +165,7 @@ impl Message {
     ///
     /// 内核自己产出的 assistant 消息由流式累积器构造（可能同时带 `tool_calls`），
     /// 这个构造器是给宿主用的：注入历史、伪造示例对话、写测试。
-    pub fn assistant(text: impl Into<String>) -> Self {
+    pub fn assistant(text: impl Into<Arc<str>>) -> Self {
         Self {
             role: Role::Assistant,
             content: vec![Part::Text { text: text.into() }],
@@ -173,13 +176,27 @@ impl Message {
     }
 
     /// 构造与某个工具调用配对的 tool 结果消息。
-    pub fn tool(call_id: &str, text: impl Into<String>) -> Self {
+    pub fn tool(call_id: &str, text: impl Into<Arc<str>>) -> Self {
         Self {
             role: Role::Tool,
             content: vec![Part::Text { text: text.into() }],
             reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
+        }
+    }
+
+    /// 构造一条只含图片片段的 user 消息。
+    ///
+    /// 工具回传的图片附件（`ToolResult.images`）与 `.image()` 附加的用户图片都走它：
+    /// OpenAI 兼容端点的 `role=tool` 消息只接受文本，图片必须作为独立的 user 消息追加。
+    pub fn images(parts: Vec<Part>) -> Self {
+        Self {
+            role: Role::User,
+            content: parts,
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }
     }
 

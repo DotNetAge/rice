@@ -1,34 +1,221 @@
 # rice 设计文档
 
-最小化、可嵌入的 Agent Harness 库。单一 crate，Rust 原生重设计，与 goagent（Go）完全脱钩，只在**框架与功能级别**上对齐：goagent 有的能力，这里一样不少；goagent 没有的能力，这里也不加。
+rice 是一个最小化、可嵌入的 Agent Harness 库：给它一个模型和一个工具，它把「思考 → 动手 → 再思考」这个循环跑完，把过程以事件流吐出来，把结果以一次性的终局对象交回去。它不做别的。
 
-本文描述 rice 当前的设计：定位、调用面、公共类型、内核循环、事件序列、协议层、传输与 WASM 约束、模块边界与测试结构。goagent 的 `DESIGN.md`、`README.md` 及其 41 个测试函数是行为来源，对照关系见第三章；本文中的类型签名、事件顺序与文案均与源码一致。
+本文只讲 rice 自己的设计。全文按「总 → 分 → 总」组织：第一章是总图与一次运行的全景，第二到九章按调用链一层一层拆开，每层回答三个问题——**这层负责什么、对外接口是什么、怎么扩展**；第十章回到总体，给类型索引、模块结构与扩展点总表；最后是取舍、边界与验证方式。
 
-## 一、定位与原则
+三句话总纲：
 
-三条原则按优先级排列，冲突时上位覆盖下位：
+1. **一次 `run` 是一次事务**，要么整轮提交、要么整轮不提交。
+2. **core 里只有协议，没有实现**：六个接口由宿主注入，实现随时可换。
+3. **「问人」不是一个状态**，它是运行结束的一个原因，不需要内核持有任何挂起态。
+
+**设计以本文为准，不以 `src/` 为准。** 本文是架构决定，代码是实现；实现与本文的差距只记在 `TODO.md`，正文不标注进度。文档分三层：本文是 core 总图，`DESIGN-TOOLS.md`（参考工具集）与 `DESIGN-SESSION.md`（会话的文件实现）是挂在它下面的两棵子树。
+
+## 一、总体
+
+### 1.1 这是一个什么库
+
+一句话：**只做 ReAct 编排的 kernel**。输入是「一句话 + 若干工具」，输出是「答案 + 完整上下文 + 一串事件」。
+
+它做的事，只有这些：
+
+| 能力 | 说明 |
+|---|---|
+| 编排循环 | 调模型 → 看有没有工具调用 → 执行 → 结果回灌 → 再调模型，直到给出答案或触到上限 |
+| 流式 | 模型侧只有 SSE 一条路径，增量思考 / 增量内容 / 增量工具参数实时外抛 |
+| 工具调度 | 单轮内按只读 / 写类分批次，只读并发、写类串行，结果按调用顺序回填 |
+| 事务 | 一次运行是一个事务，成功才提交到会话，失败不留脏数据 |
+| 瞬时故障重发 | 限流、抖动、超时、网关错误在事务内自动重发，不需要宿主介入 |
+| 会话协议 | 定义 `Session` 接口并给一个内存实现；落盘实现由下游按同一接口做 |
+| 停下来问人 | 工具需要授权或选择时，把请求放进结果里，运行正常收尾，宿主补答复再起一次 |
+
+它明确不做（宿主需要时自行实现或注入）：
+
+- 上下文压缩 / 滑动窗口 / RAG 注入。会话只提供 append-only 落盘与恢复，不含任何裁剪策略。
+- 沙箱与权限策略。内核只提供「停下来问人」的出口，判断与执行都在宿主。
+- 通用并发工具调度。只读工具的批处理是唯一例外。
+- Anthropic 原生协议、非 OpenAI 兼容协议。
+- 多 Agent 调度策略。内核只给登记表（`Registry`：登记、查询、取消），不做派发、不做编排、也没有「子代理」概念；树状子代理与职责驱动编排都由应用层决定（§九）。
+- 真正的退避等待。内核的瞬时重发是立即执行的；需要指数退避的宿主在 `Llm` 装饰器里做，那里有 tokio。
+
+### 1.2 三条原则
+
+按优先级排列，冲突时上位覆盖下位：
 
 1. **简洁至上** — 调用面必须极简。常见用法三行以内；一切可选项有默认值、用消费式 builder 链式表达；不要求下游先学一套概念。
-2. **单一职责** — 内核只做一件事：ReAct 循环编排（调模型 → 执行工具 → 回传结果 → 再思考）。会话存储、上下文压缩、RAG、沙箱、重试、并发调度、多 Provider 适配全部不做，留给宿主。
+2. **单一职责** — 内核只做 ReAct 循环编排，含事务内的瞬时故障重发。其余全部留给宿主。唯一的两处例外是会话协议（`Session` trait + 内存实现）与单轮连续只读工具的批处理，都已拍板（§六、§5.2）。
 3. **最少可用、最简可用、最快可用** — 不为假设的未来需求加抽象；能用标准库 + 少量小依赖解决就不引入大框架；能静态排除的错误不放进运行时。
 
-与 goagent 的关系：
+几条不可让的约束：
 
-- goagent 是**行为规格来源**，不是依赖、不是移植对象。
-- 不沿用 Go 惯用法：没有 `Option` 函数、没有 `any` 载荷、没有全局单例、没有哨兵错误、没有 channel 生命周期管理。
-- 传输只内置一种协议：OpenAI 兼容 HTTP SSE（覆盖 Ollama `/v1`、OpenAI、DeepSeek、Qwen、vLLM、OpenRouter 等）。不再拆出 gochat 式多 Provider 框架。
-- 消息只有一种标准结构 `Message`，贯穿请求、流式累积、事件快照、宿主落盘、JS 边界。
+- 没有全局单例、没有哨兵错误、没有 channel 生命周期管理、没有字符串槽名。
+- 传输只内置一种协议：OpenAI 兼容 HTTP SSE（覆盖 Ollama `/v1`、OpenAI、DeepSeek、Qwen、vLLM、OpenRouter 等）。不拆多 Provider 框架。
+- 消息只有一种标准结构 `Message`，贯穿请求、流式累积、事件流、宿主落盘、JS 边界。
 
-非目标（明确不做，宿主需要时自行实现或注入）：
+### 1.3 骨架：谁是谁
 
-- 会话持久化、上下文压缩/滑动窗口、RAG 注入
-- 沙箱与权限策略（挂起机制提供挂起点，策略在宿主）
-- LLM 重试/退避（包装自定义 `Llm` 即可；tool 配对规范化已内建，见 5.2）
-- 并发工具执行（对齐 goagent 当前串行语义）
-- Anthropic 原生协议、非 OpenAI 兼容协议
-- 内置会话/多 Agent 调度策略（只给 `subagent` 协议与工具）
+先看形状，不看细节。这张图是设计，后面所有章节只是把其中某个节点放大。
 
-## 二、调用面
+```mermaid
+classDiagram
+    namespace rice_core {
+        class Agent {
+            <<唯一具体编排器>>
+            +ask(q) Agent
+            +tool(Tool) Agent
+            +llm(Llm) Agent
+            +executor(ToolExecutor) Agent
+            +hook(LoopHook) Agent
+            +on_event(fn) Agent
+            +run() Outcome
+            +run_with(s) Outcome
+        }
+        class Llm {
+            <<interface>>
+            +stream(cx, req) LlmStream
+        }
+        class ToolExecutor {
+            <<interface>>
+            +execute(cx, name, args) ToolResult
+            +tools() ToolSpec
+            +supports_parallel(name) bool
+        }
+        class Tool {
+            <<interface>>
+            +name() str
+            +description() str
+            +parameters() Value
+            +execute(cx, args) ToolResult
+            +supports_parallel() bool
+        }
+        class LoopHook {
+            <<interface>>
+            +priority() i32
+            +before_llm(cx, in) HookResult
+            +after_llm(cx, in) HookResult
+            +abort(cx, reason)
+        }
+        class Session {
+            <<interface>>
+            +id() SessionId
+            +sponsor() Identity
+            +responder() Identity
+            +append(msg) Result
+            +get() Vec~Message~
+        }
+    }
+
+    namespace rice_impl {
+        class OpenAi
+        class Toolbox
+        class Bash
+        class MemorySession
+    }
+
+    Agent o--> Llm : llm
+    Agent o--> ToolExecutor : executor
+    Agent o--> Tool : raw_tools
+    Agent o--> LoopHook : hooks
+    Agent ..> Session : 历史与提交
+
+    OpenAi ..|> Llm
+    Toolbox ..|> ToolExecutor
+    Toolbox o--> Tool : 注册表
+    Bash ..|> Tool
+    MemorySession ..|> Session
+```
+
+**会话载体是横跨多次运行的**：`run()` 与 `run_with()` 只差一个会话实现，不差执行路径。
+
+```mermaid
+flowchart LR
+    R["run()"] -->|"内置"| M["MemorySession<br/>进程内 · 跑完即弃"]
+    RW["run_with(&mut s)"] -->|"借用"| F["FileSession<br/>落盘 · 可恢复续聊"]
+    RW -->|"借用"| C["宿主自定义<br/>远程 / 数据库 / 加密"]
+    M -. "实现" .-> S["Session"]
+    F -. "实现" .-> S
+    C -. "实现" .-> S
+```
+
+- `run()` 自带 `MemorySession`：语义就是"这次对话不存"。它既是默认值，也是所有测试的基线。
+- `run_with(&mut s)` 换成任何实现：落盘的能跨重启恢复，远程的能跨设备续聊。
+- `run()` 不是另一条执行路径，它就是 `run_with(&mut MemorySession::default())`。**两条路必须共用同一个 `exec_loop`**，否则事件序列基线会出现两份。
+
+图里只画**接口与实现**。流经这些接口的载荷（`Message` / `ChatRequest` / `Event` / `Outcome` / `Failure` / `RunCx`）没有行为、只有字段，画进来只会把箭头搅成一团，它们统一列在 §10.1 的类型索引里。
+
+读图三条规则：
+
+1. 虚线箭头 = 「实现」。六个 `..|>` 与一个 `..>`（`Agent` 使用 `Session`）都跨在 `rice_core` / `rice_impl` 之间或指向内部接口，**没有一条从 `rice_core` 反向指向 `rice_impl`**——这就是内核单向依赖的全部含义。
+2. 实线菱形 = 「持有」。`Agent` 持有一个 `Llm`、一个 `ToolExecutor`、若干 `Tool`、若干 `LoopHook`；`Toolbox` 持有 `Tool`；工具自己需要的外部能力（如 `SkillTool` 持有的 `SkillRegistry`）也以同样方式注入。持有关系可替换，换成什么由宿主在 builder 上决定。
+3. 空心三角在左 = 「被调用者」。`Agent` 是全图唯一的具体类型，其余六个都是 trait。凡是要加能力，位置只有两个：**换一个实现**，或者**给 `Agent` 加一个注入点**。
+
+六个接入点，各自对应后面的一章：
+
+| 接入点 | 换成什么 | 章节 |
+|---|---|---|
+| `Llm` | 换模型端点、加退避装饰器 | §四 |
+| `Tool` / `ToolExecutor` | 加工具、换调度策略 | §五 |
+| `Session` | 换会话存储（落盘 / 远程 / 加密） | §六 |
+| `LoopHook` | 在循环里插手（预算、改写、审计） | §七 |
+| `Registry` / `Cancel` | 外部观察与强停 | §八 |
+
+**接口一致性判据**：暂存与持久化的全部差异都在实现里，`Session` 的两个操作一个字都不用改。如果将来为了支持某种存储必须往接口上加方法，说明接口切错了位置。
+
+### 1.4 一次运行的全景
+
+宿主只说了一句 `ask`，到拿回 `Outcome` 之间发生的就是这一串。后面每一章对应其中一个参与者。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant H as 宿主
+    participant A as Agent（编排）
+    participant S as Session
+    participant L as Llm
+    participant T as ToolExecutor
+
+    H->>A: ask(q).tool(..).run()
+    A->>S: get() — 已提交历史
+    A->>A: 起点 = 历史 + q<br/>system 置首<br/>committed = base + len
+    Note over A: 起始历史不广播事件
+
+    loop 每轮 iteration（上限 max_iterations）
+        A->>A: before_llm(hooks) — 可 Append / Abort / Fail
+        A->>L: stream(ChatRequest{ messages, tools })
+        L-->>A: Chunk* — 累积成一条 assistant 消息
+        A-->>H: ThinkingDelta / ContentDelta / TokenUsage
+        A->>A: after_llm(hooks)
+
+        alt 没有 tool_calls
+            A->>S: commit() — 追加本轮新消息
+            A-->>H: FinalAnswer → Complete → Stop(Finished)
+            A-->>H: Ok(Outcome::Answer)
+        else 有 tool_calls
+            A-->>H: Stop(ToolLoop)
+            A->>T: execute(name, args)
+            T-->>A: ToolResult { text, images, request }
+            opt request 非空（要问人）
+                A-->>H: NeedsInput → Complete → Stop(NeedsInput)
+                A-->>H: Ok(Outcome::Stopped) — 不提交、不发 ToolExecEnd
+            end
+            A->>S: commit() — 本轮成功，推进游标
+            A-->>H: LoopEnd
+        end
+    end
+
+    Note over A,H: 取消 / 钩子中止 / 轮数耗尽：Complete → Abort 钩子(LIFO) → Stop(...)
+```
+
+三个观察点值得记住，它们决定了后面所有设计：
+
+- **会话是横跨多次运行的**，事件只在一次运行内部流动。历史从 `Session` 读，增量从事件出——两条通道不重叠。
+- **提交只在「这一轮确定成功」之后发生**，问人、取消、出错三条路径都不提交。
+- **问人的那次运行已经结束了**，宿主拿到的是一个完整结果，不是一张空头支票。
+
+## 二、入口层：宿主看到的东西
+
+这一层是宿主唯一需要读的部分。它回答：怎么写最短的一行、怎么拿到答案、怎么看过程、怎么把我自己的东西塞进去。
 
 ### 2.1 最小用法
 
@@ -42,18 +229,85 @@ let out = Agent::ask("当前目录下有哪些文件？")
 
 match out {
     Outcome::Answer { text, .. } => println!("{text}"),
-    Outcome::Suspended { request, .. } => println!("需要外部输入: {request:?}"),
-    Outcome::Aborted { reason, .. } => println!("中止: {reason}"),
+    Outcome::Stopped { request: Some(req), .. } => println!("需要人来回答: {req:?}"),
+    Outcome::Stopped { reason, detail, .. } => println!("结束（{reason:?}）: {detail:?}"),
 }
 ```
 
-零配置可运行：未设置模型相关方法时，内置 OpenAI 兼容客户端按环境变量取默认值（本机 Ollama 的 OpenAI 兼容端点），与 goagent 的零配置体验一致。
+零配置可运行：未设置模型相关方法时，内置 OpenAI 兼容客户端按环境变量取默认值（本机 Ollama 的 OpenAI 兼容端点，模型 `minicpm-v4.6:latest`）。
 
-### 2.2 流式与事件
+### 2.2 结果：`Outcome` / `Error` / `Failure`
+
+运行结束只有两种形态——**拿到答案**，或者**没拿到但停下了**：
 
 ```rust
-use rice::{Agent, Bash, Event};
+pub enum Outcome {
+    Answer {
+        text: String,
+        messages: Arc<[Message]>,
+        usage: Usage,
+        run_id: RunId,
+    },
+    Stopped {
+        reason: StopReason,
+        request: Option<ExternalInputRequest>,   // 只有 NeedsInput 时非空
+        detail: Option<String>,                  // 钩子给的中止说明
+        messages: Arc<[Message]>,
+        usage: Usage,
+        run_id: RunId,
+    },
+}
 
+pub enum StopReason { Finished, ToolLoop, MaxIterations, Error, NeedsInput, HookAbort }
+
+impl Outcome {
+    pub fn answer(&self) -> Option<&str>;
+    pub fn messages(&self) -> &Arc<[Message]>;
+    pub fn usage(&self) -> Usage;
+    pub fn run_id(&self) -> &RunId;
+    pub fn stop(&self) -> StopReason;
+    pub fn request(&self) -> Option<&ExternalInputRequest>;
+}
+```
+
+两态而不是三态，是刻意的：只有 `Answer` 带 `text`，`Stopped` 必须说明原因，非法状态进不了类型。
+
+失败不是 `Outcome` 的一个变体，而是 `Err(Failure)`：
+
+```rust
+#[derive(Debug)]
+pub enum Error {
+    MaxIterations,
+    Cancelled,
+    HookFailed(String),
+    Llm(LlmError),
+    Config(String),                 // 图片读取失败、非法配置
+    State(String),                  // Registry ID 冲突 / 终态复用 / 历史与会话前缀不一致
+}
+
+pub enum LlmError {
+    Http { status: u16, body: String },
+    Transport(String),
+    Protocol(String),               // SSE/JSON 解析失败、流内 error 帧
+    Timeout,
+}
+
+/// 错误本身 + 中断那一刻的上下文快照。
+pub struct Failure { error: Error, messages: Arc<[Message]> }
+
+impl Failure {
+    pub fn error(&self) -> &Error;
+    pub fn messages(&self) -> &[Message];
+    pub fn into_parts(self) -> (Error, Arc<[Message]>);
+}
+impl From<Failure> for Error;     // `?` 在 Result<_, Error> 里继续可用
+```
+
+**为什么失败要带上下文**：一次失败不该让宿主丢掉整段会话——UI 要展示半截过程，日志要能复盘。`Failure` 就是「错误 + 当时的 `Arc<[Message]>`」。注意这份快照用于展示与诊断，**不是提交**：失败轮不进会话文件（§3.3）。
+
+### 2.3 观测：`on_event`
+
+```rust
 let out = Agent::ask("查看当前目录，统计文件数量")
     .tool(Bash::new())
     .on_event(|ev| match ev {
@@ -66,605 +320,509 @@ let out = Agent::ask("查看当前目录，统计文件数量")
     .await?;
 ```
 
-一个 `on_event` 闭包覆盖 goagent 的 EventBus + Callbacks 两套机制。需要异步消费（如转发 WebSocket）时在闭包里投递到宿主自己的 channel：
+一个闭包就是全部观测手段——没有订阅者注册、没有回调对象、没有通道生命周期。需要异步消费时在闭包里投递到宿主自己的 channel：
 
 ```rust
 let (tx, mut rx) = futures::channel::mpsc::unbounded();
 let out = Agent::ask("...").tool(Bash::new())
     .on_event(move |ev| { let _ = tx.unbounded_send(ev); })
     .run().await?;
-// 宿主侧：tokio::spawn(async move { while let Some(ev) = rx.next().await { /* 广播 */ } });
 ```
 
-回调在循环内同步触发：闭包必须快速返回，禁止在其中阻塞等待。慢消费不反压循环——事件要么被接收方立即处理，要么由接收方自行入队（与 goagent 的 `cancel()` + 宿主队列语义一致）。
+回调在循环内同步触发：闭包必须快速返回，禁止在其中阻塞等待。慢消费不反压循环——事件要么被接收方立即处理，要么由接收方自行入队。
 
-### 2.3 自定义工具
+`Event` 共 13 种，`#[serde(tag = "type", content = "data", rename_all = "snake_case")]`，`type` 字符串即变体的 snake_case 名，宿主可直接转发 JSON-RPC：
+
+| 变体 | 载荷 | 触发时机 |
+|---|---|---|
+| `ThinkingDelta(String)` | 思考增量 | 流式每个思考分片 |
+| `ContentDelta(String)` | 回答增量 | 流式每个内容分片 |
+| `ToolUseDelta(ToolCallDelta)` | 工具参数增量 | 流式每个工具调用分片 |
+| `ThinkingDone` | — | 流结束后（无论有无思考） |
+| `TokenUsage { iteration, usage, duration }` | 单轮消耗 | 每轮 LLM 调用后 |
+| `LoopEnd { iteration }` | — | 一轮工具全部执行完 |
+| `ToolExecStart { name, call_id, args }` | `args: Value` | 每个工具执行前 |
+| `ToolExecEnd { name, call_id, duration, success, result, error }` | 结果摘要 | 工具执行后（要问人时**不发**） |
+| `MessageAppended(Arc<Message>)` | 单条消息 | 本次运行**新产生**的每条消息 |
+| `NeedsInput(ExternalInputRequest)` | 待回答的问题 | 工具要求人回答 |
+| `FinalAnswer(String)` | 最终答案 | 无工具调用的终局 |
+| `Stop(StopReason)` | 停止原因 | 每轮 + 终局 |
+| `Complete(Arc<[Message]>)` | 完整上下文 | 所有终止路径各一次 |
+
+**事件只承载本次事务的动态流。** 起始历史不重播——历史由 `Session` 提供。事件是"事务进行中敲一个洞漏给界面"的通道，不是历史的第二份副本，所以也不设全量快照事件：整份上下文只在终局的 `Complete` / `Outcome::messages()` 出现一次。
+
+### 2.4 注入：把宿主的东西塞进去
+
+五个无状态接入点，全部走 builder：
+
+**上下文注入（类型即键）**
 
 ```rust
-use async_trait::async_trait;
-use serde_json::{json, Value};
-use rice::{BoxError, RunCx, Tool, ToolOutcome};
+Agent::ask("...")
+    .value(Sandbox::new())          // 构造期注入，按类型为键；同类型后注入覆盖
+    .tool(GuardedBash)
+    .run().await?;
 
-struct Weather;
+// 工具 / 钩子 / 自定义 Llm 内：
+if let Some(sb) = cx.get::<Sandbox>() { /* ... */ }
+```
 
+没有"槽名"这一层概念：类型本身就是键，`TypeId` 查表，错配不可能发生。
+
+**自定义工具**
+
+```rust
 #[async_trait]
 impl Tool for Weather {
     fn name(&self) -> &str { "weather" }
     fn description(&self) -> &str { "查询指定城市天气" }
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": { "city": { "type": "string", "description": "城市名" } },
-            "required": ["city"]
-        })
+        json!({ "type": "object", "properties": { "city": { "type": "string" } }, "required": ["city"] })
     }
-    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
-        let city = args["city"].as_str().unwrap_or("");
-        Ok(ToolOutcome::Done(format!("{city}：晴，22℃")))
+    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+        Ok(ToolResult::text(format!("{}：晴，22℃", args["city"].as_str().unwrap_or(""))))
     }
 }
 ```
 
 crate 根部重导出 `async_trait`，下游不必单独添加该依赖。
 
-### 2.4 循环钩子
+**循环钩子**
 
 ```rust
-use async_trait::async_trait;
-use rice::{BeforeLlm, HookResult, LoopHook, RunCx};
-
-struct Budget { max: usize }
-
 #[async_trait]
 impl LoopHook for Budget {
     fn priority(&self) -> i32 { 10 }
     async fn before_llm(&self, _cx: &RunCx, input: &BeforeLlm<'_>) -> HookResult {
-        if input.iteration >= self.max {
-            HookResult::Abort("预算耗尽".into())
-        } else {
-            HookResult::Continue
-        }
+        if input.iteration >= self.max { HookResult::Abort("预算耗尽".into()) } else { HookResult::Continue }
     }
     // after_llm / abort 有默认实现，不关心可不写
 }
 ```
 
-`LoopHook` 三个方法全部有默认实现（`Continue` / 无操作），只实现关心的方法即可——比 goagent 的接口更轻。
-
-### 2.5 挂起与恢复
+**控制平面**
 
 ```rust
-#[async_trait]
-impl Tool for GuardedBash {
-    fn name(&self) -> &str { "bash" }
-    // description / parameters 同上
-    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
-        let cmd = args["command"].as_str().unwrap_or("");
-        if is_dangerous(cmd) {
-            return Ok(ToolOutcome::Suspend(ExternalInputRequest::permission(
-                self.name(), args.clone(), json!({ "scope": "sandbox", "command": cmd }),
-            )));
-        }
-        // 正常执行……
-        Ok(ToolOutcome::Done(run_shell(cmd).await?))
-    }
-}
-```
-
-```rust
-// 宿主收到 Outcome::Suspended { request, messages, .. } 后：
-// 1. 按 request.kind 渲染授权弹窗或输入表单
-// 2. 用户答复后补一条配对的 role=tool 消息
-let mut msgs = messages.to_vec();
-msgs.push(Message::tool(&request.tool_call_id, "用户已授权：允许执行该命令"));
-
-// 3. 用 resume 发起新的一次运行（无新用户消息）
-let out = Agent::resume(msgs)
-    .tool(GuardedBash)
-    .run()
-    .await?;
-```
-
-### 2.6 运行时上下文注入
-
-```rust
-#[derive(Clone)]
-struct Sandbox { /* ... */ }
-
-Agent::ask("...")
-    .value(Sandbox::new())          // 构造期注入，按类型为键；同类型后注入覆盖
-    .tool(GuardedBash)
-    .run()
-    .await?;
-
-// 工具/钩子/自定义 Llm 内：
-if let Some(sb) = cx.get::<Sandbox>() { /* ... */ }
-```
-
-goagent 的 `NewRuntimeValue[T]("name")` 槽声明在 Rust 里不需要：类型本身就是键，`TypeId` 查表，错配不可能发生。
-
-### 2.7 控制平面（Registry）
-
-```rust
-use rice::{Agent, Bash, Registry};
-
 let reg = Registry::new();                 // 显式持有，可跨任务共享（Clone 即共享）
 
 let run = Agent::ask("...")
     .tool(Bash::new())
     .registry(reg.clone())                 // 注入后才登记；不注入则纯本地运行
     .run_id("rt-0001")                     // 可选，默认自动生成 rt-<16 hex>
-    .task_id("task-7")                     // 可选，默认等于 run_id
     .run();
 
 // 另一个任务查询 / 取消：
-if let Some(h) = reg.get("rt-0001") {
-    h.cancel();
-    h.done().await;
-}
+if let Some(h) = reg.get("rt-0001") { h.cancel(); h.done().await; }
 let out = run.await?;
 ```
 
-### 2.8 子代理工具
+**多实例并行（宿主自己编排）**
+
+内核没有子代理，只有登记表。要并行跑几个 Agent，就是宿主起几个 `run`、把它们登记进同一个 `Registry`，各自配自己的 `Session`：
 
 ```rust
-struct MyDispatcher { reg: Registry }
-
-#[async_trait]
-impl SubAgentDispatcher for MyDispatcher {
-    async fn submit(&self, _cx: &RunCx, req: SubAgentRequest) -> Result<SubAgentReceipt, BoxError> {
-        let id = new_run_id();
-        self.reg.register(&id);
-        // 宿主启动子运行：Agent::ask(&req.task).run_id(&id).registry(self.reg.clone()).run()
-        Ok(SubAgentReceipt::accepted(&id, "sess-01", "子任务标题"))
-    }
+let reg = Registry::new();
+let mut tasks = Vec::new();
+for (i, job) in jobs.into_iter().enumerate() {
+    let id = format!("job-{i}");
+    let mut session = MemorySession::new(Identity::Human("ops".into()), Identity::Agent(id.clone()))?
+        .with_workdir(cwd.clone());
+    reg.register(&id)?;                       // 可选：不登记也能跑，只是查不到
+    let reg2 = reg.clone();
+    let handle = tokio::spawn(async move {
+        let out = Agent::ask(job)
+            .registry(reg2.clone())           // builder 必须在 run_with 之前
+            .run_id(id.clone())
+            .run_with(&mut session)
+            .await;
+        reg2.unregister(&id);                 // 摘除是宿主的活
+        (id, out)
+    });
+    tasks.push(handle);
 }
 
-let out = Agent::ask("把这个任务拆给子代理")
-    .tool(SubAgent::new(MyDispatcher { reg: reg.clone() }))
-    .run()
-    .await?;
+// 任何时刻都能看现在有哪些实例、跑到哪一步：
+for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 ```
 
-### 2.9 Builder 方法全表
+内核在 `run()` 开始把它置 `Running`，收尾按取消 / 错误 / 完成结算终态，**宿主不需要也不能替它结算**：`Registry::complete(id, ..)` 与 `Registry::fail(id, ..)` 只对 `Pending` 生效，用于「登记了却根本没跑」的实例。
 
-全部方法消费 `self` 返回 `Self`，全部可选，只有 `Agent::ask` / `Agent::resume` 是入口。
+### 2.5 起点与会话载体：两个正交维度
 
-| 方法 | 默认值 | 对应 goagent | 说明 |
+宿主最常混的两件事，其实是分开的：
+
+- `history(msgs)` / `resume(msgs)` 决定**起点历史**（这次运行从哪段上下文开始）。
+- `run()` / `run_with(&mut s)` 决定**会话载体**（这段上下文存不存、存到哪）。
+
+两者合起来的唯一规则：
+
+```text
+起点 = if 传了 history { msgs } else { s.get()? + ask }
+前提 = 起点以 s.get() 为前缀        // 否则 Error::State：历史与会话对不上
+游标 = system 位（有则 1）+ s.get()?.len()
+```
+
+这条规则一次覆盖三种场景：
+
+| 场景 | history | 起点 | 提交什么 |
 |---|---|---|---|
-| `Agent::ask(q)` | — | `Ask(q)` | 新问题，`q` 作为唯一 user 消息 |
-| `Agent::resume(msgs)` | — | 挂起恢复的 `History(msgs)` | 无新用户消息，从已有上下文续跑 |
-| `.system(s)` | 无 | `System(s)` | system 消息置首 |
-| `.tool(t)` | 无 | `Tools(t...)` | 可重复；`impl Tool + 'static` |
-| `.image(path)` | 无 | `Images(path...)` | 可重复；run 时读文件转 base64，附到最后一条历史消息 |
-| `.history(msgs)` | 空 | `History(msgs)` | 置于当前问题之前 |
-| `.model(s)` | env / `minicpm-v4.6:latest` | `WithModel` | 内置客户端 |
-| `.base_url(s)` | env / `http://localhost:11434/v1` | `WithBaseURL` | 内置客户端 |
-| `.api_key(s)` | env / `ollama` | `WithAPIKey` | 内置客户端 |
-| `.temperature(f)` | `0.7` | `WithTemperature` | |
-| `.timeout(d)` | `10min` | `WithTimeout` | 单次模型请求超时 |
-| `.max_iterations(n)` | `30` | `WithMaxIterations` | |
-| `.thinking(bool)` | `true` | 流式默认 `WithThinking(0)` | 请求体 `enable_thinking` |
-| `.echo_reasoning(bool)` | `true` | `reasoning_content` 回传（gochat 默认行为） | 关闭后历史 assistant 消息不带 `reasoning_content`，用于严格 OpenAI 端点 |
-| `.llm(c)` | 内置 `OpenAi` | `WithLLMClient` | `impl Llm + 'static` |
-| `.executor(e)` | 内置 `Toolbox` | `WithToolExecutor` | `impl ToolExecutor + 'static` |
-| `.hook(h)` | 无 | `WithLoopHooks` | 可重复；按 `priority()` 稳定升序 |
-| `.on_event(f)` | 无 | `WithEventBus` + `Callbacks` | `Fn(Event) + Send + Sync + 'static` |
-| `.value(v)` | 无 | `WithRuntimeValue` | 按类型为键，构造期写入 |
-| `.registry(reg.clone())` | 不登记 | `DefaultRuntimeManager()` | 显式注入，无全局单例 |
-| `.run_id(id)` | 自动 `rt-<16hex>` | `WithRuntimeID` | |
-| `.task_id(id)` | 等于 run_id | `WithTaskID` | |
-| `.cancel(tok)` | 无 | `ChatCtx(ctx)` | `Cancel` 令牌 |
-| `.run().await` | — | `Chat` / `ChatCtx` / `ChatStream*` | 返回 `Result<Outcome, Failure>` |
+| 新会话 | 无（或播种） | `s.get()` 为空 + `ask` | 全量 |
+| 连续对话 | 不传 | 即 `s.get()` + `ask` | 只提交新轮 |
+| 问人之后接着跑 | 传 `out.messages()` | 天然以 `s` 为前缀 | 只补未提交的那一轮 |
+
+**问人那次内核不提交，所以宿主手里那份 `out.messages()` 就是"未提交部分"的唯一副本——这正是要把 `history` 传回去的原因。**
+
+### 2.6 Builder 全表
+
+除 `run` / `run_with` 是终结方法外，其余全部消费 `self` 返回 `Self`、全部可选。入口两个：`Agent::ask` 与 `Agent::resume`。
+
+| 方法 | 默认值 | 说明 |
+|---|---|---|
+| `Agent::ask(q)` | — | 新问题：`q` 追加在会话历史之后 |
+| `Agent::resume(msgs)` | — | 以 `msgs` 为起点续跑（等价 `history(msgs)` 且不追加问题） |
+| `.system(s)` | 无 | system 消息置首，且不写入会话 |
+| `.tool(t)` | 无 | 可重复；`impl Tool + 'static` |
+| `.image(path)` | 无 | 可重复；run 时读文件转 base64，并入末尾 user 消息（末尾不是 user 时另起一条，见 §3.5） |
+| `.history(msgs)` | 空 | 置于当前问题之前 |
+| `.model(s)` | env / `minicpm-v4.6:latest` | 内置客户端 |
+| `.base_url(s)` | env / `http://localhost:11434/v1` | 内置客户端 |
+| `.api_key(s)` | env / `ollama` | 内置客户端 |
+| `.temperature(f)` | `0.7` | |
+| `.timeout(d)` | `10min` | 单次模型请求超时 |
+| `.max_iterations(n)` | `30` | |
+| `.thinking(bool)` | `true` | 请求体 `enable_thinking` |
+| `.echo_reasoning(bool)` | `true` | 关闭后历史 assistant 消息不带 `reasoning_content`，用于严格 OpenAI 端点 |
+| `.llm(c)` | 内置 `OpenAi` | `impl Llm + 'static` |
+| `.executor(e)` | 内置 `Toolbox` | `impl ToolExecutor + 'static` |
+| `.hook(h)` | 无 | 可重复；按 `priority()` 稳定升序 |
+| `.on_event(f)` | 无 | `Fn(Event) + Send + Sync + 'static` |
+| `.value(v)` | 无 | 按类型为键，构造期写入 |
+| `.registry(reg.clone())` | 不登记 | 显式注入，无全局单例 |
+| `.run_id(id)` | 自动 `rt-<16hex>` | |
+| `.cancel(tok)` | 无 | `Cancel` 令牌 |
+| `.run().await` | — | 返回 `Result<Outcome, Failure>`；内置 `MemorySession` |
+| `.run_with(&mut s).await` | — | 同上，历史从 `s` 读、成功轮次写回 `s` |
 
 环境变量（优先级低于 builder 方法）：`RICE_BASE_URL`、`RICE_API_KEY`、`RICE_MODEL`。
 
-## 三、功能对齐清单
+几条结构性保证：
 
-逐条对照 goagent 的能力清单。对照表即功能边界：表内每一项在 rice 中都有对应实现，见各表说明与第九章测试覆盖。
-
-### 3.1 构造与输入
-
-| goagent | rice | 说明 |
-|---|---|---|
-| `Ask(question)` | `Agent::ask(q)` | |
-| `Config(With*...)` 14 个 Option | builder 方法（2.9 全表） | 一一对应 |
-| `System(s)` | `.system(s)` | 作为第一条 `system` 消息进入上下文与 Complete 快照 |
-| `Tools(t...)` | `.tool(t)` 重复调用 | 未注入 executor 时合入内置 `Toolbox` |
-| `Images(paths...)` | `.image(path)` 重复调用 | 扩展名定 MIME（png/webp/gif/bmp，其余 jpeg）；读文件失败 → `Error::Config` |
-| `History(msgs)` | `.history(msgs)` / `.resume(msgs)` | 原始消息注入（含思考内容、tool_calls、role=tool） |
-| `Complete(fn)` 回调 | `Outcome::*` 的 `messages` + `Event::Complete` | 成功/挂起/出错/轮数耗尽都产出完整上下文 |
-| 环境变量三件套 | `RICE_*` 三件套 | 默认值语义相同 |
-
-### 3.2 运行入口与结果
-
-| goagent | rice | 说明 |
-|---|---|---|
-| `Chat()` | `.run().await` | 内部走 SSE，返回终局 |
-| `ChatCtx(ctx)` | `.run().await` + `.cancel(tok)` | 取消令牌运行无关 |
-| `ChatStream(cb)` / `ChatStreamCtx(ctx, cb)` | `.on_event(f).run().await` | 同一入口，事件含增量 |
-| `LastStopReason()` | `Outcome` 三态 + `Error` 变体 | 终局状态在返回类型里，不再靠事后 getter |
-| `Callbacks{ThinkCallback, BeforeToolExec, AfterToolExec, Finished, OnComplete, Stop}` | `Event` 对应变体 | Think=ThinkingDelta+ContentDelta；Before/AfterToolExec=ToolExecStart/End；Finished=FinalAnswer；OnComplete=Complete；Stop=Stop |
-| 同一 Agent 并发运行返回错误 | 静态不可表示 | `run(self)` 消费实例 |
-| `Agent.RuntimeID()` | `Outcome::run_id()` / `RunHandle::id()` | |
-| 流式与非流式两条 LLM 路径 | 单一流式路径 | 见 3.9 差异说明 |
-
-### 3.3 事件（14 种：13 种对齐 goagent + 1 种 rice 扩展）
-
-`Event` 为 enum，`#[serde(tag = "type", content = "data", rename_all = "snake_case")]`，`type` 字符串与 goagent 的 `EventType` 完全一致，宿主可直接转发 JSON-RPC。
-
-| goagent EventType | rice 变体 | 载荷 | 触发时机 |
-|---|---|---|---|
-| `thinking_delta` | `ThinkingDelta(String)` | 思考增量 | 流式每个思考分片 |
-| `content_delta` | `ContentDelta(String)` | 回答增量 | 流式每个内容分片 |
-| `tool_use_delta` | `ToolUseDelta(ToolCallDelta)` | 工具参数增量 | 流式每个工具调用分片 |
-| `thinking_done` | `ThinkingDone` | — | 流结束后（无论有无思考） |
-| `token_usage` | `TokenUsage { iteration, usage: Option<Usage>, duration }` | 单轮消耗 | 每轮 LLM 调用后 |
-| `loop_end` | `LoopEnd { iteration }` | — | 一轮工具全部执行完 |
-| `tool_exec_start` | `ToolExecStart { name, call_id, args }` | `args: Value` | 每个工具执行前 |
-| `tool_exec_end` | `ToolExecEnd { name, call_id, duration, success, result, error }` | 同 goagent 字段 | 工具执行后（挂起不发） |
-| —（rice 扩展） | `MessageAppended(Message)` | 单条消息 | 每条消息首次进入本次运行的上下文（含起始 system / 历史 / 首问） |
-| `messages_snapshot` | `MessagesSnapshot(Arc<[Message]>)` | 完整上下文不可变快照 | 每轮循环末 + 挂起前 |
-| `suspend` | `Suspend(ExternalInputRequest)` | 挂起请求 | 工具返回挂起 |
-| `final_answer` | `FinalAnswer(String)` | 最终答案 | 无工具调用的终局 |
-| `stop` | `Stop(StopReason)` | 停止原因 | 每轮 + 终局（见 3.4） |
-| `complete` | `Complete(Arc<[Message]>)` | 完整上下文 | 所有终止路径各一次 |
-
-### 3.4 停止原因与终局语义
-
-| 场景 | goagent | rice |
-|---|---|---|
-| 正常答完 | `StopFinished`，`("answer", nil)` | `Ok(Outcome::Answer{text, ..})`，事件 `Stop(Finished)` |
-| 工具挂起 | `StopSuspended`，`("", nil)`，`LastStopReason()=suspended` | `Ok(Outcome::Suspended{request, messages, ..})`，事件 `Stop(Suspended)` |
-| 钩子中止（`Abort=true`） | `StopFinished`，`("", nil)` | `Ok(Outcome::Aborted{reason, ..})`，事件 `Stop(Finished)` |
-| 出错（传输/钩子 Error/取消） | `StopError`，`("", err)` | `Err(Error::Llm/HookFailed/Cancelled)`，事件 `Stop(Error)` |
-| 轮数耗尽 | `StopMaxIterations`，`("", err)` | `Err(Error::MaxIterations)`，事件 `Stop(MaxIterations)` |
-| 每轮工具调用后 | `EvStop(StopToolLoop)` | `Event::Stop(ToolLoop)` |
-
-- `EvStop` 每轮都发，真正终局是 `Finished` / `Error` / `MaxIterations` / `Suspended`（对齐 README 实测 trace）。
-- `EvComplete` 只在最终返回时发一次；挂起路径同样发（顺序见 3.5）。
-- `Outcome::Aborted` 的 `stop()` 返回 `Finished`（对齐 goagent 的 `StopFinished` 语义），中止原因在 `reason` 字段。
-
-### 3.5 挂起
-
-| goagent | rice | 说明 |
-|---|---|---|
-| `ErrNeedExternalInput` 哨兵 + `errors.As` | `ToolOutcome::Suspend(ExternalInputRequest)` | 挂起是正常返回值，不是错误 |
-| `ExternalInputRequest{ToolName, ToolCallID, Arguments, Kind, Details any}` | `ExternalInputRequest{tool_name, tool_call_id, arguments: Value, kind: String, details: Value}` | `details` 用 JSON Value（可序列化、跨边界） |
-| `NewPermissionRequest` / `NewAskUserRequest` | `ExternalInputRequest::permission(tool, args, details)` / `::ask_user(...)` | `kind` 取 `"permission"` / `"ask_user"` |
-| 内核回填 `ToolCallID` | 内核回填 `tool_call_id` | 工具可留空 |
-| 挂起事件顺序：快照 → suspend → complete → stop | 相同顺序 | 挂起路径**不发** `ToolExecEnd` |
-| 恢复：补 `role=tool` 消息（`tool_call_id` 配对）+ `History(msgs)` 新运行 | 补 `Message::tool(call_id, text)` + `Agent::resume(msgs)` | 新运行、新 run_id，可用新 task_id 或沿用 |
-| 包装错误只带哨兵不携带请求体 → 按普通失败处理 | 不存在该情形 | 类型上 `Suspend` 必带请求 |
-
-### 3.6 钩子
-
-| goagent | rice | 说明 |
-|---|---|---|
-| `Priority() int` | `priority() -> i32`（默认 0） | 数值小先执行；稳定排序，同优先级保注册顺序 |
-| `BeforeLLM(ctx, BeforeLLMInput{Iteration, Messages, Tools})` | `before_llm(&self, cx, &BeforeLlm{iteration, messages, tools})` | `Messages` 为当前完整序列 |
-| `AfterLLM(ctx, AfterLLMInput{Iteration, ResponseContent, Reasoning, FinishReason, ToolCalls})` | `after_llm(&self, cx, &AfterLlm{...})` | 字段同名 |
-| `HookResult{Abort, AbortReason, Error, AppendMessages}` | `HookResult::{Continue, Append(Vec<Message>), Abort(String), Fail(BoxError)}` | 四态互斥，goagent 的「Error 优先于 Abort」歧义消失 |
-| `AppendMessages` 追加到对话尾部 | `HookResult::Append(msgs)` | 立即进入本轮请求与后续快照，不破坏前缀 |
-| `Abort(ctx, reason)`：`"error:…"` / `"hook_abort:…"` / `"max_iterations"` | `abort(&self, cx, AbortReason::{Error(String), HookAbort(String), MaxIterations})` | 逆序（LIFO）执行 |
-| `Abort` 只在错误/钩子中止/轮数耗尽触发；正常答完与挂起不触发 | 相同 | |
-| 收尾顺序：Complete → Abort 钩子 → Stop | 相同 | |
-
-### 3.7 工具与执行器
-
-| goagent | rice | 说明 |
-|---|---|---|
-| `ToolCall{Name, Description, Parameters, Execute}` | `Tool{name, description, parameters, execute}` | `parameters() -> Value`（JSON Schema） |
-| `ToolExecutor.Execute(ctx, name, args)` | `ToolExecutor::execute(&self, cx, name, args: Value)` | |
-| 可选 `ToolEnumerator.Tools()` | `ToolExecutor::tools(&self) -> Vec<ToolSpec>`（默认返回空） | 默认方法替代可选接口 |
-| `DefaultToolExecutor`（Register/Get/Tools/Execute） | `Toolbox`（`register` / `get` / `tools` / `execute`） | 工具按名称排序保证稳定 |
-| 未注册工具错误 `goagent: 未注册工具 "x"` | `rice: 未注册工具 "x"` | 作为工具结果回传，模型自纠 |
-| 工具 error → 回传文本 `工具执行失败: <err>` | 相同前缀与格式 | `success=false`，`error=Some(<err>)` |
-| 参数 JSON 解析失败由工具自行返回 error | 内核解析 `arguments` 为 `Value`；解析失败不调用工具，直接按 `工具执行失败: 参数解析失败: <err>` 回传 | 空 `arguments` 视为 `{}` |
-| `tools.Bash{WorkDir, Timeout}` | `tools::Bash::new().work_dir(p).timeout(d)` | 默认超时 2min，输出上限 256KB（边读边丢，不整段进内存），超限截断并标注丢弃字节数，超时按进程组 SIGKILL（unix）；退出码非 0 时错误文本为 `命令退出码 <code>` 并在其后附上完整输出。等待退出用 `try_wait` 轮询（退避 5→50ms），读取侧以「退出标志 + 300ms 宽限期」收尾，两者都不依赖子进程退出通知事件或管道 EOF——见 5.2「子进程等待」 |
-| 未注册工具名/描述/参数文案 | 与 goagent 逐字一致 | 模型可见契约 |
-
-### 3.8 控制平面
-
-| goagent | rice | 说明 |
-|---|---|---|
-| `RuntimeStatus` 5 态 | `Status::{Pending, Running, Completed, Failed, Cancelled}` | 跃迁规则完全相同 |
-| `Runtime` 接口 8 个方法 | `RunHandle::{id, task_id, status, started_at, ended_at, done, reason, result, cancel}` | `Done() <-chan` → `done().await`（可多次 await） |
-| `DefaultRuntimeManager()` 全局唯一 | `Registry::new()` 显式注入 | 不注入不登记；无全局可变状态 |
-| `Register(id)` | `register(&id)` | 同 ID 非终态幂等返回；终态报错 `Error::State` |
-| `Get` / `List` / `GetByTask` | `get` / `list` / `by_task` | `by_task`：进行中优先，同类取最新（启动/结束时间） |
-| `Fail(id, reason)` / `Complete(id, result)` | `fail(id, reason)` / `complete(id, result)` | 仅对 Pending 生效 |
-| `Unregister(id)` | `unregister(id)` | 内核永不自动移除终态条目 |
-| `Cancel()`：Pending→Failed("cancelled")；Running→取消循环；终态 no-op | 相同，幂等 | Running 的终态由内核收尾结算 |
-| `newRuntimeID()` `rt-` + 16 hex | 相同格式 | |
-| 预登记 Pending → 内核接管 Running | 相同 | `.run_id()` + `.registry()` 命中预登记条目 |
-| 同一 runtimeID 终态后复用报错 | 相同（`Error::State`） | fail fast |
-| `Runtime.Result()` 仅宿主直结的 Pending 有值 | 相同 | |
-| 内核结算：取消→Cancelled；错误/轮数耗尽→Failed；正常/挂起/钩子中止→Completed | 相同 | 取消优先于错误判定（`runCtx.Err() != nil` 先判） |
-
-### 3.9 与 goagent 的刻意差异（Rust 侧取舍）
-
-| 差异 | 原因 |
+| 项 | 说明 |
 |---|---|
-| 无全局 `DefaultRuntimeManager`，Registry 显式注入 | 无隐藏全局状态；一进程可多实例互不干扰；测试无需隔离钩子 |
-| 只有流式一条 LLM 路径 | 协议只有 SSE；`run()` 仍返回终局，调用体验不变。增量事件总是发出（goagent 仅流式入口发），是能力超集 |
-| `on_event` 闭包替代 `EventBus` 接口与 `Callbacks` 旧层 | 一个机制覆盖两种用法；不引入订阅者通道生命周期问题 |
-| `ToolOutcome::Suspend` 值替代哨兵错误 | 编译器强制处理挂起分支；无「只带哨兵不带请求体」的畸形态 |
-| `Outcome` 三态 + `Error` 枚举替代 `LastStopReason` 字段 | 非法状态不可表示：`Answer` 变体才带 `text`，挂起不会出现空 answer |
-| `run(self)` 消费实例 | 并发运行错误静态消除 |
-| 工具/钩子/Llm 全异步 | 工具做 IO、钩子可能做检索；同步签名会阻塞执行器 |
-| `RuntimeValue` 槽声明消失，类型即键 | `TypeId` 查表，无字符串槽名冲突 |
-| `Cancel` 令牌运行无关 | 不绑定 tokio；wasm 与 native 共用 |
-| `subagent` 是 crate 内模块而非独立包 | 单 crate 保持最小；模块只依赖 `Tool` trait，不引用内核内部 |
-| `tools::Bash` 在 wasm 目标下不存在 | 浏览器无 shell；宿主提供自己的工具 |
-| `Usage` 不保留 `prompt_tokens_details` 等细分字段 | 最小化；需要原始细分的宿主自定义 `Llm` |
+| 同一 Agent 并发运行 | 静态不可表示：`run(self)` 消费实例 |
+| 终局状态 | `Outcome` 两态 + `Error` 变体；非法状态进不了类型 |
+| 上下文出口 | `Outcome::*` 的 `messages` + `Event::Complete`；成功 / 问人 / 出错 / 轮数耗尽都产出完整上下文 |
+| LLM 路径 | 只有流式一条，`run()` 仍返回终局，调用体验不变 |
+| 取消 | `.cancel(tok)` 与运行载体无关（不绑 tokio） |
 
-### 3.10 测试对照
+## 三、编排层：一次 run 里发生什么
 
-goagent 现有 41 个测试函数是行为基线（`agent_test` 9、`events_test` 5、`runtime_test` 13、`runtimevalue_test` 4、`subagent_test` 5、`bash_test` 5）。这些场景已逐条翻译为 Rust 测试，文件映射与覆盖范围见第九章。
+这一层是 `Agent` 的全部工作。它负责：把起点拼成一条消息序列、驱动模型、调度工具、在正确的时机提交、在任何出口都给出一个完整结果和一条诚实的事件序列。
 
-### 3.11 子代理协议
+它对外只有一个方法族（`ask` / `resume` + builder + `run` / `run_with`），对内是一条循环。所有复杂度都在循环的边界条件上：什么时候停、停下来算什么、停了之后历史算不算数。
 
-模块 `subagent`，内核零感知（只依赖 `Tool` trait）。模型可见契约与 goagent 逐字一致：
+### 3.1 主循环
 
-| 项 | 值 |
-|---|---|
-| 工具名 | `"subagent"`（常量 `SUBAGENT_TOOL_NAME`） |
-| 描述 | `派发子任务给另一个 Agent 异步执行。调用后立即同步返回受理回执（含跟踪句柄），子任务在后台独立运行；之后用收集工具按跟踪句柄等待并汇总结果。` |
-| 参数 schema | `{"type":"object","properties":{"agent_name":{"type":"string","description":"目标 Agent 配置名"},"task":{"type":"string","description":"要委托给子 Agent 的任务描述，需自包含（子 Agent 看不到本对话的上下文）"},"session_id":{"type":"string","description":"可选：显式复用某个已存在的子会话以延续其上下文；留空则由系统按复用策略决定"}},"required":["agent_name","task"]}` |
-| 参数解析失败 | `派发被拒绝：参数解析失败（{err}）` |
-| 缺 `agent_name` | `派发被拒绝：agent_name 不能为空` |
-| 缺 `task` | `派发被拒绝：task 不能为空` |
-| Dispatcher 返回错误 | `派发失败：{err}` |
-| `accepted=false` | `派发被拒绝：{reason}` |
-| 受理成功 | `子任务已受理并开始运行。跟踪句柄：{task_id}。请用收集工具等待该句柄的结果，不要重复派发。` |
+```text
+run(self)                = run_with(&mut MemorySession::default())     // 同一条路径，只换会话载体
+run_with(&mut s) -> Result<Outcome, Failure>:
 
-- 以上拒绝/失败文案都作为 `ToolOutcome::Done(text)` 正常回传（不是工具错误），让模型依据回执自纠——与 goagent 一致。
-- `SubAgentDispatcher::submit` 在 Rust 侧是异步（宿主受理可能落盘/建会话）；Go 侧为同步。
-- 工具与请求都不携带发起者身份（Sponsor 由宿主与 Dispatcher 的绑定关系决定）。
+  cx = RunCx { cancel, values, run_id }
+  llm  = 注入的 Llm，或按配置构建 OpenAi（from_env + builder 覆盖）
+  exec = 注入的 ToolExecutor，或 Toolbox(收集到的 .tool())
+  hooks = 按 priority 稳定升序
+  history = s.get()?                  // 会话里已提交的部分，跨运行上下文的唯一来源
+  messages = match cfg.seed {         // seed = history(msgs) / resume(msgs) 给的起点
+      Some(msgs) => msgs,             // 恢复 / 显式播种：调用方负责让它以 history 为前缀
+      None       => { let mut m = history.clone(); m.extend(cfg.ask); m }   // ask 追加在会话之后
+  }
+  if !messages.starts_with(&history) { return Err(State("历史与会话前缀不一致")) }   // 见 §2.5
+  base = 0
+  if let Some(sys) = cfg.system { messages.insert(0, Message::system(&sys)); base = 1 }   // system 永远在最前，且不入会话
+  committed = base + history.len()    // 已提交游标 = system 位 + 会话里已提交的部分，见 §3.3
+  apply_images(&mut messages, cfg.images).await   // 并入末尾 user 消息，末尾不是 user 就另起一条；末尾那条若属已提交区则一律另起，绝不改写已提交消息（native 下阻塞读取走 spawn_blocking）
+  // 起始历史不广播：历史由 Session 提供，事件只承载本次事务内新产生的消息（见 §3.5）
+  // 下文 append(m) 只做「通知 + 进内存」：先 emit MessageAppended(Arc::new(m.clone()))，再 messages.push(m)
+  // clone 是浅的（文本/图片均为 Arc<str>），只搬结构体与引用计数
+  // 它不负责持久化。落盘由 commit() 调 s.append 在「整轮确定成功」之后做，见 §3.3
+  tools = exec.tools()
+  usage = Usage::default()
 
-## 四、公共类型
+  for i in 0..max_iterations:
+      if cx.is_cancelled(): loop_err = Cancelled; break
+      // BeforeLLM（顺序执行）
+      for h in hooks:
+          match h.before_llm(cx, BeforeLlm{i, &messages, &tools}):
+              Continue  => {}
+              Append(ms) => for m in ms: append(m)     // 逐条广播后再入 messages，后续钩子与本轮请求立即可见
+              Abort(r)  => { last_abort = Some(r); break outer }
+              Fail(e)   => { loop_err = HookFailed(e); break outer }
+      // 一轮模型调用（内部消费 LlmStream，含瞬时故障重发，见 §3.4）
+      t0 = Instant::now()
+      (msg, finish_reason, round_usage) = round(cx, llm, &messages, &tools)
+      emit TokenUsage { iteration: i, usage: round_usage, duration: t0.elapsed() }
+      usage += round_usage
+      append(msg.clone())
+      // AfterLLM（顺序执行，语义同 BeforeLLM）
+      for h in hooks: h.after_llm(cx, AfterLlm{...})
+      // 无工具调用 → 终局
+      if msg.tool_calls.is_empty():
+          commit(s, &mut committed, &messages)   // 最后一轮也成功，本轮也要落盘
+          emit FinalAnswer(msg.text())
+          emit Complete(messages)
+          emit Stop(Finished)
+          return Ok(Outcome::Answer { ... })
+      if cx.is_cancelled(): loop_err = Cancelled; break outer
+      emit Stop(ToolLoop)
+      // 工具执行（连续只读批处理 + 写类串行；结果按 call_id 顺序回填）
+      // 每个工具前检查取消，执行中与 cx.cancelled() 做 select；exec.execute 外包 catch_unwind
+      pending_images = []
+      for batch in plan_batches(msg.tool_calls, exec):   // 连续 supports_parallel=true 合成一批，否则单调用串行
+          for call in batch:
+              emit ToolExecStart { name: call.name, call_id: call.id, args: parsed_or_null }
+              args = match parse_args(call.arguments):          // 空串 → {}；非法 JSON → 不调用工具
+                  Ok(v)  => v
+                  Err(e) => {
+                      text = format!("工具执行失败: 参数解析失败: {e}")
+                      emit ToolExecEnd { success: false, result: "", error: Some(e.to_string()), ... }
+                      append(Message::tool(call.id, text))
+                      continue
+                  }
+              match exec.execute(cx, &call.name, args):
+                  Ok(mut result) if result.request.is_some() => {
+                      flush_images(pending_images)        // 提前退出前先追加 user 图片消息
+                      result.request.tool_call_id = call.id
+                      emit NeedsInput(result.request)
+                      emit Complete(messages)
+                      emit Stop(NeedsInput)
+                      return Ok(Outcome::Stopped { reason: NeedsInput, request: result.request, ... })   // 不发 ToolExecEnd
+                  }
+                  Ok(result) => {
+                      text = truncate_middle(result.text, TOOL_RESULT_MAX_CHARS)   // 头尾保留
+                      emit ToolExecEnd { success: true, result: text, error: None, ... }
+                      append(Message::tool(call.id, text))
+                      pending_images.extend(result.images)
+                  }
+                  Err(e) => {
+                      text = format!("工具执行失败: {e}")
+                      emit ToolExecEnd { success: false, result: "", error: Some(e.to_string()), ... }
+                      append(Message::tool(call.id, text))
+                  }
+          // 批次内并发，结果与事件按原始 call_id 顺序回填
+      flush_images(pending_images)   // 整轮结束追加一条 user 图片消息（Message::images + MessageAppended）
+      commit(s, &mut committed, &messages)   // 本轮成功：把 [committed..] 逐条 s.append 后推进游标
+      emit LoopEnd { iteration: i }
+
+  // 收尾（循环耗尽 / 被中止）
+  emit Complete(messages)
+  match:
+      loop_err => { for h in hooks.rev(): h.abort(cx, AbortReason::Error(..)); emit Stop(Error); return Err(Failure) }
+      last_abort => { for h in hooks.rev(): h.abort(cx, AbortReason::HookAbort(..)); emit Stop(HookAbort); return Ok(Outcome::Stopped{ reason: HookAbort, detail: last_abort, .. }) }
+      _ => { for h in hooks.rev(): h.abort(cx, AbortReason::MaxIterations); emit Stop(MaxIterations); return Err(MaxIterations) }
+```
+
+### 3.2 停止原因与终局
+
+`Outcome` 只有两态：拿到了答案，或者没拿到但停下了。停下时给一个原因，需要人回答时再附一个请求。
+
+| 场景 | 返回 | 事件 |
+|---|---|---|
+| 正常答完 | `Ok(Outcome::Answer { text, .. })` | `Stop(Finished)` |
+| 工具要求人回答 | `Ok(Outcome::Stopped { reason: NeedsInput, request: Some(..), .. })` | `NeedsInput` → `Complete` → `Stop(NeedsInput)` |
+| 钩子中止 | `Ok(Outcome::Stopped { reason: HookAbort, detail: Some(..), .. })` | `Complete` → Abort 钩子(LIFO) → `Stop(HookAbort)` |
+| 出错（传输 / 钩子 `Fail` / 取消） | `Err(Failure { error: Llm / HookFailed / Cancelled, .. })` | `Complete` → Abort 钩子(LIFO) → `Stop(Error)` |
+| 轮数耗尽 | `Err(Error::MaxIterations)` | `Complete` → Abort 钩子(LIFO) → `Stop(MaxIterations)` |
+| 每轮工具调用后 | — | `Stop(ToolLoop)` |
+
+- `Stop` 每轮都发一次 `ToolLoop`；真正的终局只有 `Finished` / `NeedsInput` / `HookAbort` / `Error` / `MaxIterations`。
+- `Complete` 在所有返回路径上各发一次，问人那条也发。
+- **"需要人回答"不是一个状态，只是一个原因。** 内核里没有挂起队列、没有恢复游标、没有 pending 状态机——只有"这次结束了，原因是 `NeedsInput`，要问什么在 `request` 里"。
+
+由此，**外部输入不需要内核机制**：它是宿主在两次 `run` 之间做的决定。重试则相反——它落在**事务内部**，是"这一步再做一次"、不跨运行（§3.4）。
+
+### 3.3 事务与提交
+
+**一次 `run` 是一次事务。** 从一句提问发起，到模型反复调工具、消息不断追加，中间过程再复杂，都归属同一个事务：要么整轮提交，要么整轮不提交，没有中间态。
+
+会话写入只发生在「这一轮确定成功」之后，用 committed 游标记录已提交位置：
 
 ```rust
-// ── 消息 ──────────────────────────────────────────────
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+// 每轮成功末尾调用一次；失败、取消、问人三条路径都不调用
+fn commit(s: &mut dyn Session, committed: &mut usize, messages: &[Message]) -> Result<(), Error> {
+    for msg in &messages[*committed..] {
+        if msg.role == Role::System { continue; }   // system 每轮由宿主重建，不入会话，否则会重复
+        s.append(msg)?;
+    }
+    *committed = messages.len();     // 只有整轮成功才推进（跳过 system 也照样推进）
+    Ok(())
+}
+```
+
+游标初值 = `system` 位（有则 1）+ `s.get()?.len()`。
+
+**事件与提交是两回事。** `MessageAppended` 是通知（UI 可以立刻看到模型吐字），`Session::append` 是提交（决定这一轮算不算数）。**宿主不得用 `on_event` 做持久化**：逐条广播落盘等于逐条提交，失败的一轮会留下脏数据，重试就不再是"原样"。这条是硬约束。
+
+技术上重放 `MessageAppended` 得到的序列确实与 `Outcome::messages()` 逐条相等，但重放会把失败轮次一起落下，所以不得这么做。
+
+**外部可以强停，也可以重来。** `Cancel` 在每个迭代边界、`llm.stream` 前、以及重试循环的每次重发前都查一次——宿主想停，事务立刻断、不提交。想继续就再 `run_with` 一次，起点仍是会话里已提交的那段历史；内核不保留任何未提交的中间态，所以"重来"是干净的。
+
+### 3.4 瞬时故障重发
+
+重试按错误语义判，不按 4xx / 5xx 区间判。内核持一张表（`agent.rs` 私有纯函数 `retry_class(&LlmError) -> RetryClass`），三个出口：
+
+| 出口 | 判据 | 动作 |
+|---|---|---|
+| `Transient` | 限流、抖动、超时、网关 | 立刻重发同一请求，游标不动，最多 `MAX_LLM_RETRIES`（=2，总共 3 次尝试） |
+| `NeedsUser` | 请求本身或配置不对，重发也不会变 | 结束运行，返回 `Failure` 并带原始错误；宿主弹窗让人去修（换 key / 充值 / 换模型 / 缩上下文），修好后重跑 |
+| `Fatal` | 重发用尽，或协议层连续坏 | 结束运行，宿主只展示，不提示重试 |
+
+具体判定：
+
+| code / 来源 | 含义 | 出口 |
+|---|---|---|
+| 408 | 请求超时 | `Transient` |
+| 425 | 过早请求 | `Transient` |
+| 429 | 限流 | `Transient` |
+| 500 / 502 / 503 / 504 | 服务端、网关错误 | `Transient` |
+| 其它 5xx | 未知服务端错误 | `Transient`，用尽转 `Fatal` |
+| `Transport` | 连接失败、读流中断 | `Transient` |
+| `Timeout` | 本地超时（未收到响应头） | `Transient` |
+| `Protocol` | SSE / JSON 解析失败、流内 error 帧 | 先 `Transient` 一次，再坏转 `Fatal` |
+| 400 | 请求体或参数不合法 | `NeedsUser` |
+| 401 | 认证失败（key 无效或过期） | `NeedsUser` |
+| 402 | 额度耗尽或欠费（部分厂商用 402 表限流） | `NeedsUser`（若某厂商语义确为限流，宿主在 `Llm` 装饰器里可改判 `Transient`） |
+| 403 | 无权限或被禁用 | `NeedsUser` |
+| 404 | 模型名或端点不存在 | `NeedsUser` |
+| 413 | 请求体过大 | `NeedsUser`（要缩上下文） |
+| 422 | 语义校验失败 | `NeedsUser` |
+| 其它 4xx | 未知客户端错误 | `NeedsUser` |
+
+**为什么不按区间一刀切。** 5xx 光看 code 分不出"网关抖一下"和"模型配置错了"——先按 `Transient` 重发两次，都失败就转 `Fatal`：抖动能吸收，配置错也只是多花两次请求，比一律不重试省用户一次手动操作。反过来 4xx 里也有该重试的（408、425），所以判据是语义，不是数字段。
+
+**为什么 `NeedsUser` 不走「问人」通道。** 问人通道绑的是一次工具调用的 `tool_call_id`，LLM 调用失败时没有这个 id，硬塞会让 `normalize_tool_pairs` 补出一个不存在的工具结果。交给 `Failure` 更干净：宿主本来就有"重试 / 放弃"两个按钮，和二值回答的语义天然对得上。
+
+**两个重试层次要分清。** 内核做的是"这一步再发一次"：同一事务内，已提交部分不动，只重发失败的那次请求——它是循环编排的固有内容，不算外部机制。宿主做的是"整个事务再做一次"：上一个事务已宣告不提交，从干净起点重来。两者不冲突，也不能互相替代。
+
+**内核不 `sleep`。** `sleep` 是多余的：它阻塞主进程，而"等一会儿"的语义本就该由 `bash` 的 `timeout` 或宿主调度表达。所以内核的瞬时重发是**立即执行**——没有等待、没有退避曲线。要指数退避的宿主在 `Llm` 装饰器里做，那里有 tokio，可以真的等。
+
+**落点。** 内联在 `let stream = llm.stream(&cx, req).await` 外层包一个有限循环，其余流程一行不改；分类函数只读 `LlmError`，不依赖状态码之外的任何信息。`RetryClass` 只有三个变体，放在 `agent.rs` 内部、不导出——它是内核的私有判断，宿主看到的是 `Failure` 或 `Outcome`，不是这张表。
+
+### 3.5 行为细则
+
+- **消息序列**：`system?` + 起点历史 + 本次新产生的消息。起点历史由 `Session` 给：`Agent::ask(q)` 在会话历史之后追加 `user(q)`；`.history(msgs)` / `.resume(msgs)` 直接指定起点，必须与会话内容前缀一致（§2.5），`resume` 不追加新问题。`images` 并入末尾 user 消息的 content；末尾不是 user（`resume` 且历史以 assistant/tool 结尾）时另起一条 user 消息承载，NEVER 挂到 assistant/tool 上——那会把图片归给错误的一方。
+- **工具图片通道**：`ToolResult` 的 `text` 进 `role=tool` 消息，`ToolExecEnd.result` 只放文本；`images` 暂存到整轮工具调用结束后，追加一条 `Message::images(parts)`（`role=User`）并发 `MessageAppended`。同轮后续工具要求人回答或取消导致提前退出时，返回快照前先 flush 已暂存图片；否则 `read` 的文本已告知模型「图在紧随其后的消息里」而实际没有，且 `MessageAppended` 流与快照不一致。`normalize_tool_pairs` 重排后顺序为 `assistant(tool_calls) → tool… → user(images)`，不拆散配对。`images` 不进 `ToolExecEnd`。
+- **结果兜底**：`ToolResult.text` 超过 `TOOL_RESULT_MAX_CHARS`（25000 字符）时保留头尾、中间插 `…已截断 N 字符；请缩小范围后重试…`（按字符边界切，不切断 UTF-8；`images` 不动）；内核与工具共用 `truncate_middle`——未超限时直接返回原串（move，不复制），只有真需要截断才分配新串。`exec.execute` 外包 `futures::FutureExt::catch_unwind(AssertUnwindSafe(fut))`，panic 转 Guided Err 文本回传模型，run 不中断；panic 后的 future 丢弃不复用。工具侧 `Bash` 的 256 KiB 流式上限是内存护栏，内核硬上限在其后生效。
+- **只读并发**：按调用顺序把连续的 `supports_parallel=true` 调用合成一批，用 `futures::future::join_all` 并发执行；遇到 `false` 调用即屏障，等前面批次完成、串行执行、再继续。批次内并发、结果与 `ToolExecEnd` 事件按原始 `call_id` 顺序回填，保证历史与事件流确定性。只读工具不会要求人回答，所以「停下来的那一轮，后面的调用不再执行」语义不变；写类工具串行，不会两个写操作交错。
+- **流式归一化**：`round()` 消费 `LlmStream`，把 `Chunk::Content` / `Thinking` / `ToolCall` 同时累积进消息并发出 `ContentDelta` / `ThinkingDelta` / `ToolUseDelta`；流结束后发一次 `ThinkingDone`。`Chunk::Done` 只出现一次，携带 `finish_reason` 与 `usage`。
+- **工具调用参数**：`arguments` 保持模型输出的原始 JSON 文本（不重排键序，保证上下文前缀稳定）；执行前解析为 `Value`，解析失败不调用工具，直接回传 `工具执行失败: 参数解析失败: <err>`。
+- **tool 配对规范化**：每次请求前对副本重排一次——每个 assistant 的 `tool_call` 后紧跟同 id 的 `role=tool` 结果，缺结果的补 `工具调用未执行: 会话在结果返回前中断`，无出处的 `tool` 消息丢弃。DeepSeek 一类严格端点对配对是硬校验，少一条或错位即整轮 400、会话作废；而错位是内核自己会造的（在第 k 个工具处提前返回、工具循环中途取消、钩子在工具执行前 `Append`）。只作用于请求副本，不改内核 `messages` 与 `message_appended` 流。线格式上 user/tool/system 即使 content 为空也 MUST 发出空字符串的 content 字段——省略整个字段会被严格端点当必填缺失处理；只有带 `tool_calls` 的 assistant 允许省略 content。
+- **工具数量上界**：单轮工具调用数上限 64（`MAX_TOOL_CALLS_PER_TURN`）。`ToolCallDelta.index` 来自模型输出、属于不可信输入，越界 MUST 以 `Error::Llm(LlmError::Protocol)` 终止本轮，不按 index 扩容、不静默丢弃。
+- **快照**：`Arc<[Message]>` 不可变；`Vec<Message>` 转 `Arc<[Message]>` 是一次分配 + 结构体搬移，载荷是 `Arc<str>`，字节不复制。发出后内核继续追加不影响快照。上下文只在终局转换一次 `Arc`（两态 Answer / Stopped），`Complete` 与 `Outcome` 共用同一份。
+- **失败也带上下文**：`run()` 的 Err 分支返回 `Failure`，携带 `Error` 与中断时的 `Arc<[Message]>` 快照；配置阶段失败（未注入 `Llm`、`acquire` 冲突、历史构建失败）给空上下文。`Failure` 与收尾的 `Complete` 事件共用同一份 `Arc`。失败轮**不提交**（§3.3）。
+- **子进程等待（`Bash`）**：NEVER 用 `Child::wait()`——它的完成依赖运行时把子进程退出通知投递到当前 runtime；实测（数据与跑法见 `tests/wait_probe.rs`）在 8 个 runtime 并发、乃至单 runtime 串行时，`wait()` 都不被主动唤醒，耗时精确吃满外层超时值，只有 `try_wait` 轮询能稳定拿到退出状态。读取侧同理：孙进程可能长期持有管道写端，EOF 永不到来，因此以「退出标志 + 300ms 宽限期」收尾，读取本身用 50ms 短超时轮询，保证即使没有数据也能周期性检查。两项合起来，命令的总耗时只由命令本身决定，不再被外部事件投递时机绑架。
+- **事件按需构造**：所有事件经 `emit_with` 发出——没有 `on_event` 观察者时闭包根本不执行，事件与其中的 payload 都不构造，热路径不为无人订阅的事件付费。
+- **历史只追加**：内核只 `push` 消息，从不删改已有消息；`Outcome::messages` 是本次运行结果的唯一权威，跨轮次的完整历史以 `Session` 为准。
+- **取消**：`Cancel` 令牌在每个迭代边界、每个工具调用前检查；在 `llm.stream()`、工具执行、超时等待处与 `cancelled()` 做 `select`；`Bash` 启动前也检查取消。取消路径以 `Error::Cancelled` 收尾并触发 Abort 钩子（`AbortReason::Error`）。
+- **错误文本**：模型可见文案是冻结契约（`工具执行失败: …`、`达到最大思考轮数，仍未得到最终答案` 等）；`Bash` 非零退出首行 `命令退出码 <code>`，其后完整输出，再接原因与下一步（走 `tools::error` 模板，`AGENTS.md` §3 同步）。
+
+### 3.6 事件序列基线
+
+以下序列是内核的规范性顺序（golden 测试逐项断言）：
+
+```text
+token_usage(0) → message_appended(assistant)
+→ stop(tool_loop) → tool_exec_start → tool_exec_end → message_appended(tool)
+→ loop_end(0) → token_usage(1) → message_appended(assistant)
+→ final_answer → complete → stop(finished)
+```
+
+起始上下文**不发任何事件**（`system?` + 历史 + 首问都由宿主与 `Session` 掌握）。工具图片通道追加的 user 图片消息在整轮工具结束后发一条 `message_appended`（紧随最后一条 `message_appended(tool)` 之后）；停下来问人或取消导致提前退出时，先 flush 该消息再返回。
+
+流式尾部：
+
+```text
+thinking_delta* → content_delta* → thinking_done → token_usage(0)
+→ message_appended(assistant) → final_answer → complete → stop(finished)
+```
+
+要问人：
+
+```text
+tool_exec_start → needs_input → complete → stop(needs_input)
+```
+
+问人前不发 `message_appended`：工具还没产出结果，那条 `role=tool` 消息由宿主补上答复后续跑时补入。
+
+钩子中止 / 出错 / 轮数耗尽：
+
+```text
+complete → (Abort 钩子 LIFO) → stop(hook_abort | error | max_iterations)
+```
+
+## 四、模型层：一套 messages 怎么变成一次回答
+
+这一层负责：把 `Vec<Message>` 编码成 OpenAI 兼容的 HTTP 请求、把 SSE 字节流解码成分片、把分片累积回一条 assistant 消息。它是唯一碰网络的地方，也是唯一与具体厂商格式打交道的地方。
+
+对外只有一个 trait（`Llm`），一个请求结构（`ChatRequest`），一个产出流（`LlmStream`）。换模型端点的全部工作就是实现这一个 trait。
+
+### 4.1 消息结构与接口
+
+**`Message` 是全局唯一的数据结构**，请求、流式累积、事件、落盘、JS 边界都用它：
+
+```rust
 pub struct Message {
     pub role: Role,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub content: Vec<Part>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<String>,          // reasoning_content
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tool_calls: Vec<ToolCall>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Vec<Part>,              // 空则省略序列化
+    pub reasoning: Option<Arc<str>>,     // reasoning_content
+    pub tool_calls: Vec<ToolCall>,       // 空则省略
     pub tool_call_id: Option<String>,
 }
+
 impl Message {
     pub fn system(text: impl Into<String>) -> Self;
     pub fn user(text: impl Into<String>) -> Self;
+    pub fn images(parts: Vec<Part>) -> Self;   // role=User、content=parts（工具图片通道用）
     pub fn tool(call_id: &str, text: impl Into<String>) -> Self;
-    pub fn text(&self) -> String;           // 拼接全部 Text 段
+    pub fn text(&self) -> String;              // 拼接全部 Text 段
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
 pub enum Role { System, Developer, User, Assistant, Tool }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Part {
-    Text { text: String },
-    /// data 为 base64；用 `Arc<str>` 让每轮上下文复制只搬指针（图片是唯一兆级字段）
-    Image { mime: String, data: Arc<str> },
+    Text { text: Arc<str> },
+    Image { mime: Arc<str>, data: Arc<str> },   // data 为 base64
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
-    pub arguments: String,                  // 原始 JSON 文本，按模型输出原样保留
+    pub arguments: Arc<str>,                    // 原始 JSON 文本，按模型输出原样保留
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolCallDelta {
     pub index: usize,
-    #[serde(skip_serializing_if = "Option::is_none")] pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")] pub arguments: Option<String>,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolSpec { pub name: String, pub description: String, pub parameters: Value }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Usage { pub prompt_tokens: u32, pub completion_tokens: u32, pub total_tokens: u32 }
+```
 
-// ── 事件与停止原因 ────────────────────────────────────
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum Event {
-    ThinkingDelta(String),
-    ContentDelta(String),
-    ToolUseDelta(ToolCallDelta),
-    ThinkingDone,
-    TokenUsage { iteration: usize, usage: Option<Usage>, duration: Duration },
-    LoopEnd { iteration: usize },
-    ToolExecStart { name: String, call_id: String, args: Value },
-    ToolExecEnd { name: String, call_id: String, duration: Duration,
-                  success: bool, result: String, error: Option<String> },
-    MessageAppended(Message),
-    MessagesSnapshot(Arc<[Message]>),
-    Suspend(ExternalInputRequest),
-    FinalAnswer(String),
-    Stop(StopReason),
-    Complete(Arc<[Message]>),
-}
+**一条规则：会变大的文本一律 `Arc<str>`。** 内核每轮都要把整份历史交给模型（`ChatRequest.messages`），终局还要转一次 `Arc<[Message]>` 快照。若文本是 `String`，每次复制都要重新分配并 memcpy 全部字节——而单条工具结果上限 25000 字符，十轮三十条就是近百 KB 的重复搬运。改成 `Arc<str>` 后 `Message::clone` 退化为"搬结构体 + 引用计数"，字节一次都不动。
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum StopReason { Finished, ToolLoop, MaxIterations, Error, Suspended }
+代价只有两处：构造时 `Arc::from`（与 `String` 的分配等价）、serde 需开 `rc` feature。规则覆盖 `Part::Text`、`Part::Image.mime`、`ToolCall::arguments`、`Message::reasoning`——这些字段都可能很大，也都会被反复复制。**`ToolCallDelta` 例外**：它是流式增量，生命周期只到一次累积结束，合入 `ToolCall` 时才转 `Arc<str>`。
 
-// ── 结果与错误 ────────────────────────────────────────
-#[derive(Clone, Debug)]
-pub enum Outcome {
-    Answer { text: String, messages: Arc<[Message]>, usage: Usage, run_id: RunId },
-    Suspended { request: ExternalInputRequest, messages: Arc<[Message]>, usage: Usage, run_id: RunId },
-    Aborted { reason: String, messages: Arc<[Message]>, usage: Usage, run_id: RunId },
-}
-impl Outcome {
-    pub fn answer(&self) -> Option<&str>;
-    pub fn messages(&self) -> &Arc<[Message]>;
-    pub fn usage(&self) -> Usage;
-    pub fn run_id(&self) -> &RunId;
-    pub fn stop(&self) -> StopReason;                 // Aborted → Finished（对齐 goagent）
-    pub fn suspended(&self) -> Option<&ExternalInputRequest>;
-}
+**模型接口**：
 
-#[derive(Debug)]
-pub enum Error {
-    MaxIterations,
-    Cancelled,
-    HookFailed(String),
-    Llm(LlmError),
-    Config(String),                 // 图片读取失败、非法配置
-    State(String),                  // Registry ID 冲突 / 终态复用
-}
-
-/// 运行失败：错误本身 + 中断那一刻的上下文快照。
-/// `run()` / `exec_loop()` 的 Err 分支返回它，宿主据此落盘半截会话。
-#[derive(Debug)]
-pub struct Failure {
-    error: Error,
-    messages: Arc<[Message]>,
-}
-impl Failure {
-    pub fn new(error: Error, messages: Arc<[Message]>) -> Self;
-    pub fn error(&self) -> &Error;
-    pub fn messages(&self) -> &[Message];
-    pub fn into_parts(self) -> (Error, Arc<[Message]>);
-}
-impl fmt::Display for Failure;
-impl std::error::Error for Failure;      // source 指向内部 Error
-impl From<Failure> for Error;            // `?` 在 Result<_, Error> 里继续可用
-
-#[derive(Debug)]
-pub enum LlmError {
-    Http { status: u16, body: String },
-    Transport(String),
-    Protocol(String),               // SSE/JSON 解析失败、流内 error 帧
-    Timeout,
-}
-
-pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
-
-// ── 工具 ──────────────────────────────────────────────
-#[async_trait]
-pub trait Tool: Send + Sync {
-    fn name(&self) -> &str;
-    fn description(&self) -> &str;
-    fn parameters(&self) -> Value;
-    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError>;
-}
-
-#[derive(Debug)]
-pub enum ToolOutcome { Done(String), Suspend(ExternalInputRequest) }
-
-#[async_trait]
-pub trait ToolExecutor: Send + Sync {
-    async fn execute(&self, cx: &RunCx, name: &str, args: Value) -> Result<ToolOutcome, BoxError>;
-    fn tools(&self) -> Vec<ToolSpec> { Vec::new() }
-}
-
-// ── 钩子 ──────────────────────────────────────────────
-#[async_trait]
-pub trait LoopHook: Send + Sync {
-    fn priority(&self) -> i32 { 0 }
-    async fn before_llm(&self, cx: &RunCx, input: &BeforeLlm<'_>) -> HookResult { HookResult::Continue }
-    async fn after_llm(&self, cx: &RunCx, input: &AfterLlm<'_>) -> HookResult { HookResult::Continue }
-    async fn abort(&self, cx: &RunCx, reason: AbortReason) {}
-}
-
-pub struct BeforeLlm<'a> { pub iteration: usize, pub messages: &'a [Message], pub tools: &'a [ToolSpec] }
-pub struct AfterLlm<'a> { pub iteration: usize, pub content: &'a str, pub reasoning: &'a str,
-                          pub finish_reason: &'a str, pub tool_calls: &'a [ToolCall] }
-
-pub enum HookResult { Continue, Append(Vec<Message>), Abort(String), Fail(BoxError) }
-pub enum AbortReason { Error(String), HookAbort(String), MaxIterations }
-
-// ── 挂起 ──────────────────────────────────────────────
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExternalInputRequest {
-    pub tool_name: String,
-    pub tool_call_id: String,
-    pub arguments: Value,
-    pub kind: String,               // "permission" | "ask_user"
-    pub details: Value,
-}
-impl ExternalInputRequest {
-    pub fn permission(tool: &str, args: Value, details: Value) -> Self;
-    pub fn ask_user(tool: &str, args: Value, details: Value) -> Self;
-}
-
-// ── 运行时上下文与控制平面 ────────────────────────────
-pub struct RunCx { /* cancel, values, run_id, task_id */ }
-impl RunCx {
-    pub fn is_cancelled(&self) -> bool;
-    pub async fn cancelled(&self);
-    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T>;
-    pub fn run_id(&self) -> &RunId;
-    pub fn task_id(&self) -> &TaskId;
-}
-
-#[derive(Clone)]
-pub struct Cancel { /* Arc<AtomicBool + 等待者表（序号, Waker）> */ }
-impl Cancel {
-    pub fn new() -> Self;
-    pub fn cancel(&self);
-    pub fn is_cancelled(&self) -> bool;
-    pub async fn cancelled(&self);
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Status { Pending, Running, Completed, Failed, Cancelled }
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RunId(String);
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TaskId(String);
-pub fn new_run_id() -> RunId;               // "rt-" + 16 位十六进制（getrandom）
-
-#[derive(Clone)]
-pub struct Registry { /* Arc<...> */ }
-impl Registry {
-    pub fn new() -> Self;
-    pub fn register(&self, id: impl AsRef<str>) -> Result<RunHandle, Error>;
-    pub fn get(&self, id: &str) -> Option<RunHandle>;
-    pub fn by_task(&self, task_id: &str) -> Option<RunHandle>;
-    pub fn list(&self) -> Vec<RunHandle>;
-    pub fn fail(&self, id: &str, reason: &str);
-    pub fn complete(&self, id: &str, result: &str);
-    pub fn unregister(&self, id: &str);
-}
-
-pub struct RunHandle { /* Arc<entry> */ }
-impl RunHandle {
-    pub fn id(&self) -> &str;
-    pub fn task_id(&self) -> &str;
-    pub fn status(&self) -> Status;
-    pub fn started_at(&self) -> Option<SystemTime>;
-    pub fn ended_at(&self) -> Option<SystemTime>;
-    pub fn done(&self) -> impl Future<Output = ()> + '_;   // 可多次 await；drop 时摘除自己的 waker
-    pub fn reason(&self) -> Option<&str>;
-    pub fn result(&self) -> Option<&str>;
-    pub fn cancel(&self);
-}
-
-// ── 模型接口 ──────────────────────────────────────────
+```rust
 #[async_trait]
 pub trait Llm: Send + Sync {
     async fn stream(&self, cx: &RunCx, req: ChatRequest) -> Result<LlmStream, LlmError>;
 }
+
 pub type LlmStream = Pin<Box<dyn Stream<Item = Result<Chunk, LlmError>> + Send>>;
 
 pub struct ChatRequest {
@@ -681,177 +839,13 @@ pub enum Chunk {
     ToolCall(ToolCallDelta),
     Done { finish_reason: String, usage: Option<Usage> },   // 流尾归一化后恰好一次
 }
-
-// ── 子代理 ────────────────────────────────────────────
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SubAgentRequest {
-    pub agent_name: String,
-    pub task: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SubAgentReceipt {
-    pub accepted: bool,
-    pub task_id: String,
-    pub session_id: String,
-    pub title: String,
-    pub reason: String,
-}
-
-#[async_trait]
-pub trait SubAgentDispatcher: Send + Sync {
-    async fn submit(&self, cx: &RunCx, req: SubAgentRequest) -> Result<SubAgentReceipt, BoxError>;
-}
-
-impl SubAgentReceipt {
-    pub fn accepted(task_id: &str, session_id: &str, title: &str) -> Self;
-    pub fn rejected(reason: &str) -> Self;
-}
-
-pub const SUBAGENT_TOOL_NAME: &str = "subagent";
-pub struct SubAgent { /* Arc<dyn SubAgentDispatcher> */ }
-impl SubAgent {
-    pub fn new(dispatcher: impl SubAgentDispatcher + 'static) -> Self;   // impl Tool
-}
 ```
 
-## 五、内核循环
+**只有流式一条路径。** 没有非流式的 `complete()`——`run()` 返回终局只是把流消费完再返回，调用体验不变，却少了一套需要同步维护的第二实现。
 
-### 5.1 流程（与 goagent 的 `execLoop` 同构）
+**扩展方式**：实现 `Llm` 即换端点。要加退避、要加缓存、要加日志、要在 402 语义上改判，都写一个包装 `Llm` 的装饰器，内核不知道也不需要知道。这也正是「退避等待归宿主」的落点——宿主装饰器里有 tokio，可以真的 `sleep`。
 
-```text
-run(self) -> Result<Outcome, Failure>:
-  cx = RunCx { cancel, values, run_id, task_id }
-  llm  = 注入的 Llm，或按配置构建 OpenAi（from_env + builder 覆盖）
-  exec = 注入的 ToolExecutor，或 Toolbox(收集到的 .tool())
-  hooks = 按 priority 稳定升序
-  messages = build_messages().await  // system? + history + 首问；images 并入末尾 user 消息（native 下阻塞读取走 spawn_blocking）
-  for m in messages: emit MessageAppended(m)   // 起始上下文逐条广播，宿主可据此零重放重建会话
-  // 下文 append(m) 是唯一写入口：先 emit MessageAppended(m)，再 messages.push(m)
-  tools = exec.tools()
-  usage = Usage::default()
-
-  for i in 0..max_iterations:
-      if cx.is_cancelled(): loop_err = Cancelled; break
-      // BeforeLLM（顺序执行）
-      for h in hooks:
-          match h.before_llm(cx, BeforeLlm{i, &messages, &tools}):
-              Continue  => {}
-              Append(ms) => for m in ms: append(m)     // 逐条广播后再入 messages，后续钩子与本轮请求立即可见
-              Abort(r)  => { last_abort = Some(r); break outer }
-              Fail(e)   => { loop_err = HookFailed(e); break outer }
-      // 一轮模型调用（内部消费 LlmStream）
-      t0 = Instant::now()
-      (msg, finish_reason, round_usage) = round(cx, llm, &messages, &tools)
-      emit TokenUsage { iteration: i, usage: round_usage, duration: t0.elapsed() }
-      usage += round_usage
-      append(msg.clone())
-      // AfterLLM（顺序执行，语义同 BeforeLLM）
-      for h in hooks: h.after_llm(cx, AfterLlm{...})
-      // 无工具调用 → 终局
-      if msg.tool_calls.is_empty():
-          emit FinalAnswer(msg.text())
-          emit Complete(messages)
-          emit Stop(Finished)
-          return Ok(Outcome::Answer { ... })
-      if cx.is_cancelled(): loop_err = Cancelled; break outer
-      emit Stop(ToolLoop)
-      // 工具串行执行（每个工具前检查取消，执行中与 cx.cancelled() 做 select）
-      for call in msg.tool_calls:
-          if cx.is_cancelled(): loop_err = Cancelled; break outer
-          emit ToolExecStart { name: call.name, call_id: call.id, args: parsed_or_null }
-          args = match parse_args(call.arguments):          // 空串 → {}；非法 JSON → 不调用工具
-              Ok(v)  => v
-              Err(e) => {
-                  text = format!("工具执行失败: 参数解析失败: {e}")
-                  emit ToolExecEnd { success: false, result: "", error: Some(e.to_string()), ... }
-                  append(Message::tool(call.id, text))
-                  continue
-              }
-          match exec.execute(cx, &call.name, args):
-              Ok(Done(text)) => {
-                  emit ToolExecEnd { success: true, result: text, error: None, ... }
-                  append(Message::tool(call.id, text))
-              }
-              Ok(Suspend(mut req)) => {
-                  req.tool_call_id = call.id
-                  emit MessagesSnapshot(messages)
-                  emit Suspend(req)
-                  emit Complete(messages)
-                  emit Stop(Suspended)
-                  return Ok(Outcome::Suspended { request: req, ... })   // 不发 ToolExecEnd
-              }
-              Err(e) => {
-                  text = format!("工具执行失败: {e}")
-                  emit ToolExecEnd { success: false, result: "", error: Some(e.to_string()), ... }
-                  append(Message::tool(call.id, text))
-              }
-      emit LoopEnd { iteration: i }
-      emit MessagesSnapshot(messages)
-
-  // 收尾（循环耗尽 / 被中止）
-  emit Complete(messages)
-  match:
-      loop_err => { for h in hooks.rev(): h.abort(cx, AbortReason::Error(..)); emit Stop(Error); return Err }
-      last_abort => { for h in hooks.rev(): h.abort(cx, AbortReason::HookAbort(..)); emit Stop(Finished); return Ok(Outcome::Aborted{..}) }
-      _ => { for h in hooks.rev(): h.abort(cx, AbortReason::MaxIterations); emit Stop(MaxIterations); return Err(MaxIterations) }
-```
-
-### 5.2 行为细则
-
-- **消息序列**：`system?` + `history`（含挂起恢复时补入的 `role=tool`）。`Agent::ask(q)` 的历史初始为 `[user(q)]`；`.history(msgs)` 前插；`.resume(msgs)` 直接以 `msgs` 为历史、不追加新问题。`images` 并入末尾 user 消息的 content；末尾不是 user（`resume` 且历史以 assistant/tool 结尾）时另起一条 user 消息承载，NEVER 挂到 assistant/tool 上——那会把图片归给错误的一方。
-- **流式归一化**：`round()` 消费 `LlmStream`，把 `Chunk::Content` / `Thinking` / `ToolCall` 同时累积进消息并发出 `ContentDelta` / `ThinkingDelta` / `ToolUseDelta`；流结束后发一次 `ThinkingDone`。`Chunk::Done` 只出现一次，携带 `finish_reason` 与 `usage`。
-- **工具调用参数**：`arguments` 保持模型输出的原始 JSON 文本（不重排键序，保证上下文前缀稳定）；执行前解析为 `Value`，解析失败不调用工具，直接回传 `工具执行失败: 参数解析失败: <err>`。
-- **tool 配对规范化**：每次请求前对副本重排一次——每个 assistant 的 `tool_call` 后紧跟同 id 的 `role=tool` 结果，缺结果的补 `工具调用未执行: 会话在结果返回前中断`，无出处的 `tool` 消息丢弃。DeepSeek 一类严格端点对配对是硬校验，少一条或错位即整轮 400、会话作废；而错位是内核自己会造的（挂起在第 k 个工具提前返回、工具循环中途取消、钩子在工具执行前 `Append`）。只作用于请求副本，不改内核 `messages` 与 `message_appended` 流。线格式上 user/tool/system 即使 content 为空也 MUST 发出空字符串的 content 字段——省略整个字段会被严格端点当必填缺失处理；只有带 `tool_calls` 的 assistant 允许省略 content。
-- **工具数量上界**：单轮工具调用数上限 64（`MAX_TOOL_CALLS_PER_TURN`）。`ToolCallDelta.index` 来自模型输出、属于不可信输入，越界 MUST 以 `Error::Llm(LlmError::Protocol)` 终止本轮，不按 index 扩容、不静默丢弃。
-- **快照**：`Arc<[Message]>` 不可变、零拷贝（`Vec<Message>` 转 `Arc<[Message]>` 时一次分配）。发出后内核继续追加不影响快照。终局三态（Answer / Suspended / Aborted）各自的上下文只转换一次 `Arc`，`Complete` 与 `Outcome` 共用同一份。
-- **失败也带上下文**：`run()` 的 Err 分支返回 `Failure`，携带 `Error` 与中断时的 `Arc<[Message]>` 快照；配置阶段失败（未注入 `Llm`、`acquire` 冲突、历史构建失败）给空上下文。`Failure` 与收尾的 `Complete` 事件共用同一份 `Arc`，宿主一次落盘即可。
-- **子进程等待（`tools::Bash`）**：NEVER 用 `Child::wait()`——它的完成依赖运行时把子进程退出通知投递到当前 runtime；实测（数据与跑法见 `tests/wait_probe.rs`）在 8 个 runtime 并发、乃至单 runtime 串行时，`wait()` 都不被主动唤醒，耗时精确吃满外层超时值，只有 `try_wait` 轮询能稳定拿到退出状态。读取侧同理：孙进程可能长期持有管道写端，EOF 永不到来，因此以「退出标志 + 300ms 宽限期」收尾，读取本身用 50ms 短超时轮询，保证即使没有数据也能周期性检查。两项合起来，命令的总耗时只由命令本身决定，不再被外部事件投递时机绑架。
-- **事件按需构造**：所有事件经 `emit_with` 发出——没有 `on_event` 观察者时闭包根本不执行，事件与其中的 payload 都不构造，热路径不为无人订阅的事件付费。
-- **持久化**：`MessageAppended` 是唯一为 append-only 落盘设计的通路，每条消息一次、O(1)；`MessagesSnapshot` 每轮重发全量快照（`Vec` 深拷贝），只适合调试与全量消费者。宿主重放 `MessageAppended` 得到的序列与 `Outcome::messages()` 逐条相等。
-- **历史只追加**：内核只 `push` 消息，从不删改已有消息；`Outcome::messages` 与 `MessagesSnapshot` 是宿主下一轮 `history`/`resume` 的唯一来源。
-- **取消**：`Cancel` 令牌在每个迭代边界、每个工具调用前检查；在 `llm.stream()`、工具执行、超时等待处与 `cancelled()` 做 `select`；`Bash` 启动前也检查取消。取消路径以 `Error::Cancelled` 收尾并触发 Abort 钩子（`AbortReason::Error`）。
-- **错误文本**：模型可见文案与 goagent 逐字一致（`工具执行失败: …`、`达到最大思考轮数，仍未得到最终答案` 等）。
-
-### 5.3 事件序列基线
-
-以下序列是内核的规范性顺序（golden 测试逐项断言），其中非流式 trace 对齐 goagent README 实测记录，Rust 版在其之前多出增量事件，其余顺序一致：
-
-```text
-message_appended*(起始上下文) → token_usage(0) → message_appended(assistant)
-→ stop(tool_loop) → tool_exec_start → tool_exec_end → message_appended(tool)
-→ loop_end(0) → messages_snapshot → token_usage(1) → message_appended(assistant)
-→ final_answer → complete → stop(finished)
-```
-
-`message_appended*` 表示起始上下文的每条消息各一次（`system?` + 历史 + 首问）。
-
-流式尾部：
-
-```text
-message_appended(首问) → thinking_delta* → content_delta* → thinking_done → token_usage(1)
-→ message_appended(assistant) → final_answer → complete → stop(finished)
-```
-
-挂起：
-
-```text
-tool_exec_start → messages_snapshot → suspend → complete → stop(suspended)
-```
-
-挂起前不发 `message_appended`：挂起工具尚未产出结果，其 `role=tool` 消息由宿主的恢复调用补入。
-
-钩子中止 / 出错 / 轮数耗尽：
-
-```text
-complete → (Abort 钩子 LIFO) → stop(finished | error | max_iterations)
-```
-
-## 六、协议层：OpenAI 兼容 SSE
-
-### 6.1 请求
+### 4.2 线格式
 
 `POST {base_url}/chat/completions`，头：`Authorization: Bearer {api_key}`、`Content-Type: application/json`、`Accept: text/event-stream`。
 
@@ -868,15 +862,15 @@ complete → (Abort 钩子 LIFO) → stop(finished | error | max_iterations)
 ```
 
 - `tools` 为空时不发该字段；`thinking=false` 时不发 `enable_thinking`。
-- `messages` 的线格式映射（与 gochat 的 `MessagesToWire` 一致）：
+- `messages` 的线格式映射：
   - `content` 仅一个 `Part::Text` → 发字符串；含图片 → 发数组 `[{"type":"text","text":...}, {"type":"image_url","image_url":{"url":"data:{mime};base64,{data}"}}]`；空 → 省略。
   - `tool_calls` → `[{"id":..., "type":"function", "function":{"name":..., "arguments":...}}]`（`arguments` 原样字符串）。
-  - `tool_call_id` 原样；`reasoning` 非空 → 发 `reasoning_content`（DeepSeek/Qwen 多轮回传要求；与 gochat 一致）。`.echo_reasoning(false)` 时不发该字段（严格 OpenAI 端点会对未知消息字段返回 400）。
-- `enable_thinking` 默认 `true`（对齐 goagent 流式默认开启思考）；目标端点不接受该字段时用 `.thinking(false)` 关闭。
+  - `tool_call_id` 原样；`reasoning` 非空 → 发 `reasoning_content`（DeepSeek/Qwen 多轮回传要求）。`.echo_reasoning(false)` 时不发该字段（严格 OpenAI 端点会对未知消息字段返回 400）。
+- `enable_thinking` 默认 `true`；目标端点不接受该字段时用 `.thinking(false)` 关闭。
 
-### 6.2 SSE 解码器（纯同步、可单测）
+### 4.3 SSE 解码
 
-独立模块 `llm::sse`，不依赖 IO 与运行时：`push(&[u8]) -> Vec<SseEvent>`、`finish()`。规则：
+独立模块 `llm::sse`，**纯同步、不依赖 IO 与运行时**，因此可以完全单测：`push(&[u8]) -> Vec<SseEvent>`、`finish()`。规则：
 
 - 按 `\n` 分行，去行尾 `\r`；空行分发一个事件。
 - 以 `:` 开头的行是注释，忽略；`data:` 去一个前导空格后收集；同一事件多行 `data:` 用 `\n` 连接；`event:`/`id:`/`retry:` 忽略（OpenAI 只用 `data:`）。
@@ -884,17 +878,19 @@ complete → (Abort 钩子 LIFO) → stop(finished | error | max_iterations)
 - `data: [DONE]` 由 `OpenAi` 客户端识别为流结束。
 - 单行缓冲上限 1 MiB（`MAX_BUFFER`）：超限以 `LlmError::Protocol` 中止解码并置流为已结束，避免畸形端点把无界行读进内存；`push` / `finish` 因此返回 `Result`。
 
-### 6.3 分片累积规则（与 gochat 一致）
+### 4.4 分片累积
 
 - `choices[i].delta.content` 追加到 content；`delta.reasoning_content` 追加到 reasoning；`delta.refusal` 视为 content（`content_filter` 场景）。
 - `choices[i].delta.tool_calls[]`：按 `index` 合并；`id` / `name` 非空时覆盖（不追加）；`arguments` 追加。结束后按 `index` 升序产出 `Vec<ToolCall>`。
 - `finish_reason`：取第一个非空值，后续空值不覆盖（`include_usage` 的尾帧 `choices` 为空）。
 - `usage`：取最后一次非空（`choices: []` 的尾帧携带）。
 - `error` 帧（`{"error": {"message": ...}}`）→ `LlmError::Protocol`；HTTP 非 2xx → `LlmError::Http { status, body }`（body 边读边丢、上限 4 KiB，`ERROR_BODY_LIMIT`）。
-- 流在未收到 `finish_reason` 时 EOF：按正常结束处理（`finish_reason` 为空串），与 gochat 行为一致。
+- 流在未收到 `finish_reason` 时 EOF：按正常结束处理（`finish_reason` 为空串）。
 - 客户端把流归一化为 `Chunk`：`Content` / `Thinking` / `ToolCall` 逐个发出，结束时发一次 `Done { finish_reason, usage }`。
 
-### 6.4 内置客户端
+思考增量字段有厂商差异：Ollama 的 OpenAI 兼容端点放在 `delta.reasoning`，DeepSeek / vLLM 用 `delta.reasoning_content`；`WireDelta` 以 serde `alias` 同时接受两者。
+
+### 4.5 内置客户端
 
 ```rust
 pub struct OpenAi { /* base_url, api_key, model, timeout, thinking, echo_reasoning */ }
@@ -912,13 +908,9 @@ impl Llm for OpenAi { /* ... */ }
 
 `Agent` 的 `.model/.base_url/.api_key/.timeout/.thinking/.echo_reasoning` 与内置客户端共用同一份配置；显式 `.llm(...)` 时这些字段只用于 `ChatRequest` 的 `model`/`temperature`/`thinking`。
 
-## 七、传输层与 WASM
+### 4.6 传输层与 WASM
 
-### 7.1 目标与边界
-
-- 目标矩阵：native（macOS/Linux/Windows）+ `wasm32-unknown-unknown`（浏览器）。
-- 内核只依赖 `futures`、`std`、`serde`，**公开 API 不出现 tokio 类型**；native 传输内部可用 tokio/reqwest。
-- 传输层唯一职责：把 `ChatRequest` 编码为 HTTP 请求、返回字节流 + 状态码。SSE 解码与消息转换不依赖平台。
+传输层唯一职责：把 `ChatRequest` 编码为 HTTP 请求、返回字节流 + 状态码。SSE 解码与消息转换不依赖平台，所以能共用。
 
 ```rust
 // 内部 trait，不对外暴露
@@ -931,10 +923,10 @@ pub(crate) trait Transport: Send + Sync {
 pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, LlmError>> + Send>>;
 ```
 
-- native：`reqwest`（rustls、stream、json）；取消用 `tokio::select!` + 丢弃响应流；超时用 `reqwest::RequestBuilder::timeout`。
+- native：`reqwest`（rustls、stream、json）；取消用 `tokio::select!` + 丢弃响应流；超时用 `reqwest::RequestBuilder::timeout`。进程级 `OnceLock<reqwest::Client>` 共享连接池与 TLS 会话——它是不可变句柄，不构成"全局可变状态"。
 - wasm：`web-sys` 的 `fetch` + `Response::body().get_reader()`（`ReadableStreamDefaultReader`）读字节块；取消/超时用 `AbortController`（`fetch` 的 `signal`）；`wasm-bindgen-futures` 驱动。
 
-### 7.2 WASM 硬约束
+**WASM 硬约束**：
 
 | 约束 | 处理 |
 |---|---|
@@ -947,41 +939,505 @@ pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, LlmError>> 
 | CORS | 浏览器直连模型端点需端点允许跨域（或宿主走同源代理）；这是浏览器约束，文档注明 |
 | 二进制体积 | wasm 目标下 reqwest/tokio 不进依赖图；核心 + serde + futures 为体积主体 |
 
-### 7.3 依赖清单（保持最小）
+**依赖清单（保持最小）**：
 
-- 核心：`serde`、`serde_json`、`futures`、`async-trait`、`web-time`、`getrandom`
-- native：`reqwest`（`default-features = false`，`rustls-tls`、`json`、`stream`；进程级 `OnceLock` 共享连接池）、`tokio`（`io-util`、`macros`、`process`、`rt`、`sync`、`time`，供 Bash、图片读取与传输内部使用；`sync` 原先靠 reqwest 间接启用，关闭 `openai` 后必须显式声明）、`libc`（unix 进程组）
+- 核心：`serde`（开 `rc`，为 `Arc<str>` 序列化）、`serde_json`、`futures`、`async-trait`、`web-time`、`getrandom`
+- native：`reqwest`（`default-features = false`，`rustls-tls`、`json`、`stream`）、`tokio`（`io-util`、`macros`、`process`、`rt`、`sync`、`time`，供 Bash、图片读取与传输内部使用；`sync` 原先靠 reqwest 间接启用，关闭 `openai` 后必须显式声明）、`libc`（unix 进程组）
+- native 可选（`tools` feature）：`regex`（`grep`）、`globset`（`glob`）、`image`（`default-features = false`，features = `png` `jpeg` `gif` `bmp` `webp`）
 - wasm：`wasm-bindgen`、`wasm-bindgen-futures`、`js-sys`、`web-sys`（`Request`、`RequestInit`、`Response`、`ReadableStream`、`ReadableStreamDefaultReader`、`AbortController`、`AbortSignal`、`Headers`、`Window`）
 - dev：`tokio`（`rt-multi-thread`、`macros`、`time`、`io-util`、`net`）
 
-**feature 边界**：`default = ["openai", "control", "subagent"]`，三者互不隐含（`subagent = ["control"]`）。
+**feature 边界**：`default = ["openai", "control"]`，`tools` 默认关闭。
 
 | feature | 打开后多出 | 关闭后消失 |
 |---|---|---|
 | `openai` | `reqwest`、wasm 绑定、`OpenAi` 客户端 | 传输层与内置客户端；不注入 `Llm` 时 `run()` 返回 `Error::Config`，`rice` 二进制因 `required-features` 不构建 |
-| `control` | `Registry` / `RunHandle` / `Status` 状态机、`Agent::registry()` | 控制平面类型与方法整体消失（`RunId` / `TaskId` 仍保留，事件与 `Outcome` 照常带 id） |
-| `subagent` | `subagent` 模块与 `SubAgent` 工具 | 子代理协议 |
+| `control` | `Registry` / `RunHandle` / `Status` 状态机、`Agent::registry()` | 控制平面类型与方法整体消失（`RunId` 仍保留，事件与 `Outcome` 照常带 id） |
+| `tools`（默认关） | `tools::file` 六个文件工具（`ls`/`read`/`grep`/`glob`/`write`/`edit`）、`tools::task`（`task_write`/`task_list`）、`tools::ask_user`、`Toolkit` 与 `Preset`（`Minimal`/`Standard`/`Full`）；`tools::state/memory/limits/path`；native 侧启用 `regex`/`globset`/`image` 可选依赖 | 参考工具集整体；`tools::error` 与 `Bash` 能力补齐不随此 feature 变化（始终编译） |
 
-`tokio` 不属于任何 feature：Bash（`tokio::process`）与图片读取（`spawn_blocking`）依赖它，所以 native 侧始终存在。实测依赖规模（`cargo tree -e normal`）：默认 133 个 crate，`--no-default-features` 39 个，差额 94 个全部来自内置 HTTP 客户端。
-- 不使用：tokio 全量、hyper、anyhow、thiserror、tracing、uuid（run id 用 `getrandom` 8 字节转 16 位 hex，与 goagent 格式一致）
+`tokio` 不属于任何 feature：Bash（`tokio::process`）与图片读取（`spawn_blocking`）依赖它，所以 native 侧始终存在。实测依赖规模（`cargo tree -e normal`）：默认 133 个 crate，`--no-default-features` 39 个，差额 94 个全部来自内置 HTTP 客户端。不使用：tokio 全量、hyper、anyhow、thiserror、tracing、uuid（run id 用 `getrandom` 8 字节转 16 位 hex）。
 
-## 八、模块结构
+## 五、工具层：模型怎么动手
+
+这一层负责：告诉模型有哪些工具可用、按名字分发到具体实现、把结果（文本 / 图片 / 问人请求）整理成能回灌给模型的东西。
+
+对外两个 trait（`Tool` 单个工具、`ToolExecutor` 分发器）加一个默认实现（`Toolbox`）。内核只持有 `ToolExecutor` —— 所以"工具怎么找"这件事完全归宿主。
+
+### 5.1 接口
+
+```rust
+#[async_trait]
+pub trait Tool: Send + Sync {
+    fn name(&self) -> &str;
+    fn description(&self) -> &str;
+    fn parameters(&self) -> Value;                       // JSON Schema
+    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError>;
+    fn supports_parallel(&self) -> bool { false }        // 只读无副作用工具才声明 true
+}
+
+/// 工具的一次产出。`request` 非空 = 工具要求内核停下来问人（§5.3）。
+pub struct ToolResult {
+    pub text: String,
+    pub images: Vec<ImageData>,
+    pub request: Option<ExternalInputRequest>,
+}
+
+impl ToolResult {
+    pub fn text(t: impl Into<String>) -> Self;
+    pub fn needs_input(req: ExternalInputRequest) -> Self;
+}
+
+pub struct ImageData { pub mime: Arc<str>, pub data: Arc<str> }   // base64，与 Part::Image 同构
+
+#[async_trait]
+pub trait ToolExecutor: Send + Sync {
+    async fn execute(&self, cx: &RunCx, name: &str, args: Value) -> Result<ToolResult, BoxError>;
+    fn tools(&self) -> Vec<ToolSpec> { Vec::new() }
+    fn supports_parallel(&self, name: &str) -> bool { false }
+}
+```
+
+**为什么工具只有一种返回形态。** 三个出口（给模型看的结果、给模型看的图片、要问人的请求）都在 `ToolResult` 一个结构里，因为它们在语义上是同一件事的三种配料，而不是三种不同的操作。返回 `Result<ToolResult, BoxError>` 就够了——**不存在"要不要停"的第二个枚举**，因为"要不要停"不是工具的决定，是内核看到 `request` 之后的处理。
+
+**并发能力必须在执行器层暴露**：`ToolExecutor::supports_parallel(name)` 是内核唯一能问的入口，因为内核不持有具体工具，只持有执行器。
+
+**默认分发器**：
+
+```rust
+pub struct Toolbox { /* name -> Box<dyn Tool> */ }
+impl Toolbox {
+    pub fn register(&mut self, tool: impl Tool + 'static);
+    pub fn get(&self, name: &str) -> Option<&dyn Tool>;
+}
+impl ToolExecutor for Toolbox { /* ... */ }
+```
+
+工具按名称排序输出，保证 `tools()` 顺序稳定（前缀稳定，缓存与测试都受益）。
+
+### 5.2 一次工具调用的出入
+
+| 环节 | 规格 |
+|---|---|
+| 未注册工具 | 回传 `rice: 未注册工具 "x"`，模型自纠 |
+| 参数解析失败 | 内核解析 `arguments`，失败则不调用工具，直接回传 `工具执行失败: 参数解析失败: <err>`；空 `arguments` 视为 `{}` |
+| 工具报错 | 回传 `工具执行失败: <err>`，`success=false`，`error=Some(<err>)` |
+| 结果超限 | 超 `TOOL_RESULT_MAX_CHARS`（25000 字符）保留头尾、中间标注截断；按字符边界切，不切断 UTF-8（详见 §3.5） |
+| panic | `exec.execute` 外包 `catch_unwind`，panic 转错误文本回传模型，run 不中断 |
+| 图片 | `images` 不进 `ToolExecEnd`；整轮工具结束后追加一条 `role=user` 图片消息（§3.5） |
+| 问人 | `request` 非空则立即收尾，不发 `ToolExecEnd`（§5.3） |
+| 并发 | 连续 `supports_parallel=true` 合成一批并发，遇到 `false` 即屏障；结果按 `call_id` 顺序回填（§3.5） |
+
+**模型可见文案是冻结契约**：工具名、描述、参数 schema、错误文本都不许随手改，见 `AGENTS.md` §3。
+
+### 5.3 问人：`ToolResult.request`
+
+工具需要人给一个输入（授权、选择）时，**不是抛错、也不是把会话挂起来**——它把问题放进自己的结果里返回，内核看到就把这次运行正常收尾。
+
+```rust
+#[async_trait]
+impl Tool for GuardedBash {
+    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+        let cmd = args["command"].as_str().unwrap_or("");
+        if is_dangerous(cmd) {
+            return Ok(ToolResult::needs_input(ExternalInputRequest::new(
+                self.name(), args.clone(), json!({ "scope": "sandbox", "command": cmd }),
+            )));
+        }
+        Ok(ToolResult::text(run_shell(cmd).await?))
+    }
+}
+```
+
+**请求结构**：
+
+```rust
+pub struct ExternalInputRequest {
+    pub tool_name: String,
+    pub tool_call_id: String,     // 内核回填，工具可留空
+    pub arguments: Value,         // 原始调用参数
+    pub details: Value,           // 授权范围、问题列表等，宿主自定义
+}
+impl ExternalInputRequest {
+    pub fn new(tool: &str, args: Value, details: Value) -> Self;
+}
+```
+
+`details` 用 JSON `Value` 而不是泛型，因为请求要跨进程、跨语言边界（GUI / TUI / WebSocket），必须可序列化。
+
+**回答只有一个形状**：
+
+```rust
+pub struct ExternalReply {
+    pub approved: bool,          // 配不配合
+    pub answer: Option<String>,  // 内容或理由，可空
+}
+```
+
+| 场景 | `approved` | `answer` |
+|---|---|---|
+| ask：用户回答 | `true` | `Some("用 Redis")` |
+| ask：用户取消 | `false` | `None` |
+| permission：允许 | `true` | `None` |
+| permission：拒绝 | `false` | `Some("不许写系统目录")` |
+
+四行、两个字段。GUI 与 TUI 各只需一个「确认 / 取消 + 可选输入」面板，不必区分请求类型——所以请求里不需要 `kind` 字段，权限与提问合并成一个构造器。
+
+**取消不是暂停，是一次回答。** 用户只有两种行为：给内容、或不给。取消归入"不给"，作为 `approved: false` 回填给模型，由模型自己决定下一步。这保证"人"这个输入源**必定返回**——一旦允许"没返回"，内核就必须持有状态，而那正是要避免的。
+
+**三态策略与二值回答不在同一层。** 权限策略的 Allow / Prompt / Forbid 是**策略层**判断（要不要问、能不能问）；`ExternalReply` 是**用户回答层**。`Forbid` 从不经过用户，所以不在这个 pair 里。收窄的是回答的态数，不是策略的态数。
+
+**宿主侧怎么用**（三步，没有任何状态要维护）：
+
+```rust
+// 1. 上一次运行：let out = agent.run().await?;
+// 2. 收到 Outcome::Stopped { request: Some(req), .. } —— 这次运行已经结束，不是暂停
+//    渲授权弹窗或输入表单；用户只有两种回答：配合 / 不配合（取消 = 不配合）
+// 3. 把答复补成一条配对的 role=tool 消息，新起一次运行（新 run_id，不追加用户消息）
+let mut msgs = out.messages().to_vec();
+msgs.push(Message::tool(&req.tool_call_id, "用户已授权：允许执行该命令"));
+let out = Agent::resume(msgs)
+    .tool(GuardedBash)
+    .run()                    // 换成 .run_with(&mut session) 即可写进持久化会话
+    .await?;
+```
+
+缺口（缺的那条 `tool_result`）由 `normalize_tool_pairs` 在请求前补齐（§3.5），宿主不需要自己造格式。
+
+### 5.4 内置工具：`Bash`
+
+默认构建只内置 `Bash`，且仅 native。
+
+```rust
+tools::Bash::new().work_dir(p).timeout(d).with_env(k, v)
+```
+
+| 项 | 规格 |
+|---|---|
+| per-call 参数 | 可选 `timeout` / `working_dir` / `justification` / `prefix_rule` |
+| 默认超时 | 2min（per-call 上限 300s） |
+| 输出上限 | 256 KiB，边读边丢，不整段进内存；超限截断并标注丢弃字节数 |
+| 超时处理 | 按进程组 SIGKILL（unix） |
+| 非零退出 | 首行 `命令退出码 <code>`，其后完整输出，再接原因与下一步（`tools::error::command_failed`） |
+| 等待方式 | `try_wait` 轮询（5→50ms 退避），不用 `Child::wait()`；读取侧「退出标志 + 300ms 宽限期」（原理见 §3.5） |
+
+### 5.5 参考工具集
+
+`DESIGN-TOOLS.md` 描述一组**可选实现**（文件、任务、提问三类，9 个新增工具 + 既有 `bash`），由 `tools` feature 门控、默认关闭。技能工具单列在 §5.6。
+
+它不属内核，只是本节契约之上的一层实现。**它对内核只提出三处扩展**，都已拍板：
+
+| 扩展 | 作用 |
+|---|---|
+| 读图 user 消息通道 | `ToolResult.images` → 一条 `role=user` 图片消息（§3.5） |
+| 结果头尾截断 + panic 兜底 | 大输出不把上下文撑爆，工具 panic 不炸掉 run（§3.5） |
+| 连续只读工具并发调度 | 只读工具批处理并发（§3.5） |
+
+除此之外不改变本节任何语义。
+
+### 5.6 技能归内核，编排不归内核
+
+| 能力 | 归属 | 判据 |
+|---|---|---|
+| `skill` | `src/skill.rs`，始终编译 | 它只把一段正文按名字放进上下文，不碰文件、不碰进程、不碰会话。宿主扫目录、解析 frontmatter、拼目录进 system prompt；内核只提供 `SkillRegistry` 通道与 `SkillTool` 薄壳。 |
+| 派发 / 收集 / 编排 | 不入内核 | 「谁把任务给谁跑、跑完怎么收」是应用层的编排策略，不是 Harness 的执行语义。内核只提供 `Registry` 这张登记表与 `Session` 这条会话线（§九）。 |
+
+工具集只把 `skill` 注册进 `Toolkit`（`Preset::Full` 在宿主注入 registry 时才加它），不实现任何编排。
+
+## 六、会话层：上下文从哪来、提交到哪去
+
+这一层负责一件事：**保存已提交的对话**。它是内核里唯一有状态的东西，也是唯一被 `&mut` 借用的东西。
+
+它不负责裁剪、不负责压缩、不负责索引、不负责检索。它就是一个 append-only 的消息列表，加一次事务化的提交。
+
+### 6.1 接口
+
+```rust
+pub trait Session {
+    fn id(&self) -> &SessionId;
+    fn workdir(&self) -> &Path;
+    fn sponsor(&self) -> &Identity;        // 发起者
+    fn responder(&self) -> &Identity;      // 应答者；构造期不变量：sponsor != responder
+
+    fn append(&mut self, msg: &Message) -> Result<(), Error>;
+    fn get(&mut self) -> Result<Vec<Message>, Error>;
+}
+
+pub struct SessionId(String);             // "<毫秒时间戳 base36>-<8 位随机 base36>"
+
+pub enum Identity { Human(String), Agent(String), System }
+```
+
+六个成员，四读两写。四个读的都是元信息（这是哪个会话、在哪个目录、谁问的、谁答的），两个是数据面（追加一条、取出全部）。
+
+**为什么 `get` 要 `&mut`**：取历史可能需要打开文件、定位、反序列化。用 `&self` 会迫使实现内部塞 `RefCell` 或 `Mutex`——那是把实现的难处转嫁给协议。
+
+**为什么 `sponsor != responder` 是构造期不变量**：它让"谁在问、谁在答"永远可判，而不需要在运行期做 `Option` 判断。单 Agent 场景就是 `Human(用户) != Agent(名字)`。
+
+**为什么接口只有这两个数据操作**：提交粒度由内核决定（整轮成功后逐条 `append`，§3.3），读取粒度也由内核决定（运行开始一次 `get`）。接口上不做"批量追加""按区间读取""回滚"，因为一旦有了这些，实现就得支持部分提交，而事务语义正是要避免部分提交。
+
+**接口一致性判据**：暂存与持久化的全部差异都在实现里，`Session` 的两个数据操作一个字都不用改。如果将来为了支持某种存储必须往接口上加方法，说明接口切错了位置。
+
+### 6.2 默认实现：`MemorySession`
+
+```rust
+pub struct MemorySession { /* Vec<Message> + id + workdir + sponsor + responder */ }
+impl Session for MemorySession { /* ... */ }
+```
+
+进程内、跑完即弃。语义就是「这次对话不存」。它既是 `run()` 的默认值，也是所有测试的基线。
+
+`run()` 等价于 `run_with(&mut MemorySession::default())` —— **两条路必须共用同一个 `exec_loop`**，否则事件序列基线会出现两份，任何一处行为改动都要改两遍。
+
+### 6.3 用法组合
+
+同样的接口，四种用法，差别只在宿主怎么调（规则见 §2.5）：
+
+| 场景 | 载体 | 起点 | 提交 | 效果 |
+|---|---|---|---|---|
+| 一次性问答 | `run()` | 空 + `ask` | 进内存，随对象丢弃 | 对话不存 |
+| 连续对话 | `run_with(&mut s)` | `s.get()` + `ask` | 只提交新轮 | 跨多轮累积 |
+| 跨重启续聊 | `run_with(&mut s)`，`s` 是落盘实现 | 从磁盘 `get()` | 逐轮落盘 | 关掉再开还能接着说 |
+| 问人后续跑 | `resume(out.messages())` + `run()`/`run_with()` | 传进来的 `msgs` | 只补未提交那一轮 | 缺口对齐 |
+
+### 6.4 扩展方式与边界
+
+**扩展就是实现这个 trait**。三种典型实现：
+
+- **文件**：一条 JSONL 追加写，`get` 时顺序读回。格式、目录布局、损坏处理、`open` 首行语义见 `DESIGN-SESSION.md`。
+- **远程 / 数据库**：把 `append` 映射成一次 insert，`get` 映射成一次 query。因为有 `WorkingDir` 与 `Identity`，多用户多工作区天然可分区。
+- **加密 / 压缩**：在 `append` 里编码、`get` 里解码，内核完全不知道。
+
+**边界**（不在这一层做的事）：压缩、摘要、窗口滑动、向量化。它们要么由宿主的 `LoopHook::before_llm` 做（它每轮都能看到完整消息序列，可以改写），要么由宿主在两次运行之间做——都不是会话的职责。会话只保证"存进去的和取出来的一样"。
+
+## 七、钩子层：在哪里插手
+
+这一层负责：在每轮模型调用的前后，给宿主一个插入判断的机会；在异常收尾时，给宿主一个清理的机会。
+
+对外一个 trait（`LoopHook`），四个返回值（`HookResult`）。它是唯一被按顺序、多次调用的接入点。
+
+### 7.1 接口
+
+```rust
+#[async_trait]
+pub trait LoopHook: Send + Sync {
+    fn priority(&self) -> i32 { 0 }
+    async fn before_llm(&self, cx: &RunCx, input: &BeforeLlm<'_>) -> HookResult { HookResult::Continue }
+    async fn after_llm(&self, cx: &RunCx, input: &AfterLlm<'_>) -> HookResult { HookResult::Continue }
+    async fn abort(&self, cx: &RunCx, reason: AbortReason) {}
+}
+
+pub struct BeforeLlm<'a> {
+    pub iteration: usize,
+    pub messages: &'a [Message],      // 当前完整序列
+    pub tools: &'a [ToolSpec],
+}
+pub struct AfterLlm<'a> {
+    pub iteration: usize,
+    pub content: &'a str,
+    pub reasoning: &'a str,
+    pub finish_reason: &'a str,
+    pub tool_calls: &'a [ToolCall],
+}
+
+pub enum HookResult { Continue, Append(Vec<Message>), Abort(String), Fail(BoxError) }
+pub enum AbortReason { Error(String), HookAbort(String), MaxIterations }
+```
+
+**三个方法全部有默认实现**，只想插手一处就只写一处。
+
+**参数是借用而不是拥有**：钩子只看、不拿。要往上下文里加东西，用 `Append` 返回值——这让"改动上下文"这件事在类型上可见，比允许钩子直接改 `Vec` 好得多。
+
+### 7.2 规格
+
+| 项 | 规格 |
+|---|---|
+| 优先级 | `priority() -> i32`（默认 0）；数值小先执行；稳定排序，同优先级保注册顺序 |
+| 前置 | `before_llm`；`messages` 是当前完整序列（含此前钩子 `Append` 的内容） |
+| 后置 | `after_llm`；看到本轮模型产出的 content / reasoning / finish_reason / tool_calls |
+| 返回四态 | `Continue` 继续 / `Append(msgs)` 插入后继续 / `Abort(reason)` 中止 / `Fail(err)` 出错 |
+| 追加语义 | `Append(msgs)` 立即进入本轮请求与后续轮次，不破坏前缀 |
+| 收尾 | `abort()`，**逆序**（LIFO）执行——后注册的先清理 |
+| 触发条件 | `abort` 只在错误 / 钩子中止 / 轮数耗尽时触发；正常答完与问人不触发 |
+| 收尾顺序 | `Complete` → Abort 钩子（LIFO）→ `Stop` |
+
+### 7.3 典型用途与边界
+
+**能做**：预算控制（超了就 `Abort`）、上下文注入（检索结果用 `Append` 塞进去）、内容审计（`after_llm` 里看过再决定）、可观测性埋点、资源清理（`abort` 里关句柄）。
+
+**不做**：`before_llm` 里发网络请求会阻塞整个循环——想异步就投递给自己的后台任务。钩子不是中间件管道，它不该改变控制流之外的东西。
+
+**扩展方式**：实现 `LoopHook`，`.hook(h)` 可重复注入多个。多个钩子的语义是"依次过滤"，不是"链式包装"——每个都看到前一个的结果，都能独立决定 `Abort` / `Fail`。
+
+## 八、控制平面：外部怎么观察和停止
+
+这一层负责：让运行之外的人（另一个任务、管理界面、测试）能查到某个运行的进行状态，能取消它，能等它结束。
+
+它是**可选**的：不注入 `Registry` 就是纯本地运行，什么都不登记。
+
+**身份只有两级。** `SessionId` 标识一段会持续追加的对话（跨多次运行不变，持久化以它为单位，见 §6）；`RunId` 标识一次 `run()` 调用（本次执行的唯一键，事件与 `Outcome` 都带它）。不设「任务」这第三级聚合：同一件事跑了几次 run，由宿主传同一个 `Session` 串起来，内核不需要再发明一个把多次 run 归组的 ID——那等于在会话之上再造一个更弱的会话。
+
+### 8.1 接口
+
+```rust
+pub enum Status { Pending, Running, Completed, Failed, Cancelled }
+
+pub struct Registry { /* Arc<...> */ }
+impl Registry {
+    pub fn new() -> Self;
+    pub fn register(&self, id: impl AsRef<str>) -> Result<RunHandle, Error>;
+    pub fn get(&self, id: &str) -> Option<RunHandle>;
+    pub fn list(&self) -> Vec<RunHandle>;
+    pub fn fail(&self, id: &str, reason: &str);
+    pub fn complete(&self, id: &str, result: &str);
+    pub fn unregister(&self, id: &str);
+}
+
+pub struct RunHandle { /* Arc<entry> */ }
+impl RunHandle {
+    pub fn id(&self) -> &str;
+    pub fn status(&self) -> Status;
+    pub fn started_at(&self) -> Option<SystemTime>;
+    pub fn ended_at(&self) -> Option<SystemTime>;
+    pub fn done(&self) -> impl Future<Output = ()> + '_;   // 可多次 await；drop 时摘除自己的 waker
+    pub fn reason(&self) -> Option<&str>;
+    pub fn result(&self) -> Option<&str>;
+    pub fn cancel(&self);
+}
+
+pub struct RunId(String);   // "rt-" + 16 位十六进制（getrandom）
+pub fn new_run_id() -> RunId;
+```
+
+`Registry` 是 `Clone` 即共享的句柄，`RunHandle` 是单个运行的门把手。**没有全局单例**：要共享就显式传，不传就没有。
+
+### 8.2 规格
+
+| 项 | 规格 |
+|---|---|
+| 注册 | `register(&id)`：同 ID 非终态幂等返回；终态报错 `Error::State` |
+| 查询 | `get` 单个、`list` 全部 |
+| 结算 | `fail` / `complete` 仅对 Pending 生效；内核永不自动移除终态条目 |
+| 取消 | Pending→Failed("cancelled")；Running→取消循环；终态 no-op；幂等 |
+| 预登记 | `.run_id()` + `.registry()` 命中预登记条目，Pending→Running 由内核接管 |
+| 终态复用 | 报 `Error::State`，fail fast |
+| 内核结算 | 取消→Cancelled；错误 / 轮数耗尽→Failed；正常 / 问人 / 钩子中止→Completed；**取消优先于错误判定** |
+| `done()` | 可多次 `await`；等待者 drop 时摘除自己的 waker，不泄漏 |
+
+**扩展方式**：`Registry` 本身就是"多运行管理"的参考实现，宿主想在它之上加持久化、加 HTTP 查询接口，包装一层即可——它是 `Clone` 句柄，不含生命周期约束。
+
+### 8.3 取消令牌
+
+```rust
+pub struct Cancel { /* Arc<AtomicBool + 等待者表（序号, Waker）> */ }
+impl Cancel {
+    pub fn new() -> Self;
+    pub fn cancel(&self);
+    pub fn is_cancelled(&self) -> bool;
+    pub async fn cancelled(&self);
+}
+
+pub struct RunCx { /* cancel, values, run_id */ }
+impl RunCx {
+    pub fn is_cancelled(&self) -> bool;
+    pub async fn cancelled(&self);
+    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T>;
+    pub fn run_id(&self) -> &RunId;
+}
+```
+
+`Cancel` 自己实现（`AtomicBool` + `Waker` 列表，约 30 行），**不绑 tokio**——这样 wasm 与 native 共用同一套取消语义。它是"边沿触发"：一旦置位，之后所有 `cancelled()` 立即返回。
+
+`RunCx` 贯穿一次运行的全过程，是工具 / 钩子 / `Llm` 拿运行时信息（取消、扩展值、run id）的唯一入口。它 `Copy` 不了，但可以 `&` 到处传。
+
+## 九、多 Agent：内核只给登记表，不给编排
+
+结论先说：**rice 没有「子代理」这个东西，也没有 `subagent` 工具。** 派发、收集、编排全部归应用层（Agent Daemon / Agent Server）或一个独立的编排库。
+
+### 9.1 为什么不做
+
+「子代理」在通常实现里意味着一棵树：父 Agent 派发、子 Agent 跑、结果回灌父上下文，还要处理深度、去重、挂起与回收。这套语义一旦进内核，内核就不再是最小 Harness，而被绑死在一种编排模型上。
+
+实际需要的东西更朴素：**多个 Agent 各自独立运行，内核知道现在有哪些在跑、跑到哪了。** 这不是树，是并行的多个实例，每个实例有自己的会话。所以正确的抽象是登记表，不是派遣协议。
+
+### 9.2 内核给的两件东西
+
+| 件 | 位置 | 能做什么 |
+|---|---|---|
+| `Registry` / `RunHandle` / `Status` | `runtime.rs`（`control`） | `register(id)` / `get(id)` / `list()` / `unregister(id)`；句柄带 `status` / `started_at` / `ended_at` / `result` / `reason` / `cancel` / `done` |
+| `Session` / `SessionId` | `session.rs`（内核，见 `DESIGN-SESSION.md`） | 每个实例一条独立会话线；跨重启按会话恢复 |
+
+宿主编排一段并行工作的写法就是普通 Rust：起若干 `run`、每个配自己的 `Session`、共用一个 `Registry`、需要时 `list()` 看进展、`cancel()` 停某个实例（§2.4 示例）。
+
+### 9.3 上层可以做两种编排，内核都不感知
+
+| 编排模型 | 典型形态 | 需要的东西 |
+|---|---|---|
+| 树状子代理 | 父派发、子回灌、深度与去重策略 | 一个 `Tool` 实现 + 宿主自己的句柄表与调度器；结果作为新消息发起下一轮 |
+| 职责驱动编排 | 按职责给实例分配任务与生命周期，实例间不构成父子 | 同上，外加宿主的调度与重试策略 |
+
+两者都只需要 §9.2 那两件东西。如果将来做独立编排库，它对本库的唯一依赖也是这两处——这也正是它们的接口必须稳的原因：不接受「按会话查实例」这类需求进内核，编排库就只能在会话与登记表之上自己拼，而这正是它该做的事。
+
+### 9.4 判据
+
+任何新能力想进内核，先看它描述的是哪一类事实：
+
+| 它描述的是 | 归属 |
+|---|---|
+| 谁把任务给谁、派发还是收集、深度与去重、谁等谁 | 应用层（本库只提供 `Registry` 与 `Session`） |
+| 怎么算一次运行、上下文从哪来、现在谁在跑、能不能停 | 内核 |
+
+跨过这条线的代价很具体：工具名与逐字回执会被冻结进内核契约，而那本是应用层的策略，下游再想换一种编排就得绕开内核自己重造一套。
+
+## 十、回到总体
+
+前面各章是拆开看。这一章合起来看：有哪些类型、代码怎么分文件、要加东西该往哪儿加。
+
+### 10.1 公共类型索引
+
+全部公共类型都在这里，一句话说清它是干什么的、详细在哪一节。
+
+| 类型 | 所在 | 职责 | 详见 |
+|---|---|---|---|
+| `Agent` | `agent.rs` | 唯一具体编排器，builder + 循环 | §2、§3 |
+| `Message` / `Role` / `Part` | `message.rs` | 唯一消息结构，贯穿全链 | §4.1 |
+| `ToolCall` / `ToolCallDelta` / `ToolSpec` | `message.rs` | 工具调用与工具声明 | §4.1 |
+| `Usage` | `message.rs` | token 用量 | §4.1 |
+| `Event` / `StopReason` | `event.rs` | 13 种事件与 6 种停止原因 | §2.3、§3.2 |
+| `Outcome` | `agent.rs` | 终局两态 | §2.2 |
+| `Error` / `LlmError` / `BoxError` | `error.rs` | 错误分类 | §2.2 |
+| `Failure` | `error.rs` | 错误 + 上下文快照 | §2.2 |
+| `Llm` / `ChatRequest` / `Chunk` / `LlmStream` | `llm/mod.rs` | 模型接口 | §4.1 |
+| `OpenAi` | `llm/openai.rs` | 内置 OpenAI 兼容客户端 | §4.5 |
+| `Tool` / `ToolResult` / `ImageData` | `tool.rs` | 单个工具契约 | §5.1 |
+| `ToolExecutor` / `Toolbox` | `tool.rs` | 工具分发 | §5.1 |
+| `ExternalInputRequest` / `ExternalReply` | `input.rs` | 问人与回答的单据 | §5.3 |
+| `Session` / `SessionId` / `Identity` / `MemorySession` | `session.rs` | 会话协议与默认实现 | §6 |
+| `SkillDoc` / `SkillSummary` / `SkillRegistry` / `SkillTool` | `skill.rs` | 技能的取用通道与工具（始终编译） | §5.6 |
+| `LoopHook` / `HookResult` / `BeforeLlm` / `AfterLlm` / `AbortReason` | `hook.rs` | 循环钩子 | §7 |
+| `Registry` / `RunHandle` / `Status` | `runtime.rs` | 控制平面（`control`） | §8 |
+| `RunId` / `new_run_id` | `runtime.rs` | 运行标识（始终存在） | §8 |
+| `Cancel` / `RunCx` / `Extensions` | `context.rs` | 取消令牌与运行时上下文 | §8.3 |
+| `Bash` + 参考工具集 | `tools/` | 内置工具与可选工具集 | §5.4、§5.5 |
+
+### 10.2 模块结构与依赖方向
 
 ```text
 rice/
 ├── Cargo.toml
-├── README.md / DESIGN.md / USAGE.md / TOOL_GUIDE.md / HOOK_GUIDE.md / CLI.md / AGENTS.md
+├── README.md / DESIGN.md / DESIGN-TOOLS.md / USAGE.md / TOOL_GUIDE.md / HOOK_GUIDE.md / CLI.md / AGENTS.md
 ├── src/
 │   ├── lib.rs          # 平铺重导出全部公共类型；pub use async_trait::async_trait
-│   ├── agent.rs        # Agent builder + run() 主循环
+│   ├── agent.rs        # Agent builder + run() / run_with() 主循环
 │   ├── message.rs      # Message / Role / Part / ToolCall / ToolSpec / Usage
+│   ├── skill.rs        # SkillRegistry / SkillDoc / SkillSummary / SkillTool
+│   ├── session.rs      # Session trait / SessionId / Identity / MemorySession
 │   ├── event.rs        # Event / StopReason
 │   ├── error.rs        # Error / Failure / LlmError / BoxError
 │   ├── hook.rs         # LoopHook / HookResult / BeforeLlm / AfterLlm / AbortReason
-│   ├── tool.rs         # Tool / ToolOutcome / ToolExecutor / Toolbox
-│   ├── suspend.rs      # ExternalInputRequest
+│   ├── tool.rs         # Tool / ToolResult / ToolExecutor / Toolbox
+│   ├── input.rs        # ExternalInputRequest / ExternalReply
 │   ├── context.rs      # RunCx / Extensions / Cancel
-│   ├── runtime.rs      # Registry / RunHandle / Status（feature: control）/ RunId / TaskId
+│   ├── runtime.rs      # Registry / RunHandle / Status（control）/ RunId
 │   ├── llm/
 │   │   ├── mod.rs      # Llm / ChatRequest / Chunk / LlmStream / OpenAi
 │   │   ├── openai.rs   # 线格式转换 + 累积器 + 请求构建
@@ -990,10 +1446,18 @@ rice/
 │   │   ├── mod.rs      # Transport trait + cfg 选择
 │   │   ├── native.rs   # reqwest
 │   │   └── wasm.rs     # fetch + ReadableStream
-│   ├── subagent.rs     # SubAgentRequest / Receipt / Dispatcher / SubAgent 工具（feature: subagent）
 │   ├── tools/
-│   │   ├── mod.rs      # 导出 Bash
-│   │   └── bash.rs     # Bash 工具（native only）
+│   │   ├── mod.rs      # 导出 Bash；error 跨平台；tools feature 下导出参考工具集
+│   │   ├── bash.rs     # Bash 工具（native only）
+│   │   ├── error.rs    # 柔性异常模板（始终编译）
+│   │   ├── hash.rs     # FNV-1a 64 位内容哈希（始终编译）
+│   │   ├── state.rs    # FileState / PermissionPolicy / TaskStore 契约（跨平台）
+│   │   ├── memory.rs   # MemoryFileState / MemoryTaskStore（tools）
+│   │   ├── limits.rs / path.rs   # 上限常量、路径规范化与受保护路径
+│   │   ├── task.rs     # task_write / task_list（tools，跨平台）
+│   │   ├── ask_user.rs # ask_user 工具（native only）
+│   │   ├── toolkit.rs  # Toolkit 与预设（native only）
+│   │   └── file/       # ls / read / grep / glob / write / edit（native only）
 │   └── bin/
 │       └── rice.rs     # 全局命令 CLI（问题/思考/工具/最终答案）
 ├── tests/
@@ -1002,9 +1466,8 @@ rice/
 │   └── session_persistence.rs  # 会话落盘/恢复契约（脚本化 Llm，不触网）
 ├── examples/
 │   ├── stream.rs       # 事件流打印
-│   ├── custom_tool.rs  # 自定义工具 + 挂起授权 + 恢复
+│   ├── custom_tool.rs  # 自定义工具 + 停下来问人 + 续跑
 │   ├── hooks.rs        # 钩子
-│   ├── subagent.rs     # 子代理派发
 │   ├── usage_guide.rs  # 《Rice 使用指南》配套示例
 │   ├── tool_guide.rs   # 《工具开发指南》配套示例（--check 离线自检）
 │   ├── hook_guide.rs   # 《钩子开发指南》配套示例（--abort / --fail 离线自检）
@@ -1013,45 +1476,122 @@ rice/
 └── .agents/skills/     # 与三份指南同源的项目技能：rice-usage / rice-tool-dev / rice-hook-dev
 ```
 
-依赖方向（单向，无环）：`message/event/error` ← `tool/hook/suspend/context` ← `llm` ← `agent`；`runtime` 仅被 `agent` 与宿主使用；`subagent` 只依赖 `tool`；`tools::bash` 只依赖 `tool`。`subagent` 不引用 `agent` 内部，内核不感知子代理——与 goagent 的分层一致，只是用模块边界而非独立包表达。
+**依赖方向（单向，无环）**：
 
-## 九、测试结构
+```text
+message / event / error
+        ↑
+     session
+        ↑
+tool / hook / input / context
+        ↑
+       llm
+        ↑
+      agent
+```
 
-默认 `cargo test` 不触网，共 124 个测试（118 个库测试 + 3 个 CLI 单元测试 + 1 个 CLI 端到端测试 + 1 个未设 `RICE_BASE_URL` 时直接通过的 live 测试 + 1 个会话持久化集成测试）+ 1 个文档测试，按职责分布：
+- `session` 只依赖 `message` 与 `error`，不依赖 `agent`、不依赖任何传输或运行时类型——所以 `MemorySession` 能和内核一起在 wasm 下编译。
+- `runtime` 仅被 `agent` 与宿主使用（登记与查询）；内核其它模块不依赖它，`skill` 也不依赖它。
+- `skill` 只依赖 `tool`、`context`、`error`；技能正文与目录的解析全在宿主，内核不读 Markdown。
+- `tools::bash` 只依赖 `tool` 与 `tools::error`；`tools::error` 无内部依赖。
+- 参考工具集只依赖 `tool`、`tools::error`、`tools::state` / `limits` / `path` 与注入 trait，不引用 `agent` 内部。
 
-1. **协议层单元测试**（`llm/sse.rs`、`llm/openai.rs`）：
-   - `sse` 解码器：分片边界（跨 chunk 行、CRLF、多字节字符切断、注释行、`[DONE]`）、单行超 1 MiB 被拒、上限内的长行仍可解码。
-   - `openai` 累积器与请求构建：工具调用增量按 index 合并、`id/name` 覆盖、`arguments` 追加、`finish_reason` 不被尾帧清空、usage 尾帧、refusal、`reasoning_content` / `reasoning` 双字段、`enable_thinking` 开关、`echo_reasoning` 开关、消息线格式映射。
-2. **内核 golden 测试**（`agent.rs`）：mock `Llm` 返回脚本化 `Chunk` 序列（`futures::stream::iter`），断言：
-   - 事件序列与 5.3 基线逐项一致；
-   - 每轮消息追加与 `Outcome::messages` 内容；
-   - 工具错误文本、未注册工具文本、参数解析失败文本；
-   - 钩子优先级/稳定排序/Append/Abort/Fail/LIFO Abort 触发条件；
-   - 挂起时序与恢复（`resume` 补 tool 消息后跑完）；
-   - `max_iterations`、取消令牌、工具索引越界转协议错误、`resume` 带图片时另起 user 消息、等待者 drop 后摘除 waker、tool 配对规范化（补孤儿、丢无出处、钩子打断后归拢）、空 content 的线格式补空串、Registry 状态机（Pending/Running/Completed/Failed/Cancelled、`by_task` 优先级、`fail/complete` 仅 Pending、终态保留与复用报错）、`Failure` 的 `messages` 角色序列与 `into_parts()`。
-3. **goagent 41 个测试的对应实现**（另含 Rust 侧补充测试：SSE EOF 刷新、工具间取消等）：`agent_test` → `agent.rs`、`events_test` → `event.rs`、`runtime_test` → `runtime.rs`、`runtimevalue_test` → `context.rs`、`subagent_test` → `subagent.rs`、`bash_test` → `tools/bash.rs`。
-4. **集成测试**：`tests/session_persistence.rs` 用脚本化 `Llm` 跑两轮会话，断言 JSONL 只增量落盘、system 不重复、`reasoning` 被剥离；`tests/cli.rs` 起本机回环 HTTP 服务，运行 `rice` 二进制并断言工作目录 `AGENTS.md` 被作为 `system` 消息注入；`tests/live.rs` 仅在设置了 `RICE_BASE_URL` 时请求真实 OpenAI 兼容端点并断言流式输出，未设置时直接跳过。
-5. **诊断探针**（`tests/wait_probe.rs`，两个 `#[ignore]` 测试）：对比 `Child::wait()` 与 `try_wait` 轮询在多 runtime 并发 / 单 runtime 串行下的耗时，用来固定 5.2「子进程等待」那条结论；默认不跑，`cargo test --test wait_probe -- --ignored --nocapture` 手动执行。
-6. **wasm 编译检查**：`cargo check --target wasm32-unknown-unknown --lib` 与 `examples/browser` 的 wasm check 保证传输层与内核在无 tokio 目标下可编译；浏览器内的真实网络行为属于外部环境验证，见第十一章。
+**判据**：删掉 `tools/`、`skill.rs`、`transport/`，内核仍能编译（只是没有内置工具、没有技能、没有网络）。这是分层是否真的单向的检验方式。
 
-## 十、设计决策
+### 10.3 扩展点一览：要加东西该往哪儿加
+
+| 想做的事 | 往哪儿加 | 要不要改内核 |
+|---|---|---|
+| 换个模型端点 / 加退避 / 加缓存 | 实现或包装 `Llm` | 不改 |
+| 加一个工具 | 实现 `Tool`，`.tool(...)` | 不改 |
+| 换工具查找方式（动态注册、远程代理） | 实现 `ToolExecutor` | 不改 |
+| 每轮插一手（预算、检索注入、审计） | 实现 `LoopHook` | 不改 |
+| 观测（打印、转发 WebSocket、写日志） | `.on_event(...)` | 不改 |
+| 换存储（文件、数据库、远程、加密） | 实现 `Session` | 不改 |
+| 管理多个运行、查询状态、取消 | 用 `Registry` 或包装它 | 不改 |
+| 派发子任务、编排多个 Agent | 宿主的 `Tool` + 自己的句柄表，登记进 `Registry`；或独立编排库 | 不改 |
+| 往工具 / 钩子里传共享状态 | `.value(v)`，工具内 `cx.get::<T>()` | 不改 |
+| 需要新的工具返回值种类（如流式工具输出） | 改 `ToolResult` | **要改**，需过设计评审 |
+| 需要新的停止原因 | 改 `StopReason` | **要改**，会动冻结契约 |
+| 需要新的内核扩展通道 | 改 `exec_loop` | **要改**，`DESIGN-TOOLS.md` §10.3 / §10.4 那三处是目前唯一已拍板的 |
+
+前三行覆盖 90% 的需求。要改内核的三种情况，都是"给所有下游加约束"的事，不做默认选项。
+
+## 十一、取舍、边界与决策
+
+### 11.1 设计取舍
+
+| 取舍 | 原因 |
+|---|---|
+| 无全局注册表，`Registry` 显式注入 | 无隐藏全局状态；一进程可多实例互不干扰；测试无需隔离 |
+| 只有流式一条 LLM 路径 | 协议只有 SSE；`run()` 仍返回终局，增量事件总是发出 |
+| `on_event` 闭包就是唯一观测面 | 一个机制覆盖同步打印与异步转发；不引入订阅者生命周期 |
+| 「问人」是工具结果里的一个字段，不是独立机制 | 内核不持状态；GUI 与 TUI 只需同一种面板 |
+| `Outcome` 两态 + `Error` 枚举 | 非法状态不可表示：只有 `Answer` 带 `text`，`Stopped` 必须说明原因 |
+| `run(self)` 消费实例 | 并发运行错误静态消除 |
+| 工具 / 钩子 / `Llm` 全异步 | 工具做 IO、钩子可能做检索；同步签名会阻塞执行器 |
+| 类型即键，没有槽名 | `TypeId` 查表，无字符串冲突 |
+| `Cancel` 与运行载体无关 | 不绑定 tokio；wasm 与 native 共用 |
+| `Bash` 在 wasm 目标下不存在 | 浏览器无 shell；宿主提供自己的工具 |
+| `Usage` 不保留 `prompt_tokens_details` 等细分字段 | 最小化；需要原始细分的宿主自定义 `Llm` |
+| 文本载荷一律 `Arc<str>` | 「每轮把整份历史交给模型」这个动作不随历史增长而变慢 |
+| 事件只做事务内的动态流 | 历史由 `Session` 负责，事件不兼任第二份副本；轮内无全量搬移 |
+| 重试在核内、按错误语义分档 | 防抖是编排的固有内容；不按 4xx/5xx 区间一刀切，不引 `sleep` |
+
+### 11.2 已知边界
+
+- **单轮工具调度**：连续只读工具（`supports_parallel=true`）批处理并发，写类与需要人回答的串行；结果始终按调用顺序回填。通用并发调度不做，需要并发的工具或宿主自行承担。
+- **默认工具仅 `Bash` 且仅 native**：默认构建只内置 `Bash`（native）；参考工具集由 `tools` feature 开启。`tools` 模块在 wasm 下仍存在（`tools::error`/`hash`/`state`/`path` 与 `task` 跨平台），`file`/`ask_user`/`toolkit` 与 `Bash` 仅 native（`skill` 是纯协议加内存对象，wasm 下可用）；wasm 目标下宿主自行提供文件类工具。
+- **wasm 构建产物生成**：`examples/browser` 需 `cargo build --target wasm32-unknown-unknown --release --lib` + `wasm-bindgen --target web --out-dir pkg --out-name rice_browser_demo`（或等价的 `wasm-pack build --target web --out-dir pkg`）生成 `pkg/`，再由静态服务器托管 `index.html`。
+- **wasm 验收项**（浏览器内用真实 Chrome 加载 `index.html` 逐项过）：流式增量逐字追加（思考 / 内容）、`[完成]` 与用量输出；`fetch` 失败（连接拒绝 / 中断）、HTTP 非 2xx、SSE `error` 帧、流中 `AbortController` 取消，四种异常都以 `[错误]` 收尾；超时文案 `模型请求超时`、取消文案 `模型请求传输失败: 请求已取消`。
+- **CORS**：浏览器直连模型端点需端点允许跨域（Ollama 设 `OLLAMA_ORIGINS`），否则宿主经同源代理转发。
+- **wasm 流式超时**：`timeout` 在 wasm 上覆盖 fetch 建连与响应头；响应体流式读取阶段只响应取消令牌，不单独计时。
+- **思考增量字段差异**：Ollama 用 `delta.reasoning`，DeepSeek / vLLM 用 `delta.reasoning_content`；`WireDelta` 以 serde `alias` 同时接受两者。
+
+### 11.3 设计决策
 
 1. **crate 名 `rice`**（lib 名 `rice`，CLI 名 `rice`），环境变量前缀 `RICE_`。
-2. **内置默认端点** `http://localhost:11434/v1` + 默认模型 `minicpm-v4.6:latest`，沿用 goagent 的零配置本地 Ollama 体验；环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL` 覆盖，builder 方法优先级最高。
-3. **`enable_thinking` 默认 `true`**（对齐 goagent 流式默认开启思考）；严格 OpenAI 端点不接受该字段时用 `.thinking(false)` 关闭。`reasoning_content` 回传默认开启（对齐 gochat 的多轮习惯），严格 OpenAI 端点用 `.echo_reasoning(false)` 关闭。
+2. **内置默认端点** `http://localhost:11434/v1` + 默认模型 `minicpm-v4.6:latest`，按零配置直连本机 Ollama 的取向；环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL` 覆盖，builder 方法优先级最高。
+3. **`enable_thinking` 默认 `true`**；严格 OpenAI 端点不接受该字段时用 `.thinking(false)` 关闭。`reasoning_content` 回传默认开启（DeepSeek / Qwen 多轮回传需要），严格 OpenAI 端点用 `.echo_reasoning(false)` 关闭。
 4. **CLI 以 `src/bin/rice.rs` 提供**（`[[bin]] name = "rice"`，可 `cargo install --path .` 安装），库本体保持最小；CLI 只依赖库的公开 API，启动时读取当前工作目录的 `AGENTS.md`（存在且非空时作为 system prompt）。
 5. **共享传输连接池**：native 传输用进程级 `OnceLock<reqwest::Client>` 复用连接与 TLS 会话。它是不可变句柄，不构成"全局可变状态"，与"无全局单例"的约束不冲突。
 6. **MSRV 1.88**：`rust-version` 取实测下限——`reqwest → url → icu_*` 的传递依赖要求 1.88，1.85 会在依赖解析阶段直接拒绝。
-7. **feature 分层而非拆包**：`openai` / `control` / `subagent` 用 `cfg` 裁剪同一 crate 的公开面，不拆子 crate——依赖方向保持单向、调用面保持平铺；下游要更小的体积只需 `default-features = false` 后按需打开。
-8. **失败即上下文**：错误类型不再只是标签，`Failure` 同时给出 `Error` 与中断时的快照，宿主不会因为一次失败丢掉整段会话；`From<Failure> for Error` 保留 `?` 的人体工学。
+7. **feature 分层而非拆包**：`openai` / `control` / `tools` 用 `cfg` 裁剪同一 crate 的公开面，不拆子 crate——依赖方向保持单向、调用面保持平铺；下游要更小的体积只需 `default-features = false` 后按需打开。
+8. **失败即上下文**：`Failure` 同时给出 `Error` 与中断时的快照，宿主不会因为一次失败丢掉整段会话；`From<Failure> for Error` 保留 `?` 的人体工学。
 9. **项目内技能与指南同源**：`.agents/skills/rice-usage`、`rice-tool-dev`、`rice-hook-dev` 的 `references/` 分别对应 `USAGE.md`、`TOOL_GUIDE.md`、`HOOK_GUIDE.md` 的裁剪版，随指南同步维护。
+10. **参考工具集以单个 `tools` feature 门控**（默认关闭）：9 个工具（文件 6、任务 2、提问 1）与 `Toolkit` 归 `tools`；技能工具在内核（§5.6）；`tools::error` 与 `Bash` 能力补齐不依赖第三方库、始终编译，避免冻结文案随 feature 变化。
+11. **重试在核内，按错误语义分档**（§3.4）：`Transient`（408/425/429/5xx/传输中断/超时）立刻重发，最多 2 次；`NeedsUser`（400/401/402/403/404/413/422 及其它未列 4xx）直接 `Failure` 交宿主弹窗；`Fatal` 终结。
+12. **文本载荷一律 `Arc<str>`**（§4.1）。
+13. **事件只做事务内的动态流**（§3.3、§3.6）：起始历史不广播、不设全量快照事件；事件共 13 种。
+14. **「问人」不是一个状态，是运行结束的一个原因**（§3.2、§5.3）：工具把 `ExternalInputRequest` 放进 `ToolResult.request` 返回，内核就收尾；`Outcome::Stopped { reason: NeedsInput, request }` 把"要问什么"带走，宿主补答复再起一次运行。内核里没有挂起队列、没有恢复游标、没有 pending 状态机。
 
-## 十一、已知边界与外部依赖
+## 十二、怎么验证
 
-- **wasm 构建产物生成**：`examples/browser` 需 `cargo build --target wasm32-unknown-unknown --release --lib` + `wasm-bindgen --target web --out-dir pkg --out-name rice_browser_demo`（或等价的 `wasm-pack build --target web --out-dir pkg`）生成 `pkg/`，再由静态服务器托管 `index.html`。
-- **浏览器内已验证**：真实 Chrome（headless + CDP）加载 `index.html` 跑通：流式增量逐字追加（思考/内容）、`[完成]` 与用量输出；`fetch` 失败（连接拒绝/中断）、HTTP 非 2xx、SSE `error` 帧、流中 `AbortController` 取消均以 `[错误]` 收尾；wasm 传输层的超时分支（`模型请求超时`）与取消令牌分支（`模型请求传输失败: 请求已取消`）经导出探测确认。
-- **CORS**：浏览器直连模型端点需端点允许跨域（Ollama 设 `OLLAMA_ORIGINS`），否则宿主经同源代理转发。
-- **思考增量字段差异**：Ollama 的 OpenAI 兼容端点把思考增量放在 `delta.reasoning`，DeepSeek / vLLM 用 `delta.reasoning_content`；`WireDelta` 以 serde `alias` 同时接受两者。
-- **单轮串行语义**：工具按模型给出的顺序串行执行，不做并发调度（对齐 goagent）；需要并发由工具自身或宿主 `SubAgentDispatcher` 承担。
-- **默认工具仅 `Bash` 且仅 native**：wasm 目标下不存在 `tools::Bash`，宿主自行提供工具。
-- **wasm 流式超时**：`timeout` 在 wasm 上覆盖 fetch 建连与响应头；响应体流式读取阶段只响应取消令牌，不单独计时。
+默认 `cargo test` 不触网（live 测试在未设 `RICE_BASE_URL` 时直接通过）。按职责分布：
+
+1. **协议层单元测试**（`llm/sse.rs`、`llm/openai.rs`）
+   - `sse` 解码器：分片边界（跨 chunk 行、CRLF、多字节字符切断、注释行、`[DONE]`）、单行超 1 MiB 被拒、上限内的长行仍可解码。
+   - `openai` 累积器与请求构建：工具调用增量按 index 合并、`id/name` 覆盖、`arguments` 追加、`finish_reason` 不被尾帧清空、usage 尾帧、refusal、`reasoning_content` / `reasoning` 双字段、`enable_thinking` 开关、`echo_reasoning` 开关、消息线格式映射。
+
+2. **内核 golden 测试**（`agent.rs`）：mock `Llm` 返回脚本化 `Chunk` 序列（`futures::stream::iter`），断言：
+   - 事件序列与 §3.6 基线逐项一致；
+   - 每轮消息追加与 `Outcome::messages` 内容；
+   - 工具错误文本、未注册工具文本、参数解析失败文本；
+   - 钩子优先级/稳定排序/Append/Abort/Fail/LIFO Abort 触发条件；
+   - 问人时序与续跑（`resume` 补 tool 消息后跑完）；
+   - `max_iterations`、取消令牌、工具索引越界转协议错误、`resume` 带图片时另起 user 消息、等待者 drop 后摘除 waker、tool 配对规范化（补孤儿、丢无出处、钩子打断后归拢）、空 content 的线格式补空串；
+   - Registry 状态机（Pending/Running/Completed/Failed/Cancelled、`fail/complete` 仅 Pending、终态保留与复用报错）；
+   - `Failure` 的 `messages` 角色序列与 `into_parts()`；
+   - `retry_class` 三档判定（429 重发后成功且只落一次盘、401 直接 `Failure` 不进重发、5xx 用尽转 `Fatal`、`Cancel` 在重发前生效）；
+   - 事务语义（失败轮不提交，重跑看不到脏消息）。
+
+3. **模块级测试**：`agent.rs`（编排）、`event.rs`（事件序列化）、`runtime.rs`（状态机）、`context.rs`（扩展值）、`skill.rs`（取用与截断）、`tools/bash.rs`（进程与超时）。
+
+4. **集成测试**
+   - `tests/session_persistence.rs`：用脚本化 `Llm` 跑两轮会话，断言 JSONL 只增量落盘、system 不重复、`reasoning` 被剥离。
+   - `tests/cli.rs`：起本机回环 HTTP 服务，运行 `rice` 二进制并断言工作目录 `AGENTS.md` 被作为 `system` 消息注入。
+   - `tests/live.rs`：仅在设置了 `RICE_BASE_URL` 时请求真实 OpenAI 兼容端点并断言流式输出，未设置时直接跳过。
+
+5. **诊断探针**（`tests/wait_probe.rs`，两个 `#[ignore]` 测试）：对比 `Child::wait()` 与 `try_wait` 轮询在多 runtime 并发 / 单 runtime 串行下的耗时，用来验证 §3.5「子进程等待」的结论；默认不跑，`cargo test --test wait_probe -- --ignored --nocapture` 手动执行。
+
+6. **wasm 编译检查**：`cargo check --target wasm32-unknown-unknown --lib` 与 `examples/browser` 的 wasm check 保证传输层与内核在无 tokio 目标下可编译；浏览器内的真实网络行为属于外部环境验证，见 §11.2。

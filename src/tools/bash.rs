@@ -1,4 +1,15 @@
 //! Bash 工具：在 shell 中执行命令，带超时、输出上限与进程组击杀。
+//!
+//! 契约（`DESIGN-TOOLS.md` §5.7）：
+//! - per-call `timeout`（秒，>0 且 ≤ `BASH_MAX_TIMEOUT`）> 构造器 `Bash::timeout` > `BASH_DEFAULT_TIMEOUT`；
+//!   最终统一受 `BASH_MAX_TIMEOUT` 截顶。
+//! - per-call `working_dir` > 构造器 `Bash::work_dir` > 进程当前目录；解析后必须在基准目录内，
+//!   越界按 `PermissionPolicy` 三态处理（未注入 → 引导错误）。
+//! - 超时：有部分输出 → `Done` + `[已超时：超过 N 秒被终止，输出可能不完整]`；
+//!   无输出 → `error::command_timeout`。
+//! - 非零退出 → `error::command_failed`（首行 `命令退出码 <code>` 冻结，保留完整输出）。
+//! - 取消 → `error::cancelled("bash")`。
+//! - 不是沙箱：`working_dir` 只约束子进程启动目录，命令内仍可离开基准目录。
 
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
@@ -12,17 +23,30 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::context::RunCx;
 use crate::error::BoxError;
-use crate::tool::{Tool, ToolOutcome};
+use crate::input::ExternalInputRequest;
+use crate::tool::{Tool, ToolResult};
+use crate::tools::error::{self, BASH_MAX_TIMEOUT_SECS};
+use crate::tools::path::WorkDir;
+use crate::tools::state::{ApprovalDecision, PermissionPolicy};
 
 /// 单条命令的默认超时。
 pub const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(120);
+/// 单条命令超时上限（per-call `timeout` 与构造器 `Bash::timeout` 都受它截顶）。
+pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(BASH_MAX_TIMEOUT_SECS);
 /// 命令输出上限（字节）。
 pub const BASH_OUTPUT_LIMIT: usize = 256 * 1024;
 
-/// Bash 工具。不做命令白名单校验——需要授权门控时用自定义 `Tool` 返回挂起。
+pub(crate) const DESC: &str = "在 shell 中执行命令，返回标准输出与标准错误。\n\nbash 只承担构建、测试、进程管理；文件搜索、内容检索、文件读取与编辑请用 glob/grep/read/edit/write。可选参数：timeout（秒，上限 300，缺省 120）、working_dir（相对基准目录，必须在工作目录内）、justification / prefix_rule（申请授权时的理由与可复用命令前缀）。不是沙箱：working_dir 只约束启动目录，命令内 cd .. 或绝对路径仍可离开工作目录。";
+
+#[cfg(any(test, all(feature = "tools", not(target_arch = "wasm32"))))]
+pub(crate) const DESC_MINIMAL: &str = "在 shell 中执行命令，返回标准输出与标准错误。\n\nbash 只承担构建、测试、进程管理；文件读取与编辑请用 read/edit/write。可选参数：timeout（秒，上限 300，缺省 120）、working_dir（相对基准目录，必须在工作目录内）、justification / prefix_rule（申请授权时的理由与可复用命令前缀）。不是沙箱：working_dir 只约束启动目录，命令内 cd .. 或绝对路径仍可离开工作目录。";
+
+/// Bash 工具。不做命令白名单校验——需要授权门控时由宿主经 `PermissionPolicy` 注入。
 pub struct Bash {
     work_dir: Option<PathBuf>,
     timeout: Option<Duration>,
+    envs: Vec<(String, String)>,
+    description: Option<String>,
 }
 
 impl Bash {
@@ -31,6 +55,8 @@ impl Bash {
         Self {
             work_dir: None,
             timeout: None,
+            envs: Vec::new(),
+            description: None,
         }
     }
 
@@ -40,9 +66,28 @@ impl Bash {
         self
     }
 
-    /// 设置单条命令超时；默认 2 分钟。
+    /// 设置单条命令超时（缺省 120 秒，最终受 300 秒上限截顶）。
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// 追加/覆盖子进程环境变量（默认沿用当前进程环境，不隐式清空）。
+    pub fn with_env<I, K, V>(mut self, vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        for (k, v) in vars {
+            self.envs.push((k.into(), v.into()));
+        }
+        self
+    }
+
+    /// 覆盖模型可见的 description（`Toolkit` 按预设选择点名了哪些工具）。
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
         self
     }
 }
@@ -53,6 +98,20 @@ impl Default for Bash {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct BashArgs {
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    timeout: Option<f64>,
+    #[serde(default)]
+    working_dir: Option<String>,
+    #[serde(default)]
+    justification: Option<String>,
+    #[serde(default)]
+    prefix_rule: Option<Vec<String>>,
+}
+
 #[async_trait]
 impl Tool for Bash {
     fn name(&self) -> &str {
@@ -60,36 +119,160 @@ impl Tool for Bash {
     }
 
     fn description(&self) -> &str {
-        "在 shell 中执行命令，返回标准输出与标准错误"
+        self.description.as_deref().unwrap_or(DESC)
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "要执行的 shell 命令"}
+                "command": {"type": "string", "description": "要执行的 shell 命令"},
+                "timeout": {"type": "number", "description": "超时秒数（大于 0，上限 300），缺省 120"},
+                "working_dir": {"type": "string", "description": "子进程启动目录（相对工作目录，必须在工作目录内）；缺省沿用基准目录"},
+                "justification": {"type": "string", "description": "申请授权时给用户看的理由（仅授权请求时使用）"},
+                "prefix_rule": {"type": "array", "items": {"type": "string"}, "description": "建议可复用的命令前缀，如 [\"git\", \"pull\"]（仅授权请求时使用）"}
             },
             "required": ["command"]
         })
     }
 
-    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
+    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         if cx.is_cancelled() {
-            return Err("命令被取消".into());
+            return Err(error::cancelled("bash").into());
         }
-        let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+        let raw_args = args.clone();
+        let parsed: BashArgs = match serde_json::from_value(args) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = e.to_string();
+                if let Some(field) = msg
+                    .strip_prefix("missing field `")
+                    .and_then(|r| r.split('`').next())
+                {
+                    return Err(error::missing_param("bash", field).into());
+                }
+                return Err(error::invalid_args("bash", msg).into());
+            }
+        };
+        let Some(command) = parsed.command.as_deref() else {
+            return Err(error::missing_param("bash", "command").into());
+        };
         if command.trim().is_empty() {
-            return Err("缺少 command 参数".into());
+            return Err(error::invalid_value(
+                "bash",
+                "command",
+                "\"\"",
+                "command 不能为空；填入要执行的 shell 命令后重新调用",
+            )
+            .into());
         }
-        let timeout = self.timeout.unwrap_or(DEFAULT_BASH_TIMEOUT);
+
+        // 超时：per-call > 构造器 > 默认，统一受上限截顶
+        let max_secs = BASH_MAX_TIMEOUT.as_secs_f64();
+        let timeout = match parsed.timeout {
+            Some(secs) => {
+                if !secs.is_finite() || secs <= 0.0 || secs > max_secs {
+                    return Err(error::invalid_value(
+                        "bash",
+                        "timeout",
+                        &format!("{secs}"),
+                        &format!(
+                            "timeout 必须是大于 0 且不超过 {} 秒的数；拆小命令或调低 timeout 后重新调用",
+                            BASH_MAX_TIMEOUT.as_secs()
+                        ),
+                    )
+                    .into());
+                }
+                Duration::from_secs_f64(secs).min(BASH_MAX_TIMEOUT)
+            }
+            None => self
+                .timeout
+                .unwrap_or(DEFAULT_BASH_TIMEOUT)
+                .min(BASH_MAX_TIMEOUT),
+        };
+
+        // 工作目录：per-call > 构造器 > 进程当前目录；越界按授权策略三态处理
+        let base = WorkDir::new(
+            self.work_dir
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+        );
+        let run_dir = match parsed
+            .working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => base.root().to_path_buf(),
+            Some(raw) => {
+                let (path, inside) = base.resolve_write_target(raw, "切换工作目录")?;
+                if !path.is_dir() {
+                    return Err(error::guide(
+                        &format!("尝试把 bash 的工作目录切到 \"{raw}\"，但它不是目录"),
+                        "目标路径存在但不是目录",
+                        "确认要进入的目录路径后重新调用，或省略 working_dir 使用默认工作目录",
+                    )
+                    .into());
+                }
+                if inside {
+                    path
+                } else {
+                    let Some(policy) = cx.get::<Arc<dyn PermissionPolicy>>().cloned() else {
+                        return Err(error::guide(
+                            &format!(
+                                "尝试把 bash 的工作目录切到基准目录外的 \"{raw}\"，但宿主未注入 PermissionPolicy"
+                            ),
+                            "越界工作目录需要宿主策略放行，当前没有可用的授权策略",
+                            "只使用工作目录内的 working_dir；或由宿主注入 PermissionPolicy 后重试",
+                        )
+                        .into());
+                    };
+                    match policy.decide("bash", &raw_args) {
+                        ApprovalDecision::Allow => path,
+                        ApprovalDecision::Prompt => {
+                            let mut details = json!({
+                                "working_dir": path.display().to_string(),
+                                "reason": "工作目录在基准目录之外",
+                                "recoverable": true,
+                            });
+                            if let Some(obj) = details.as_object_mut() {
+                                obj.insert("command".into(), json!(command));
+                                if let Some(j) = &parsed.justification {
+                                    obj.insert("justification".into(), json!(j));
+                                }
+                                if let Some(p) = &parsed.prefix_rule {
+                                    obj.insert("prefix_rule".into(), json!(p));
+                                }
+                            }
+                            return Ok(ToolResult::needs_input(ExternalInputRequest::new(
+                                "bash",
+                                raw_args.clone(),
+                                details,
+                            )));
+                        }
+                        ApprovalDecision::Forbid(reason) => {
+                            return Err(error::guide(
+                                &format!(
+                                    "尝试把 bash 的工作目录切到基准目录外的 \"{raw}\"，但宿主策略拒绝"
+                                ),
+                                &format!("宿主策略禁止该操作：{reason}（批准也无法继续）"),
+                                "不要重试同一操作；改用工作目录内的目录，或告知用户该路径被策略禁止",
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
+        };
 
         let mut cmd = tokio::process::Command::new("bash");
         cmd.arg("-c")
             .arg(command)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(dir) = &self.work_dir {
-            cmd.current_dir(dir);
+            .stderr(Stdio::piped())
+            .current_dir(&run_dir);
+        for (k, v) in &self.envs {
+            cmd.env(k, v);
         }
         #[cfg(unix)]
         {
@@ -97,56 +280,95 @@ impl Tool for Bash {
         }
         cmd.kill_on_drop(true);
 
-        let mut child = cmd.spawn().map_err(|e| format!("启动命令失败: {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            error::guide(
+                "启动 bash 执行命令时失败",
+                &error::with_detail("无法启动 bash 进程", e),
+                "检查系统是否提供 bash 可执行文件与执行权限后重试",
+            )
+        })?;
         let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         // 子进程是否已退出：读取侧据此收尾，不必等管道 EOF。
         let exited = Arc::new(AtomicBool::new(false));
+        // 超时置位：读取侧与等待侧看到它立即收尾，已读到的输出保留。
+        let stop = Arc::new(AtomicBool::new(false));
 
         // 边读边计数：超过上限的字节直接丢弃，绝不把整段输出留在内存里。
         // 三条流并行推进，且都不依赖「管道 EOF」与「SIGCHLD 事件投递」这两个外部信号：
         // 读取靠短超时轮询检查退出标志，等待靠 try_wait 轮询。
-        let fut = async {
-            let (out, err, status) = tokio::join!(
-                read_capped(stdout, &exited),
-                read_capped(stderr, &exited),
-                wait_poll(&mut child, &exited)
-            );
-            (out, err, status)
+        let fut = {
+            let exited = exited.clone();
+            let stop = stop.clone();
+            async move {
+                tokio::join!(
+                    read_capped(stdout, &exited, &stop),
+                    read_capped(stderr, &exited, &stop),
+                    wait_poll(&mut child, &exited, &stop)
+                )
+            }
         };
+        tokio::pin!(fut);
+        let sleep = tokio::time::sleep(timeout);
+        tokio::pin!(sleep);
 
-        let (stdout, stderr, status) = tokio::select! {
+        let selected = tokio::select! {
             _ = cx.cancelled() => {
                 kill_group(pid);
-                return Err("命令被取消".into());
+                return Err(error::cancelled("bash").into());
             }
-            r = tokio::time::timeout(timeout, fut) => match r {
-                Ok((out, err, status)) => {
-                    let status = status.map_err(|e| format!("执行命令失败: {e}"))?;
-                    (out, err, status)
-                }
-                Err(_) => {
-                    kill_group(pid);
-                    return Err(format!("命令超时（上限 {timeout:?}）").into());
+            r = &mut fut => Some(r),
+            _ = &mut sleep => None,
+        };
+
+        let (stdout, stderr, status) = match selected {
+            Some((out, err, status)) => {
+                let status = status.map_err(|e| {
+                    error::guide(
+                        "等待 bash 进程结束时失败",
+                        &error::with_detail("进程等待出错", e),
+                        "重新执行命令；若持续失败，改用其他方式完成并告知用户",
+                    )
+                })?;
+                (out, err, Some(status))
+            }
+            None => {
+                // 超时：置位标志并击杀进程组，再给读取侧一个宽限窗口取回已产生输出。
+                stop.store(true, Ordering::Relaxed);
+                kill_group(pid);
+                match tokio::time::timeout(Duration::from_millis(500), &mut fut).await {
+                    Ok((out, err, _)) => (out, err, None),
+                    Err(_) => ((Vec::new(), 0), (Vec::new(), 0), None),
                 }
             }
         };
 
         let (text, _dropped) = merge_output(stdout, stderr);
+        if status.is_none() {
+            return timeout_outcome(text, timeout.as_secs());
+        }
+        let status: ExitStatus = status.expect("非超时路径一定有退出状态");
         if status.success() {
-            Ok(ToolOutcome::Done(text))
+            Ok(ToolResult::text(text))
         } else {
             // 失败时同样把输出带回模型：编译错误、权限拒绝、路径不存在的原因都在这里，
-            // 只给退出码会让模型只能盲猜重试。
+            // 只给退出码会让模型只能盲猜重试。首行 `命令退出码 <code>` 冻结。
             let code = status.code().unwrap_or(-1);
-            if text.is_empty() {
-                Err(format!("命令退出码 {code}").into())
-            } else {
-                Err(format!("命令退出码 {code}\n{text}").into())
-            }
+            Err(error::command_failed(code, &text).into())
         }
     }
+}
+
+/// 超时收尾：已经产生的输出带回并标注不完整；一点输出都没有时给引导错误，
+/// 让模型自己决定拆小命令还是调大上限。
+fn timeout_outcome(text: String, secs: u64) -> Result<ToolResult, BoxError> {
+    if text.trim().is_empty() {
+        return Err(error::command_timeout(secs).into());
+    }
+    Ok(ToolResult::text(format!(
+        "{text}\n[已超时：超过 {secs} 秒被终止，输出可能不完整]"
+    )))
 }
 
 /// 读取轮询间隔：无数据时也按此周期醒来检查子进程是否已退出。
@@ -165,9 +387,16 @@ const WAIT_POLL_MAX: Duration = Duration::from_millis(50);
 async fn wait_poll(
     child: &mut tokio::process::Child,
     exited: &AtomicBool,
+    stop: &AtomicBool,
 ) -> std::io::Result<ExitStatus> {
     let mut delay = Duration::from_millis(5);
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "命令超时被终止",
+            ));
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 exited.store(true, Ordering::Relaxed);
@@ -186,8 +415,9 @@ async fn wait_poll(
 
 /// 读一个输出流，最多保留 `BASH_OUTPUT_LIMIT` 字节，其余只计数不落内存。
 ///
-/// 收尾条件有三个，任一满足即停：管道 EOF、读错误、`exited` 置位后超过 [`DRAIN_GRACE`]。
-async fn read_capped<R>(reader: Option<R>, exited: &AtomicBool) -> (Vec<u8>, u64)
+/// 收尾条件有四个，任一满足即停：管道 EOF、读错误、`exited` 置位后超过 [`DRAIN_GRACE`]、
+/// 超时置位（`stop`）——超时时已读到的部分照常返回。
+async fn read_capped<R>(reader: Option<R>, exited: &AtomicBool, stop: &AtomicBool) -> (Vec<u8>, u64)
 where
     R: AsyncRead + Unpin,
 {
@@ -199,6 +429,9 @@ where
     let mut buf = [0u8; 8192];
     let mut grace: Option<Instant> = None;
     loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if exited.load(Ordering::Relaxed) {
             let started = *grace.get_or_insert_with(Instant::now);
             if started.elapsed() >= DRAIN_GRACE {
@@ -260,7 +493,7 @@ mod tests {
     use super::*;
 
     use crate::context::{Cancel, Extensions};
-    use crate::runtime::{RunId, TaskId};
+    use crate::runtime::RunId;
 
     /// 永不置位的退出标志：模拟「子进程仍在运行」，读取只靠 EOF 收尾。
     fn live() -> AtomicBool {
@@ -290,35 +523,59 @@ mod tests {
     }
 
     fn cx() -> RunCx {
-        RunCx::new(
-            Cancel::new(),
-            Extensions::new(),
-            RunId::from("rt-test"),
-            TaskId::from("rt-test"),
-        )
+        RunCx::new(Cancel::new(), Extensions::new(), RunId::from("rt-test"))
     }
 
     async fn run(bash: &Bash, command: &str) -> Result<String, String> {
         let args = json!({ "command": command });
         match bash.execute(&cx(), args).await {
-            Ok(ToolOutcome::Done(out)) => Ok(out),
-            Ok(ToolOutcome::Suspend(_)) => panic!("bash 不应挂起"),
+            Ok(out) => {
+                assert!(out.request.is_none(), "bash 不应要求外部输入");
+                Ok(out.text)
+            }
             Err(e) => Err(e.to_string()),
         }
     }
 
     #[test]
-    fn metadata_matches_goagent() {
+    fn metadata_matches_design() {
         let bash = Bash::new();
         assert_eq!(bash.name(), "bash");
-        assert_eq!(
-            bash.description(),
-            "在 shell 中执行命令，返回标准输出与标准错误"
+        assert_eq!(bash.description(), DESC, "默认 description 应与常量一致");
+        assert!(
+            bash.description().chars().count() <= 1200,
+            "description 预算 ≤1200"
         );
         let schema = bash.parameters();
         assert_eq!(schema["properties"]["command"]["type"], "string");
+        for key in ["timeout", "working_dir", "justification", "prefix_rule"] {
+            assert!(
+                schema["properties"][key].is_object(),
+                "schema 应声明 {key}: {schema}"
+            );
+        }
         assert_eq!(schema["required"], json!(["command"]));
         assert_eq!(DEFAULT_BASH_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(BASH_MAX_TIMEOUT, Duration::from_secs(300));
+        assert!(!bash.supports_parallel(), "bash 有副作用，必须串行");
+    }
+
+    #[test]
+    fn with_description_and_env_builders() {
+        let bash = Bash::new()
+            .with_description(DESC_MINIMAL)
+            .with_env([("RICE_TEST_ENV", "v1")]);
+        assert_eq!(bash.description(), DESC_MINIMAL);
+        assert_eq!(bash.envs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn env_is_injected_and_inherits_process_env() {
+        let bash = Bash::new()
+            .with_env([("RICE_TEST_ENV", "v1")])
+            .timeout(Duration::from_secs(15));
+        let out = run(&bash, "echo \"$RICE_TEST_ENV\"").await.unwrap();
+        assert!(out.contains("v1"), "应注入环境变量: {out:?}");
     }
 
     #[tokio::test]
@@ -359,11 +616,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn per_call_working_dir_overrides_constructor() {
+        let base = std::env::temp_dir().join(format!("rice-bash-wd-{}", std::process::id()));
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let bash = Bash::new().work_dir(&base).timeout(Duration::from_secs(15));
+        let args = json!({"command": "pwd", "working_dir": "sub"});
+        let out = bash.execute(&cx(), args).await.unwrap().text;
+        assert_eq!(
+            std::fs::canonicalize(out.trim()).unwrap(),
+            std::fs::canonicalize(&sub).unwrap(),
+            "per-call working_dir 应覆盖构造器"
+        );
+        // 越界 working_dir：无策略 → 引导错误
+        let err = bash
+            .execute(&cx(), json!({"command": "pwd", "working_dir": ".."}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("未注入 PermissionPolicy"), "得到 {err}");
+        // 不存在的目录
+        let err = bash
+            .execute(&cx(), json!({"command": "pwd", "working_dir": "nope"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error::is_guided(&err), "得到 {err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn per_call_timeout_overrides_constructor_and_rejects_invalid() {
+        let bash = Bash::new().timeout(Duration::from_secs(30));
+        let start = Instant::now();
+        let err = bash
+            .execute(&cx(), json!({"command": "sleep 30", "timeout": 0.3}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "per-call timeout 应生效"
+        );
+        assert!(err.contains("超时"), "得到 {err}");
+        assert!(error::is_guided(&err), "超时应给引导: {err}");
+
+        for bad in [json!(0), json!(-1), json!(301)] {
+            let err = bash
+                .execute(&cx(), json!({"command": "echo hi", "timeout": bad}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("timeout 必须是大于 0 且不超过 300 秒"),
+                "得到 {err}"
+            );
+            assert!(error::is_guided(&err));
+        }
+    }
+
+    #[test]
+    fn timeout_outcome_branches() {
+        // 纯函数：超时收尾的两条分支不依赖子进程调度，断言 100% 确定。
+        let ok = timeout_outcome("partial-line\n".to_string(), 2).unwrap();
+        assert_eq!(
+            ok.text,
+            "partial-line\n\n[已超时：超过 2 秒被终止，输出可能不完整]"
+        );
+        let err = timeout_outcome("  \n\t ".to_string(), 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("超过 2 秒未完成"), "得到 {err}");
+        assert!(err.contains("没有产生任何输出"), "得到 {err}");
+        assert!(error::is_guided(&err), "无输出超时应给引导: {err}");
+    }
+
+    #[tokio::test]
+    async fn timeout_with_partial_output_returns_done_with_marker() {
+        // 端到端只校验「真实链路把已读到的输出带回来」。超时给到 2 秒：整套测试
+        // 并发跑满时，进程启动 + 首次 read 可能被推迟到数百毫秒，余量吸收这段延迟，
+        // 不靠它断言任何耗时上限；两条收尾分支的确定性断言在 timeout_outcome_branches。
+        let bash = Bash::new().timeout(Duration::from_millis(2000));
+        let out = bash
+            .execute(&cx(), json!({"command": "echo before-timeout; sleep 30"}))
+            .await
+            .unwrap()
+            .text;
+        assert!(out.contains("before-timeout"), "应保留已产生输出: {out}");
+        assert!(
+            out.contains("[已超时：超过 2 秒被终止，输出可能不完整]"),
+            "得到 {out}"
+        );
+    }
+
+    #[tokio::test]
     async fn read_capped_keeps_limit_and_counts_dropped() {
         // 512 KiB（2 倍上限）：读取必须边读边丢，不能先整段进内存再截断。
-        // 直接喂内存 reader，不经子进程：该断言只考察读取层的截断与计数。
         let payload = vec![b'a'; 512 * 1024];
-        let (kept, dropped) = read_capped(Some(&payload[..]), &live()).await;
+        let stop = AtomicBool::new(false);
+        let (kept, dropped) = read_capped(Some(&payload[..]), &live(), &stop).await;
         assert_eq!(kept.len(), BASH_OUTPUT_LIMIT, "保留量应恰为上限");
         assert_eq!(
             dropped,
@@ -386,12 +737,27 @@ mod tests {
 
     #[tokio::test]
     async fn read_capped_handles_no_stream_and_short_output() {
-        let (kept, dropped) = read_capped::<&[u8]>(None, &live()).await;
+        let stop = AtomicBool::new(false);
+        let (kept, dropped) = read_capped::<&[u8]>(None, &live(), &stop).await;
         assert!(kept.is_empty() && dropped == 0);
 
-        let (kept, dropped) = read_capped(Some(&b"hello"[..]), &live()).await;
+        let (kept, dropped) = read_capped(Some(&b"hello"[..]), &live(), &stop).await;
         assert_eq!(kept, b"hello");
         assert_eq!(dropped, 0, "未超上限时不得计入丢弃");
+    }
+
+    #[tokio::test]
+    async fn read_capped_stops_on_stop_flag_with_partial_data() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        let (kept, _dropped) = read_capped(Some(NoEof { left: 100 }), &live(), &stop).await;
+        assert_eq!(kept.len(), 100, "超时置位前到达的数据必须保留");
+        assert!(start.elapsed() < Duration::from_secs(2), "置位后应尽快收尾");
     }
 
     #[tokio::test]
@@ -404,8 +770,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             flag.store(true, Ordering::Relaxed);
         });
+        let stop = AtomicBool::new(false);
         let start = Instant::now();
-        let (kept, _dropped) = read_capped(Some(NoEof { left: 100 }), &exited).await;
+        let (kept, _dropped) = read_capped(Some(NoEof { left: 100 }), &exited, &stop).await;
         let elapsed = start.elapsed();
         assert_eq!(kept.len(), 100, "置位前到达的数据必须被读入");
         assert!(
@@ -424,8 +791,9 @@ mod tests {
             .spawn()
             .expect("spawn bash");
         let exited = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
         let start = Instant::now();
-        let status = wait_poll(&mut child, &exited)
+        let status = wait_poll(&mut child, &exited, &stop)
             .await
             .expect("wait_poll 应返回退出状态");
         assert_eq!(status.code(), Some(7));
@@ -447,6 +815,7 @@ mod tests {
             start.elapsed()
         );
         assert!(err.contains("超时"), "错误应携带超时语义，得到 {err}");
+        assert!(err.contains("下一步我应该"), "超时应给引导，得到 {err}");
     }
 
     #[tokio::test]
@@ -474,12 +843,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_token_kills_running_command() {
         let cancel = Cancel::new();
-        let cx = RunCx::new(
-            cancel.clone(),
-            Extensions::new(),
-            RunId::from("rt-test"),
-            TaskId::from("rt-test"),
-        );
+        let cx = RunCx::new(cancel.clone(), Extensions::new(), RunId::from("rt-test"));
         let bash = Bash::new().timeout(Duration::from_secs(30));
         let task = tokio::spawn(async move {
             let args = json!({"command": "sleep 30"});
@@ -493,19 +857,18 @@ mod tests {
         cancel.cancel();
         let err = task.await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(5), "取消应尽快生效");
-        assert!(err.contains("取消"), "取消应返回取消错误，得到 {err}");
+        assert!(
+            err.contains("收到取消信号"),
+            "取消应返回取消引导，得到 {err}"
+        );
+        assert!(err.contains("下一步我应该"), "得到 {err}");
     }
 
     #[tokio::test]
     async fn pre_cancelled_token_returns_cancelled_without_running() {
         let cancel = Cancel::new();
         cancel.cancel();
-        let cx = RunCx::new(
-            cancel,
-            Extensions::new(),
-            RunId::from("rt-test"),
-            TaskId::from("rt-test"),
-        );
+        let cx = RunCx::new(cancel, Extensions::new(), RunId::from("rt-test"));
         let marker =
             std::env::temp_dir().join(format!("rice-bash-precancel-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
@@ -515,14 +878,19 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert_eq!(err, "命令被取消");
+        assert!(
+            err.starts_with("我执行 bash 时收到取消信号，已停止。"),
+            "得到 {err}"
+        );
         assert!(!marker.exists(), "已取消时不得真正执行命令");
     }
 
     #[tokio::test]
-    async fn non_zero_exit_code_is_error() {
+    async fn non_zero_exit_code_is_guided_and_keeps_frozen_first_line() {
         let err = run(&Bash::new(), "exit 7").await.unwrap_err();
-        assert_eq!(err, "命令退出码 7");
+        assert!(err.starts_with("命令退出码 7\n"), "首行冻结，得到 {err:?}");
+        assert!(err.contains("命令以非零状态退出且没有输出"), "得到 {err}");
+        assert!(err.contains("下一步我应该："), "得到 {err}");
     }
 
     #[tokio::test]
@@ -536,17 +904,30 @@ mod tests {
         );
         assert!(err.contains("boom"), "stdout 应随错误返回，得到 {err:?}");
         assert!(err.contains("bang"), "stderr 应随错误返回，得到 {err:?}");
+        assert!(
+            err.contains("原因：命令以非零状态退出（退出码 3）。"),
+            "得到 {err:?}"
+        );
+        assert!(err.contains("下一步我应该："), "得到 {err:?}");
     }
 
     #[tokio::test]
-    async fn empty_or_missing_command_is_rejected() {
+    async fn empty_or_missing_command_is_guided() {
         let err = run(&Bash::new(), "  ").await.unwrap_err();
-        assert!(err.contains("缺少 command"), "空命令应被拒绝，得到 {err}");
+        assert!(
+            err.starts_with("我调用 bash 时参数 \"command\" 取值 \"\" 不在允许范围。"),
+            "得到 {err}"
+        );
+        assert!(err.contains("command 不能为空"), "得到 {err}");
+        assert!(err.contains("下一步我应该："), "得到 {err}");
         let err = match Bash::new().execute(&cx(), json!({})).await {
             Ok(_) => panic!("缺少 command 参数应报错"),
             Err(e) => e.to_string(),
         };
-        assert_eq!(err, "缺少 command 参数");
+        assert_eq!(
+            err,
+            "我调用 bash 时缺少参数 \"command\"。\n下一步我应该：按工具参数说明补齐 command 后重新调用。"
+        );
     }
 
     #[test]

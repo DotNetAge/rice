@@ -1,5 +1,10 @@
 # rice 待办
 
-- 终止语义定型（需 owner 决策）：`Aborted` 走 `Ok(Outcome::Aborted)`，`MaxIterations` 走 `Err(Error::MaxIterations)`，两者都是「循环正常走完但没给答案」。要么 `Outcome` 加第四态，要么 `Aborted` 也进 `Err`。验收：`Outcome`/`Error`/`StopReason` 三处语义一致，且 `DESIGN.md` 3.4/5.1、`USAGE.md` 十、`AGENTS.md` 3 同步。卡点：与「对齐 goagent」红线冲突，必须先由 owner 选边。
-- 每轮请求的全量上下文拷贝（需 owner 决策）：`round()` 每次 `messages.to_vec()` + `tools.to_vec()` 交给 `ChatRequest`，N 轮工具循环是 O(n²)。可行解是把 `ChatRequest.messages` 改成 `Arc<[Message]>` 或 `Arc<Vec<Message>>`（内核侧 `Arc::make_mut` 在无外部持有时可原地追加）。验收：10 轮会话的累计拷贝量从 O(n²) 降到 O(n)，且公开 API 变更同步 `DESIGN.md` 四/5.2、`USAGE.md`、`AGENTS.md` 3。卡点：这是公开 trait 签名变更，破坏下游 `Llm` 实现。
-- 公开枚举是否加 `#[non_exhaustive]`（需 owner 决策）：当前 `Error`/`Event`/`Outcome`/`HookResult`/`ToolOutcome`/`Chunk`/`Status` 全部可扩展但未标注，加变体即破坏下游 match。倾向：`Error` 加（错误变体是实现细节，下游不应穷尽）；`Event`/`Outcome`/`HookResult`/`ToolOutcome` 不加（穷尽 match 才能让编译器在新语义出现时强制宿主处理）。验收：`AGENTS.md` 3 给出逐类型的取舍理由。
+## 一、待实施（已拍板，代码未动）
+
+1. **会话模块落地（`DESIGN-SESSION.md` 阶段 A）**：`FileSession` 本体（JSONL 追加、`create_new` 原子创建、`open` 反向读恢复 `next_seq`、`list`、残行截断、中间坏行报错、append 默认 fsync 可关）与 `.agents/sessions/` 目录创建 + `.gitignore` 未忽略时告警。
+2. **大对象路径引用（与第 1 项一起做，不单独提前）**：`Message` 侧新增「原文件 + 引用」的图片承载（当前 `Part::Image` 内嵌 base64），由会话层落盘时把 inline 换成引用，请求组装时由传输层按路径读文件编码。破坏性变更，需连同 OpenAI 线格式、`read` 读图、内核图片通道与相关测试一起改；当前代码保持内嵌 base64，等 `FileSession` 落地时同一批改。指针：`DESIGN-SESSION.md` §8.3、§九。
+
+## 二、可选增强
+
+3. **零额外轮次的授权执行**：现为「重入式」——工具发请求、运行收尾、宿主补答复、模型下一轮重调。若将来想省掉那一轮，需要内核提供 resume-execute 能力（宿主批准后由内核用原参数执行并按真实结果续跑）。当前明确不做，指针：`DESIGN.md` §5.3。

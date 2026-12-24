@@ -1,18 +1,20 @@
 # 工具开发指南
 
-说明如何为 `rice` 编写自定义工具：`Tool` 协议、返回值三态、参数校验、上下文读取、取消、挂起授权、`Toolbox` 与自定义 `ToolExecutor`。配套可运行示例为 `examples/tool_guide.rs`。
+说明如何为 `rice` 编写自定义工具：`Tool` 协议、返回值的三种配料、参数校验、上下文读取、取消、授权请求、`Toolbox` 与自定义 `ToolExecutor`。配套可运行示例为 `examples/tool_guide.rs`。
 
-相关文档：[USAGE.md](USAGE.md)（库使用）、[HOOK_GUIDE.md](HOOK_GUIDE.md)（钩子）、[DESIGN.md](DESIGN.md)（设计）。
+> 本文与源码同步描述：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、`tools::error` 三段式回执。`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write` / `task_list` / `ask_user`；`skill`（内核 `src/skill.rs`）由宿主实现 `SkillRegistry` 后经 `Toolkit` 或 `.tool(...)` 注册。派发与多 Agent 编排不在本库（`DESIGN.md` §九）。
+
+相关文档：[USAGE.md](USAGE.md)（库使用）、[HOOK_GUIDE.md](HOOK_GUIDE.md)（钩子）、[DESIGN.md](DESIGN.md)（设计）、[DESIGN-TOOLS.md](DESIGN-TOOLS.md)（参考工具集）。
 
 ## 一、工具在循环中的位置
 
-内核每轮把模型返回的 `tool_calls` 串行交给 `ToolExecutor` 执行：
+内核每轮把模型返回的 `tool_calls` 按顺序交给 `ToolExecutor` 执行；连续只读工具（`supports_parallel=true`）可并发，结果与事件仍按原始调用顺序回填，写类与「要问人」的类保持串行：
 
 1. 内核先用 `serde_json` 解析模型给出的 `arguments` 文本；空或全空白按 `{}` 处理，非法 JSON 则不调用工具，直接生成一条失败的工具结果。
-2. 调用 `executor.execute(cx, name, args)`；执行过程与取消令牌竞速。
-3. 根据返回的 `ToolOutcome` 或错误决定后续：
-   - `Done(text)`：发 `ToolExecEnd { success: true, result: text }`，把 `text` 原样作为 `role=tool` 消息写入上下文，继续执行下一个工具或进入下一轮。
-   - `Suspend(request)`：发 `MessagesSnapshot`、`Suspend`、`Complete`、`Stop(Suspended)`，返回 `Outcome::Suspended`，本轮不再执行剩余工具。
+2. 调用 `executor.execute(cx, name, args)`；执行过程与取消令牌竞速，并外包 panic 兜底（`catch_unwind`）。
+3. 根据返回的 `ToolResult` 或错误决定后续（三种配料走同一条出口）：
+   - `Ok(ToolResult { text, images, request: None })`：发 `ToolExecEnd { success: true, result: text }`，把 `text` 原样作为 `role=tool` 消息写入上下文，继续执行下一个工具或进入下一轮；`images` 暂存，整轮工具结束后追加为一条 user 图片消息（不进 `ToolExecEnd`）。
+   - `Ok(ToolResult { request: Some(req), .. })`：发 `ToolExecStart`、`NeedsInput`、`Complete`、`Stop(needs_input)`，返回 `Outcome::Stopped { reason: NeedsInput, request: Some(req), .. }`；本轮不再执行剩余工具，也不发 `ToolExecEnd`（提前退出前先把已暂存图片追加进上下文）。
    - `Err(e)`：发 `ToolExecEnd { success: false, error: Some(e.to_string()) }`，把 `工具执行失败: <e>` 作为 `role=tool` 消息写入上下文，循环继续。
 
 工具返回 `Err` 不会终止运行，也不会让 `run()` 返回 `Err`；它是给模型的反馈，模型可以据此修正参数或换一种做法。
@@ -21,7 +23,7 @@
 
 ```rust
 use async_trait::async_trait;
-use rice::{BoxError, RunCx, Tool, ToolOutcome};
+use rice::{BoxError, RunCx, Tool, ToolResult};
 use serde_json::{Value, json};
 
 struct WordCount;
@@ -46,13 +48,15 @@ impl Tool for WordCount {
         })
     }
 
-    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
+    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         let Some(text) = args.get("text").and_then(Value::as_str) else {
             return Err("缺少 text 参数（必须是字符串）".into());
         };
         let chars = text.chars().count();
         let words = text.split_whitespace().count();
-        Ok(ToolOutcome::Done(format!("字符数: {chars}, 词数: {words}")))
+        Ok(ToolResult::text(format!(
+            "字符数: {chars}, 词数: {words}"
+        )))
     }
 }
 ```
@@ -66,48 +70,52 @@ let out = Agent::ask("统计 hello rust world 的字符数和词数")
     .await?;
 ```
 
-### 2.1 四个方法
+### 2.1 五个方法
 
 | 方法 | 作用 | 注意 |
 |---|---|---|
 | `name(&self) -> &str` | 工具名，模型调用时使用 | 稳定、唯一；`Toolbox` 中重名时后注册覆盖先注册；`ToolSpec` 按名称排序 |
 | `description(&self) -> &str` | 工具用途说明，发给模型 | 写清“做什么、什么时候用、限制是什么”，模型据此决定是否调用 |
 | `parameters(&self) -> Value` | JSON Schema 形式的参数定义 | 顶层应为 `{"type": "object", "properties": {...}, "required": [...]}`；标准 JSON Schema 字段最稳妥 |
-| `async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError>` | 执行工具 | 必须自己校验 `args`；不要 `unwrap`；错误通过 `Err` 返回 |
+| `async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError>` | 执行工具 | 必须自己校验 `args`；不要 `unwrap`；可恢复失败通过 `Err` 返回 |
+| `fn supports_parallel(&self) -> bool`（默认 `false`） | 声明是否可与同轮其它只读工具并发 | 只有只读、无副作用、不问人的工具才返回 `true`；写类与问人类的保持 `false` |
 
 `Tool` 要求 `Send + Sync + 'static`，工具实例会被移动进 `Agent`。需要跨调用保存状态时用内部可变性（`Arc<Mutex<_>>`、原子类型等），不要依赖 `&mut self`（`execute` 只拿到 `&self`）。
 
-## 三、返回值三态
+## 三、返回值：一种类型，三种配料
 
-### 3.1 `ToolOutcome::Done(String)`
+`Tool::execute` 只有一种成功形态 `Ok(ToolResult)`，以及一种可恢复失败 `Err(BoxError)`。`ToolResult` 的三个字段是配料，不是三个变体。
 
-- 文本原样作为工具结果发给模型；`ToolExecEnd` 的 `success` 恒为 `true`，`result` 为该文本。
+### 3.1 `ToolResult { text, images }`
+
+- `text` 与 `images`：`text` 原样作为工具结果发给模型；`ToolExecEnd` 的 `success` 恒为 `true`，`result` 为 `text`（不含图片）。
+- `images` 是视觉附件（`ImageData { mime, data }`，`data` 为 base64）：内核在整轮工具调用结束后追加一条 user 图片消息；`ToolExecEnd` 不携带图片，宿主从 `Outcome.messages` 读取。文本分支必须告诉模型「图像在紧随其后的消息里」。
 - 即使文本内容表达的是业务失败，事件层仍是 `success=true`；如果希望 `success=false`，应返回 `Err`。
-- 输出会进入上下文并在后续每一轮重新发送，务必精简；长输出请自行截断并说明截断。
+- 输出会进入上下文并在后续每一轮重新发送，务必精简；长输出请自行截断并说明截断。内核会对超过 25000 字符的 `text` 做头尾保留（中间插 `…已截断 N 字符；请缩小范围后重试…`），`images` 不动。
 - 空字符串是合法的，模型会收到空结果。
 
-### 3.2 `ToolOutcome::Suspend(ExternalInputRequest)`
+### 3.2 `request: Some(ExternalInputRequest)` —— 要人回答
 
-工具需要外部输入（人工授权、补充信息）时返回挂起，而不是阻塞等待：
+工具需要外部输入（人工授权、补充信息）时，把请求装进结果返回，**不要阻塞等待**：
 
 ```rust
 use rice::ExternalInputRequest;
 
-async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
-    Ok(ToolOutcome::Suspend(ExternalInputRequest::permission(
+async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+    Ok(ToolResult::needs_input(ExternalInputRequest::new(
         "delete_file",
         args,
-        json!({"reason": "删除文件不可恢复，需要用户确认"}),
+        json!({"reason": "删除文件不可恢复，需要用户确认", "recoverable": true}),
     )))
 }
 ```
 
-- `ExternalInputRequest::permission(tool, args, details)` 创建 `kind="permission"` 的请求；`ask_user` 创建 `kind="ask_user"` 的请求，`details` 可放问题列表等宿主自定义信息。
-- `tool_call_id` 在构造时为空，由内核在挂起时回填为对应 `tool_calls[i].id`。
-- 挂起后循环立即返回 `Outcome::Suspended { request, messages, .. }`；不发送 `ToolExecEnd`，不执行同轮剩余工具。
-- 恢复时内核**不会**自动重跑该工具。宿主批准后应自行执行动作，把结果或拒绝原因写成 `Message::tool(&request.tool_call_id, ...)` 追加到 `messages`，再用 `Agent::resume(history)` 续跑。完整流程见 [USAGE.md](USAGE.md) 第八节与 `examples/custom_tool.rs`。
+- `ExternalInputRequest::new(tool, args, details)` 只描述「要问什么」；`details` 放宿主自定义信息（授权范围、问题列表等），必须可序列化——它要跨进程、跨语言边界（GUI / TUI / WebSocket）。`ask_user` 在 `details.questions` 放归一化后的 `[{id, header, question, options}]`。
+- `tool_call_id` 在构造时为空，由内核在收尾前回填为对应 `tool_calls[i].id`。
+- 返回请求之后，内核立即把本次运行正常收尾：`Outcome::Stopped { reason: NeedsInput, request: Some(req), .. }`；不发 `ToolExecEnd`，不执行同轮剩余工具，这一轮也不提交。
+- 宿主补答复的方式：在 `out.messages()` 副本上追加 `Message::tool(&req.tool_call_id, reply.as_tool_text())`，再 `Agent::resume(history)` 重起一次运行。完整流程见 [USAGE.md](USAGE.md) 第八节与 `examples/custom_tool.rs`。
 
-挂起适用于“需要人决定是否放行”的工具；不要用 `std::thread::sleep` 或轮询等外部输入，那会占住循环且无法被取消。
+请求适用于「需要人决定是否放行」的工具；不要用 `std::thread::sleep` 或轮询等外部输入，那会占住循环且无法被取消。
 
 ### 3.3 `Err(BoxError)`
 
@@ -120,15 +128,22 @@ async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxErro
 
 内核把错误转成 `工具执行失败: <错误 Display>` 回传模型，并发出 `ToolExecEnd { success: false, error: Some(...) }`。错误信息应写清“哪里错了、模型可以怎么改”，例如 `缺少 text 参数（必须是字符串）` 比 `invalid args` 更有用。
 
+内置工具（含 `bash`）统一用 `tools::error` 构造三段式回执（动作 / 原因 / 下一步；原因即错误本身时可省原因行），自定义工具建议照此格式：
+
+```text
+我调用 read 时缺少参数 "file_path"。
+下一步我应该：按工具参数说明补齐 file_path 后重新调用。
+```
+
 注意区分：
 
 | 场景 | 返回 | 模型看到 | 事件 `success` |
 |---|---|---|---|
-| 正常完成 | `Ok(Done(text))` | `text` | `true` |
+| 正常完成 | `Ok(ToolResult::text(text))` | `text` | `true` |
 | 业务上拒绝/参数错误 | `Err(e)` | `工具执行失败: <e>` | `false` |
-| 需要人工决策 | `Ok(Suspend(request))` | 循环挂起，等待宿主 | 不发 `ToolExecEnd` |
+| 需要人回答 | `Ok(ToolResult::needs_input(request))` | 本次运行收尾，等宿主补答复 | 不发 `ToolExecEnd` |
 
-内核不捕获 panic；`unwrap()`、越界索引、除零会让任务 panic。所有外部输入都要先校验再使用。
+工具 MUST 自行避免 panic；内核用 `futures::FutureExt::catch_unwind` 兜底，把 panic 转成带「下一步」的错误文本回传模型，run 不中断——但兜底不是许可：`unwrap()`、越界索引、除零仍属缺陷。
 
 ## 四、参数解析
 
@@ -141,7 +156,7 @@ async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxErro
 2. 工具自己从 `Value` 取字段并校验类型：
 
 ```rust
-async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
+async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
     let Some(text) = args.get("text").and_then(Value::as_str) else {
         return Err("缺少 text 参数（必须是字符串）".into());
     };
@@ -164,7 +179,6 @@ async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxErro
 |---|---|
 | `cx.get::<T>()` | 读取宿主通过 `.value(v)` 注入的值；按类型为键，未注入返回 `None` |
 | `cx.run_id()` | 本次运行实例 ID |
-| `cx.task_id()` | 本次任务归属 ID |
 | `cx.is_cancelled()` | 是否已请求取消 |
 | `cx.cancelled().await` | 等待取消发生（可多次 await） |
 
@@ -203,7 +217,7 @@ impl Tool for ReadFile {
         })
     }
 
-    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolOutcome, BoxError> {
+    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         let Some(rel) = args.get("path").and_then(Value::as_str) else {
             return Err("缺少 path 参数（必须是字符串）".into());
         };
@@ -222,7 +236,7 @@ impl Tool for ReadFile {
         let total = content.chars().count();
         let shown: String = content.chars().take(2000).collect();
         let suffix = if total > 2000 { "\n[内容过长，已截断]" } else { "" };
-        Ok(ToolOutcome::Done(format!("{shown}{suffix}")))
+        Ok(ToolResult::text(format!("{shown}{suffix}")))
     }
 }
 ```
@@ -246,9 +260,9 @@ tokio::select! {
 ```
 
 - 启动了子进程的工具应在取消或超时时终止子进程及其进程组，避免残留；内置 `Bash` 即采用进程组击杀。
-- 取消是协作式的：future 被丢弃后，已经发生的外部副作用不会回滚；高风险操作应先挂起等待授权，再执行。
+- 取消是协作式的：future 被丢弃后，已经发生的外部副作用不会回滚；高风险操作应先发出授权请求，待宿主确认后再执行。
 
-超时由工具自己负责：`Bash` 默认 `120s`（可通过 `Bash::timeout` 调整）；自定义工具如果执行外部调用，建议用 `tokio::time::timeout` 包住并返回可读的错误（如 `命令超时（上限 2s）`），不要把超时交给模型重试碰运气。
+超时由工具自己负责：`Bash` 默认 `120s`（构造器 `Bash::timeout` 或 per-call `timeout` 调整，上限 `300s`）；自定义工具如果执行外部调用，建议用 `tokio::time::timeout` 包住并返回可读的错误（如 `我执行命令时超时，超过 2 秒未完成。\n下一步我应该：把命令拆成更小的步骤后重试。`），不要把超时交给模型重试碰运气。
 
 ## 七、注册与执行器
 
@@ -287,7 +301,7 @@ if let Some(tool) = toolbox.get("word_count") {
 
 ```rust
 use async_trait::async_trait;
-use rice::{BoxError, RunCx, ToolExecutor, ToolOutcome, ToolSpec, Toolbox};
+use rice::{BoxError, RunCx, ToolExecutor, ToolResult, ToolSpec, Toolbox};
 
 struct LoggingExecutor {
     inner: Toolbox,
@@ -295,13 +309,18 @@ struct LoggingExecutor {
 
 #[async_trait]
 impl ToolExecutor for LoggingExecutor {
-    async fn execute(&self, cx: &RunCx, name: &str, args: Value) -> Result<ToolOutcome, BoxError> {
+    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         println!("[executor] 调用 {name}，参数 {args}");
         self.inner.execute(cx, name, args).await
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
         self.inner.tools()
+    }
+
+    // 自定义执行器默认不支持并发；需要时按名称声明，内核只对连续只读批次并发。
+    fn supports_parallel(&self, name: &str) -> bool {
+        self.inner.supports_parallel(name)
     }
 }
 ```
@@ -321,6 +340,7 @@ let out = Agent::ask("...")
 
 - 注入 `.executor(...)` 后，内置 `Toolbox` 不再创建，`.tool()` 注册的工具会被忽略（不会报错，也不会发给模型）。
 - `tools()` 返回的 `Vec<ToolSpec>` 就是发给模型的工具定义；默认实现返回空，模型将看不到任何工具。自定义执行器必须自行返回完整定义。
+- `supports_parallel(name)` 默认返回 `false`（串行）；只有连续声明 `true` 的调用才会并发，结果仍按调用顺序回填。
 - `execute()` 必须自己按名称分发；未注册名称建议返回与内置一致的 `rice: 未注册工具 "<name>"`。
 - `ToolExecutor` 要求 `Send + Sync + 'static`，执行器随 `Agent` 移动，不能借用局部数据。
 
@@ -338,38 +358,69 @@ let bash = Bash::new()
 | 项 | 行为 |
 |---|---|
 | 工具名 | `bash` |
-| 参数 | `{"command": "<shell 命令>"}`，`command` 缺失或空白返回 `Err("缺少 command 参数")` |
+| 参数 | `command`（必填）；可选 `timeout`（秒，上限 `300`）、`working_dir`（须在基准目录内）、`justification`、`prefix_rule` |
+| 参数校验 | 缺 `command` → `missing_param` 三段式；空白 → `invalid_value` 三段式 |
 | 执行方式 | `bash -c <command>` |
-| 工作目录 | `work_dir` 指定；未指定继承当前进程 |
-| 默认超时 | `120s`，超时终止整个进程组并返回错误 |
+| 工作目录 | 构造器 `work_dir` 或 per-call `working_dir`（per-call 优先，须在基准目录内）；都未指定继承当前进程 |
+| 默认超时 | 构造器 `timeout`（缺省 `120s`），per-call `timeout` 覆盖，最终受 `300s` 上限；超时终止整个进程组 |
+| 超时行为 | 有部分输出：返回 `Done` 并带 `[已超时：超过 N 秒被终止，输出可能不完整]`；无输出：`command_timeout` 三段式 |
 | 输出上限 | `256 KiB`（`262144` 字节），边读边丢、超出部分不占内存，末尾标注 `[输出超过 262144 字节上限，已截断，丢弃 N 字节]` |
-| 失败判定 | 退出码非 0 返回 `Err`，首行 `命令退出码 <code>`，其后附完整输出 |
-| 取消 | 监听 `cx.cancelled()`，取消时杀掉进程组并返回 `Err("命令被取消")` |
+| 失败判定 | 退出码非 0 返回 `Err`，首行 `命令退出码 <code>`，其后附完整输出，再接原因与下一步（`tools::error::command_failed`） |
+| 取消 | 监听 `cx.cancelled()`，取消时杀掉进程组并返回 `error::cancelled("bash")` 三段式 |
+| 环境注入 | 构造器 `Bash::with_env([("FOO", "bar")])` 追加/覆盖子进程环境变量；默认继承当前进程 |
 | 等待方式 | `try_wait` 轮询（5→50ms 退避），不用 `Child::wait()`：后者依赖退出通知投递到当前 runtime，多 runtime 场景下会被拖到超时值 |
 | 收尾 | 输出读取不等管道 EOF：子进程退出后最多再汲取 300ms，避免孙进程持有写端导致永不结束 |
-| 平台 | 仅 native 目标；WASM 目标不编译 `tools` 模块 |
-| 安全 | 不做命令白名单校验，模型给出的命令会直接执行；需要授权门控时包一层自定义 `Tool`，先返回挂起再执行 |
+| 平台 | 仅 native 目标；WASM 目标不编译 `bash`、`file`/`ask_user`/`toolkit`，但 `tools::error` 与 `task` 跨平台 |
+| 安全 | 不做命令白名单校验，模型给出的命令会直接执行；`working_dir` 不是沙箱（命令内 `cd ..`、绝对路径仍可离开）；需要授权门控时包一层自定义 `Tool`，先返回授权请求再执行 |
 
-`stdout` 与 `stderr` 依次拼接后作为结果文本返回（先 `stdout` 后 `stderr`，不保证按时间交错）。退出码非 0 时错误文本为 `命令退出码 <code>\n<完整输出>`：命令失败的原因（编译错误、权限拒绝、路径不存在）都在输出里，只给退出码会让模型盲猜重试。
+`stdout` 与 `stderr` 依次拼接后作为结果文本返回（先 `stdout` 后 `stderr`，不保证按时间交错）。退出码非 0 时错误文本首行为 `命令退出码 <code>`，其后是完整输出：命令失败的原因（编译错误、权限拒绝、路径不存在）都在输出里，只给退出码会让模型盲猜重试；在输出后再追加原因与下一步。`justification` 与 `prefix_rule` 在 `Prompt` 时随 `request.details` 交给宿主审批界面。
 
-## 九、编写建议
+## 九、参考工具集（`tools` feature）
+
+`DESIGN-TOOLS.md` 是参考工具集的完整规格；本节只列使用入口。`tools` feature 默认关闭，开启后经 `Toolkit` 一次装配：
+
+```rust
+use std::sync::Arc;
+use rice::tools::{MemoryFileState, Preset, Toolkit};
+use rice::tools::state::{FileState, TaskStore};
+use rice::tools::memory::MemoryTaskStore;
+
+let agent = Toolkit::new(workdir)
+    .file_state(Arc::new(MemoryFileState::new()) as Arc<dyn FileState>)
+    .tasks(Arc::new(MemoryTaskStore::new()) as Arc<dyn TaskStore>)
+    .preset(Preset::Full)
+    .install(Agent::ask("整理一下这个项目的待办"));
+```
+
+| 预设 | 注册的工具 |
+|---|---|
+| `Preset::Minimal` | `bash` `read` `write` `edit` |
+| `Preset::Standard`（默认） | Minimal + `ls` `grep` `glob` |
+| `Preset::Full` | Standard + `task_write` `task_list` `ask_user`；注入 `skills(registry)` 时再加 `skill`，未注入则跳过 |
+
+- **文件类**：`ls` `read`（支持读图，需 `with_image_reading(true)`）`grep` `glob` 只读，声明 `supports_parallel() = true`；`write` `edit` 写前校验（注入 `FileState` 时）、受保护路径硬拒绝、工作目录外写走 `PermissionPolicy` 三态。上限集中在 `FileLimits`（各字符预算 20000，低于内核 `TOOL_RESULT_MAX_CHARS = 25000`）。
+- **任务类**（`task_write` / `task_list`）：全量替换清单（无 id、无状态机），回执只给摘要；`TaskStore` 未注入时返回 `missing_context` 引导错误。`Toolkit::task_tools(agent)` 可单独追加这两个工具。
+- **提问类**（`ask_user`）：只负责发出请求，不做 UI；一次 1–3 题、每题 2–3 个互斥选项、`header` ≤12 字符，`details.questions` 为归一化后的问题列表。约束：同轮只会有第一个请求生效，其余被丢弃（`DESIGN-TOOLS.md` §9.2）。
+- **模板库**：`Bash` 与文件/任务/提问类工具的错误全部经 `rice::tools::error` 构造（`guide` 三段式、`missing_param`、`invalid_value`、`missing_context`、`cancelled`、`command_failed` 等），自定义工具可直接复用。
+
+## 十、编写建议
 
 1. **描述与 schema 面向模型**：说明“何时使用、参数含义、返回什么、有什么限制”；参数描述写清格式与示例值，减少模型猜测。
 2. **工具粒度适中**：一个工具做一件事；不要把几十种操作塞进一个 `action` 参数里，也不要拆得过碎导致模型要调用很多轮。
 3. **控制输出体积**：工具结果会进入上下文并在后续每轮重新发送，长输出会显著增加 token 成本；默认截断（如 2000 字符或 256 KiB）并告知模型已截断。
-4. **错误信息可行动**：告诉模型缺什么、允许范围是什么、下一步可以怎么做；不要把内部堆栈或敏感信息回传给模型。
+4. **错误信息可行动**：用三段式说清动作、原因与下一步（参考工具集走 `tools::error` 模板：`我…。\n原因：…。\n下一步我应该：…。`）；不要把内部堆栈或敏感信息回传给模型。
 5. **校验所有输入**：路径穿越、绝对路径、超长字符串、非法枚举、负数、空值都要处理；不要 `unwrap`。
-6. **幂等与副作用**：模型可能重复调用同一工具；写操作要能识别重复或通过挂起让宿主确认。内核不会自动去重。
-7. **高风险操作先挂起**：删除、转账、发消息、执行不可逆命令等工具先返回 `ToolOutcome::Suspend(permission)`，由宿主决定是否执行。
+6. **幂等与副作用**：模型可能重复调用同一工具；写操作要能识别重复或通过授权请求让宿主确认。内核不会自动去重。
+7. **高风险操作先问人**：删除、转账、发消息、执行不可逆命令等工具先返回 `ToolResult::needs_input(...)`，由宿主决定是否放行。
 8. **异步友好**：`execute` 是 `async fn`，长耗时操作要能被取消；阻塞 IO 用 `spawn_blocking` 或异步替代。
 9. **名称稳定**：工具名进入模型提示与历史，改名会让旧上下文里的调用失效；升级工具时尽量保持名称与参数兼容。
 
-## 十、测试工具
+## 十一、测试工具
 
 外部代码无法直接构造 `RunCx`，因此工具的离线测试推荐两种方式：
 
 1. **把纯逻辑抽成普通函数单测**：参数校验、路径检查、格式化输出等写成不依赖 `RunCx` 的函数，直接 `#[test]`。
-2. **用自定义 `Llm` 驱动完整循环**：写一个返回固定 `Chunk` 序列的脚本化模型，让 `Agent` 真正调用工具并检查 `Outcome::Suspended`、`Outcome::Answer` 与 `messages`。`examples/tool_guide.rs` 的 `--check` 模式就是完整示范：
+2. **用自定义 `Llm` 驱动完整循环**：写一个返回固定 `Chunk` 序列的脚本化模型，让 `Agent` 真正调用工具并检查 `Outcome::Stopped { request: Some(_), .. }`、`Outcome::Answer` 与 `messages`。`examples/tool_guide.rs` 的 `--check` 模式就是完整示范：
 
 ```bash
 cargo run --example tool_guide -- --check
@@ -379,7 +430,7 @@ cargo run --example tool_guide -- --check
 
 - `word_count` 正常返回 → 工具消息 `字符数: 16, 词数: 3`；
 - `read_file` 传入 `../etc/passwd` → 工具消息 `工具执行失败: 路径越界：只允许读取允许目录内的相对路径`；
-- `delete_file` 返回挂起 → `Outcome::Suspended`，挂起前上下文包含前两个工具结果；
+- `delete_file` 要求人回答 → `Outcome::Stopped { reason: NeedsInput, .. }`，上下文包含前两个工具结果；
 - 宿主补 `Message::tool(call_id, "已授权：删除操作已模拟完成")` 后 `Agent::resume` 续跑 → 模型返回最终答案。
 
 脚本化模型实现要点：
@@ -405,30 +456,31 @@ impl Llm for ScriptedLlm {
 
 第一轮返回三个 `Chunk::ToolCall(ToolCallDelta { index, id, name, arguments })` 与一个 `Chunk::Done`；第二轮返回 `Chunk::Content` 与 `Chunk::Done`。恢复时复用同一个 `ScriptedLlm` 克隆，轮次游标自然前进。
 
-## 十一、常见坑
+## 十二、常见坑
 
-1. `ToolOutcome::Done` 即使文本表示失败，`ToolExecEnd.success` 仍为 `true`；需要失败语义请返回 `Err`。
-2. `ToolOutcome::Suspend` 不会发送 `ToolExecEnd`，同轮剩余工具也不会执行。
-3. 挂起恢复后内核不会重跑工具，宿主必须自己执行动作并把结果写入 `tool` 消息。
+1. `Ok(ToolResult)` 即使文本表示失败，`ToolExecEnd.success` 仍为 `true`；需要失败语义请返回 `Err`。`images` 不进 `ToolExecEnd`，整轮结束后追加为 user 图片消息。
+2. `request: Some(_)` 不会发送 `ToolExecEnd`，同轮剩余工具也不会执行；提前退出前内核会先把已暂存的图片追加进上下文。
+3. 补答复重起后内核不会重跑工具，宿主必须自己执行动作并写入 `tool` 消息（或依赖工具的重入式授权）。
 4. 非法 JSON 参数不会进入 `execute`，工具看不到这次调用；不要依赖工具内部再解析原始字符串。
 5. `args` 可能是任意 JSON 类型，先 `args.get(...)` 再取类型，不要直接 `args["x"].as_str().unwrap()`。
 6. `.executor(...)` 与 `.tool(...)` 混用会丢弃 `.tool()` 注册的工具；自定义执行器的 `tools()` 默认返回空。
 7. 工具输出会进入上下文并在每轮重复发送，长输出既慢又贵。
 8. 工具 future 在取消时会被丢弃，异步清理（关闭连接、回滚临时状态）不能依赖 `Drop` 中的异步操作，应在取消分支里显式处理。
-9. `Bash` 不做命令白名单校验；需要授权时用自定义工具包一层挂起。
-10. WASM 目标没有 `Bash`，自定义工具也要避免依赖本地文件系统与进程 API。
+9. `Bash` 不做命令白名单校验；需要授权时用自定义工具包一层授权请求。
+10. WASM 目标没有 `Bash` 与文件类工具，自定义工具也要避免依赖本地文件系统与进程 API。
+11. 内核用 `catch_unwind` 兜底工具 panic，但 panic 后该 future 被丢弃、无法保证副作用状态；不要把兜底当许可，工具内仍禁止 `unwrap()` 与越界索引。
 
-## 十二、配套示例
+## 十三、配套示例
 
 ```bash
-# 离线校验：脚本化模型依次调用三个工具，覆盖成功、错误、挂起与恢复
+# 离线校验：脚本化模型依次调用三个工具，覆盖成功、错误、问人与重起
 cargo run --example tool_guide -- --check
 
 # 真实模型：让模型自行决定调用 word_count / read_file / delete_file
 cargo run --example tool_guide -- "请用 word_count 统计文本 hello rust world，用 read_file 读取 Cargo.toml 的前几行，再用 delete_file 删除 /tmp/demo.txt"
 
-# 挂起授权最小示例
+# 授权请求最小示例
 cargo run --example custom_tool
 ```
 
-`examples/tool_guide.rs` 包含完整可运行代码：`WordCount`、`ReadFile`（读取 `.value` 注入的 `AppConfig` 并做路径校验）、`DeleteFile`（返回挂起）、`ScriptedLlm` 离线模型与挂起恢复循环。
+`examples/tool_guide.rs` 包含完整可运行代码：`WordCount`、`ReadFile`（读取 `.value` 注入的 `AppConfig` 并做路径校验）、`DeleteFile`（要求人回答）、`ScriptedLlm` 离线模型与「停 → 补答复 → 重起」循环。

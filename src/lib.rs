@@ -12,31 +12,37 @@
 //!     .await?;
 //! match out {
 //!     Outcome::Answer { text, .. } => println!("{text}"),
-//!     Outcome::Suspended { request, .. } => println!("需要外部输入: {request:?}"),
-//!     Outcome::Aborted { reason, .. } => println!("中止: {reason}"),
+//!     Outcome::Stopped { request, detail, .. } => match (request, detail) {
+//!         (Some(req), _) => println!("需要人回答: {req:?}"),
+//!         (None, Some(reason)) => println!("中止: {reason}"),
+//!         (None, None) => println!("已停止"),
+//!     },
 //! }
 //! # Ok(())
 //! # }
 //! ```
 //!
 //! 失败时 `run()` 返回 [`Failure`]：错误与失败时刻的完整上下文绑在一起，
-//! 落盘会话不需要再自己订阅事件重放。
+//! 宿主不需要再自己订阅事件重放。
+//!
+//! 要让对话留下来，实现 [`Session`] 并用 `run_with(&mut session)`：内核在
+//! 「这一轮确定成功」之后才 `append`，事件只做事务内的动态流，不兼任存档。
 
 #![warn(missing_docs)]
 
 pub mod agent;
+mod base64;
 pub mod context;
 pub mod error;
 pub mod event;
 pub mod hook;
+pub mod input;
 pub mod llm;
 pub mod message;
 pub mod runtime;
-#[cfg(feature = "subagent")]
-pub mod subagent;
-pub mod suspend;
+pub mod session;
+pub mod skill;
 pub mod tool;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod tools;
 #[cfg(feature = "openai")]
 pub(crate) mod transport;
@@ -51,18 +57,21 @@ pub use context::{Cancel, Extensions, RunCx};
 pub use error::{BoxError, Error, Failure, LlmError};
 pub use event::{Event, StopReason};
 pub use hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
+pub use input::{ExternalInputRequest, ExternalReply};
 #[cfg(feature = "openai")]
 pub use llm::OpenAi;
 pub use llm::{ChatRequest, Chunk, Llm, LlmStream};
 pub use message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage};
 #[cfg(feature = "control")]
 pub use runtime::{Registry, RunHandle, Status};
-pub use runtime::{RunId, TaskId, new_run_id};
-#[cfg(feature = "subagent")]
-pub use subagent::{
-    SUBAGENT_TOOL_NAME, SubAgent, SubAgentDispatcher, SubAgentReceipt, SubAgentRequest,
+pub use runtime::{RunId, new_run_id};
+pub use session::{Identity, MemorySession, Session, SessionId};
+pub use skill::{
+    SKILL_MAX_CHARS, SKILL_TOOL_NAME, SkillDoc, SkillRegistry, SkillSummary, SkillTool,
 };
-pub use suspend::{ExternalInputRequest, KIND_ASK_USER, KIND_PERMISSION};
-pub use tool::{Tool, ToolExecutor, ToolOutcome, Toolbox};
+pub use tool::{
+    ImageData, TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER, Tool, ToolExecutor, ToolResult, Toolbox,
+    truncate_middle,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use tools::Bash;

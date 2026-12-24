@@ -16,7 +16,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 显式创建控制平面：本次运行会被登记，宿主可查询状态、取消、等待结束。
     let registry = Registry::new();
     let run_id = "usage-demo-1";
-    let task_id = "usage-task-1";
 
     // 预登记为 Pending；运行时内核接管为 Running，结束时结算为终态。
     let handle = registry.register(run_id)?;
@@ -29,7 +28,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .tool(Bash::new())
         .registry(registry.clone())
         .run_id(run_id)
-        .task_id(task_id)
         .on_event(|event| match event {
             Event::ToolExecStart { name, args, .. } => {
                 println!("[事件] 开始执行工具 {name}: {args}");
@@ -66,8 +64,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match &out {
         Outcome::Answer { text, .. } => println!("\n回答: {text}"),
-        Outcome::Suspended { request, .. } => println!("\n挂起: {request:?}"),
-        Outcome::Aborted { reason, .. } => println!("\n中止: {reason}"),
+        Outcome::Stopped {
+            request, detail, ..
+        } => match (request, detail) {
+            (Some(req), _) => println!("\n需要回答: {req:?}"),
+            (None, Some(reason)) => println!("\n中止: {reason}"),
+            (None, None) => println!("\n已停止"),
+        },
     }
 
     // 三种终局都携带完整上下文、用量与运行 ID。
@@ -79,10 +82,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 内核不会自动移除终态条目；宿主按需读取后清理。
     handle.done().await;
     println!("登记表状态: {:?}", handle.status());
-    println!(
-        "按任务 ID 查询: {:?}",
-        registry.by_task(task_id).map(|h| h.id().to_string())
-    );
     registry.unregister(run_id);
 
     Ok(())

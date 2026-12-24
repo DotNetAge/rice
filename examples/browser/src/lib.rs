@@ -106,12 +106,11 @@ pub fn start() -> Result<(), JsValue> {
                     "\n\n[完成] {text}\n[用量] {} tokens",
                     usage.total_tokens
                 )),
-                Ok(Outcome::Suspended { request, .. }) => {
-                    output.append(&format!("\n\n[挂起] {request:?}"));
-                }
-                Ok(Outcome::Aborted { reason, .. }) => {
-                    output.append(&format!("\n\n[中止] {reason}"));
-                }
+                Ok(Outcome::Stopped { request, detail, .. }) => match (request, detail) {
+                    (Some(req), _) => output.append(&format!("\n\n[需要回答] {req:?}")),
+                    (None, Some(reason)) => output.append(&format!("\n\n[中止] {reason}")),
+                    (None, None) => output.append("\n\n[已停止]"),
+                },
                 Err(e) => output.append(&format!("\n\n[错误] {e}")),
             }
         });
