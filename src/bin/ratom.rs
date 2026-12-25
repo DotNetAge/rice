@@ -60,6 +60,9 @@ async fn main() -> ExitCode {
             }
             _ => {}
         });
+    if wants_zh(std::env::var("RATOM_LANG").ok().as_deref()) {
+        agent = agent.use_zh();
+    }
     if let Some(system) = load_agents_md() {
         agent = agent.system(system);
     }
@@ -80,6 +83,21 @@ async fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// `RATOM_LANG` 是否要求中文模型面文案。
+///
+/// 只接受显式声明：`zh` / `zh-cn` / `zh_cn` / `cn` / `chinese`（大小写不敏感，忽略首尾空白）。
+/// 未设置、空串、或其它取值都按英文——与 `RATOM_BASE_URL` 一类变量的「空串视为未设置」一致，
+/// 也避免从 `LANG` / 界面语言推断（`DESIGN-LANG.md` §8）。
+fn wants_zh(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "zh" | "zh-cn" | "zh_cn" | "cn" | "chinese"
+    )
 }
 
 /// 读取当前工作目录下的 `AGENTS.md` 作为系统提示；不存在或为空时返回 `None`。
@@ -120,6 +138,19 @@ mod tests {
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("ratom-cli-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn lang_env_only_accepts_explicit_chinese() {
+        assert!(wants_zh(Some("zh")));
+        assert!(wants_zh(Some(" ZH-CN ")));
+        assert!(wants_zh(Some("Chinese")));
+        assert!(wants_zh(Some("cn")));
+        assert!(!wants_zh(None));
+        assert!(!wants_zh(Some("")));
+        assert!(!wants_zh(Some("   ")));
+        assert!(!wants_zh(Some("en")));
+        assert!(!wants_zh(Some("zh-TW")));
     }
 
     #[test]

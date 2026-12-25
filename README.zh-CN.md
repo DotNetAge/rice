@@ -68,7 +68,7 @@ async fn main() -> Result<(), ratom::Error> {
 
 配置只需三个环境变量（`RATOM_BASE_URL` / `RATOM_API_KEY` / `RATOM_MODEL`），对接任意 OpenAI 兼容端点；默认指向本机 Ollama。其余全部可选：模型客户端、工具、执行器、钩子、会话、控制平面都是可插拔的 trait，见[使用指南](docs/USAGE.md)。
 
-模型面文案有两套：默认英文，调用 `Agent::use_zh()` 后工具描述、参数说明、错误回执与结果标记全部转中文，与主模型的语言保持一致——中文模型用中文推理更准，英文模型用英文。
+模型面文案有两套：默认英文，调用 `Agent::use_zh()` 后工具描述、参数说明、错误回执与结果标记全部转中文，与主模型的语言保持一致——中文模型用中文推理更准，英文模型用英文。自带 CLI 用环境变量切换同一开关：`RATOM_LANG=zh ratom "…"`。
 
 ## WASM
 
@@ -87,7 +87,7 @@ cargo run --example session -- /tmp/chat.jsonl "你好"   # 会话落盘
 
 ## 测试
 
-`cargo test` 库测试 186 个，默认不触网；`--features tools` 下库测试达 274 个。真实端点联调通过 `RATOM_BASE_URL` 显式开启。
+`cargo test` 库测试 186 个，默认不触网；`--features tools` 下库测试达 276 个。真实端点联调通过 `RATOM_BASE_URL` 显式开启。
 
 ## 状态
 

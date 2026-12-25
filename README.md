@@ -68,7 +68,7 @@ async fn main() -> Result<(), ratom::Error> {
 
 Configuration is three environment variables (`RATOM_BASE_URL` / `RATOM_API_KEY` / `RATOM_MODEL`) against any OpenAI-compatible endpoint; the defaults point at local Ollama. Everything else is optional: model clients, tools, executors, hooks, sessions, and the control plane are all pluggable traits — see the [usage guide](docs/USAGE.md).
 
-Model-facing text ships in two packs. It is English unless you call `Agent::use_zh()`, which switches tool descriptions, parameter docs, error feedback and result markers to Chinese. Match it to the language of the model you run: a Chinese model reasons better in Chinese, an English model in English.
+Model-facing text ships in two packs. It is English unless you call `Agent::use_zh()`, which switches tool descriptions, parameter docs, error feedback and result markers to Chinese. Match it to the language of the model you run: a Chinese model reasons better in Chinese, an English model in English. The bundled CLI takes the same switch from the environment: `RATOM_LANG=zh ratom "…"`.
 
 ## WebAssembly
 
@@ -87,7 +87,7 @@ cargo run --example session -- /tmp/chat.jsonl "hi"   # persist a conversation
 
 ## Testing
 
-`cargo test` runs 186 library tests with no network access; `--features tools` raises the library count to 274. Live-endpoint tests are opt-in via `RATOM_BASE_URL`.
+`cargo test` runs 186 library tests with no network access; `--features tools` raises the library count to 276. Live-endpoint tests are opt-in via `RATOM_BASE_URL`.
 
 ## Status
 
