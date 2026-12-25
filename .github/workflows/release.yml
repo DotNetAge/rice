@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: 构建 ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS arm64 / Intel；Linux x86_64 / arm64
+          # macos-15-intel 是 GitHub 在 macos-13 退役后提供的 x86_64 标签
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            platform: macos
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            platform: macos
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            platform: linux
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            platform: linux
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # 版本号永远取自 Cargo.toml，不依赖 ref 名：workflow_dispatch 时 GITHUB_REF_NAME 是分支名
+      - name: 解析版本
+        id: version
+        run: echo "version=$(sed -n 's/^version = \"\(.*\)\"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+
+      - name: 构建 ratom
+        run: cargo build --release --locked --bin ratom --target ${{ matrix.target }}
+
+      - name: 打包 tar.gz
+        run: |
+          set -eu
+          version="${{ steps.version.outputs.version }}"
+          name="ratom-${version}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp "target/${{ matrix.target }}/release/ratom" "dist/${name}/ratom"
+          cp README.md README.zh-CN.md LICENSE "dist/${name}/"
+          tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+          rm -rf "dist/${name}"
+
+      - name: 生成 deb
+        if: matrix.platform == 'linux'
+        run: |
+          set -eu
+          cargo install cargo-deb --locked
+          cargo deb --no-build --target ${{ matrix.target }} -o dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: 发布 GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 生成校验和
+        run: |
+          set -eu
+          cd dist
+          sha256sum *.tar.gz *.deb > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: 创建或更新 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="v${version}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* \
+              --title "ratom ${version}" \
+              --generate-notes
+          fi
+
+  apt:
+    name: 更新 APT 源（gh-pages）
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: 准备 gh-pages 工作区
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if git ls-remote --exit-code --heads \
+              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages \
+              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" pages
+          else
+            mkdir -p pages/pool
+            cd pages
+            git init -q
+            git checkout -q -b gh-pages
+            git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          fi
+          mkdir -p pages/pool
+
+      - name: 取回本轮 deb
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          gh release download "v${version}" --pattern "*.deb" --dir pages/pool --clobber
+
+      - name: 生成 Packages 索引
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev
+          cd pages
+          dpkg-scanpackages --multiversion pool /dev/null > Packages
+          gzip -9 -c Packages > Packages.gz
+          head -20 Packages
+
+      - name: 提交 gh-pages
+        run: |
+          set -eu
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          cd pages
+          git add -A
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "apt: ratom ${version}" || echo "无变更"
+          git push origin HEAD:gh-pages
+
+      - name: 确保 Pages 已启用（gh-pages 根目录）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
+            echo "Pages 已启用"
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/pages" \
+              -f 'source[branch]=gh-pages' -f 'source[path]=/' || echo "启用失败，需手动在仓库设置中打开 Pages"
+          fi
