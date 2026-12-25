@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use web_time::Instant;
 
 use crate::context::RunCx;
-use crate::lang::{Lang, pick};
+use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -224,7 +224,10 @@ impl Tool for GlobTool {
             pick(
                 cx.lang(),
                 &format!("[共 {total} 个匹配，显示前 {shown} 个]"),
-                &format!("[{total} matches, showing the first {shown}]"),
+                &format!(
+                    "[{total} {}, showing the first {shown}]",
+                    en_plural(total, "match", "matches")
+                ),
             )
         ));
         if truncated {

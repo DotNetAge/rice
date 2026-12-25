@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, pick};
+use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -217,7 +217,7 @@ impl Tool for LsTool {
             pick(
                 cx.lang(),
                 &format!("[共 {total} 项]"),
-                &format!("[{total} entries]"),
+                &format!("[{total} {}]", en_plural(total, "entry", "entries")),
             )
         ));
         Ok(ToolResult::text(out))
@@ -228,7 +228,19 @@ impl Tool for LsTool {
 mod tests {
     use super::*;
     use crate::tools::error::is_guided;
-    use crate::tools::test_support::{cx, temp_dir};
+    use crate::tools::test_support::{cx, cx_en, temp_dir};
+
+    #[tokio::test]
+    async fn english_marker_uses_singular_for_one_entry() {
+        let dir = temp_dir("ls-en-one");
+        std::fs::write(dir.join("only.txt"), "x").unwrap();
+        let out = LsTool::new(&dir)
+            .execute(&cx_en(), json!({}))
+            .await
+            .unwrap()
+            .text;
+        assert!(out.ends_with("[1 entry]"), "英文 pack 单数应正确: {out}");
+    }
 
     #[tokio::test]
     async fn lists_dirs_first_then_files_sorted() {

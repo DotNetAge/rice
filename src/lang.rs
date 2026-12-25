@@ -34,6 +34,17 @@ pub(crate) fn pick<'a>(lang: Lang, zh: &'a str, en: &'a str) -> &'a str {
     }
 }
 
+/// 英文单复数：`n` 为 1 取 `one`，否则取 `many`。
+///
+/// 只给英文 pack 用——中文不区分单复数，也就没有对应问题。加它是为了让
+/// `[1 entries]`、`1 occurrence(s)` 这类句子不出现在模型上下文里。
+pub(crate) fn en_plural<T>(n: T, one: &'static str, many: &'static str) -> &'static str
+where
+    T: PartialEq + From<u8> + Copy,
+{
+    if n == T::from(1) { one } else { many }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,6 +53,13 @@ mod tests {
     fn default_is_english() {
         assert_eq!(Lang::default(), Lang::En);
         assert!(!Lang::default().is_zh());
+    }
+
+    #[test]
+    fn en_plural_picks_singular_for_one() {
+        assert_eq!(en_plural(1usize, "entry", "entries"), "entry");
+        assert_eq!(en_plural(0usize, "entry", "entries"), "entries");
+        assert_eq!(en_plural(2u64, "byte", "bytes"), "bytes");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, pick};
+use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -255,9 +255,22 @@ impl Tool for ReadTool {
         let probe = &bytes[..bytes.len().min(8192)];
         if probe.contains(&0) {
             return Err(error::guide(cx.lang(), 
-                &format!("尝试读取 \"{display}\"，但文件含二进制内容"),
-                "文件包含 NUL 字节，不是可读文本",
-                "用 bash 工具（如 file/strings）检查，或告知用户该文件类型",
+                &match cx.lang() {
+                    Lang::Zh => format!("尝试读取 \"{display}\"，但文件含二进制内容"),
+                    Lang::En => format!(
+                        "tried to read \"{display}\", but the file contains binary content"
+                    ),
+                },
+                pick(
+                    cx.lang(),
+                    "文件包含 NUL 字节，不是可读文本",
+                    "the file contains NUL bytes and is not readable text",
+                ),
+                pick(
+                    cx.lang(),
+                    "用 bash 工具（如 file/strings）检查，或告知用户该文件类型",
+                    "inspect it with the bash tool (e.g. file/strings), or tell the user its type",
+                ),
             )
             .into());
         }
@@ -307,7 +320,8 @@ impl Tool for ReadTool {
                     "[offset {offset} 超出总行数 {total}；共 {total} 行，请用 1..={total} 的 offset 重新读取]"
                 ),
                 Lang::En => format!(
-                    "[offset {offset} is beyond the {total} lines of this file; re-read with an offset in 1..={total}]"
+                    "[offset {offset} is beyond the {total} {} of this file; re-read with an offset in 1..={total}]",
+                    en_plural(total, "line", "lines")
                 ),
             }));
         }
@@ -337,7 +351,7 @@ impl Tool for ReadTool {
         if end >= total {
             out.push_str(&match cx.lang() {
                 Lang::Zh => format!("[共 {total} 行]"),
-                Lang::En => format!("[{total} lines total]"),
+                Lang::En => format!("[{total} {} total]", en_plural(total, "line", "lines")),
             });
         } else {
             out.push_str(&match cx.lang() {
@@ -347,8 +361,9 @@ impl Tool for ReadTool {
                     end + 1
                 ),
                 Lang::En => format!(
-                    "[read lines {offset}-{end} of {total}; {} lines remain, continue with offset={}]",
+                    "[read lines {offset}-{end} of {total}; {} {} remaining, continue with offset={}]",
                     total - end,
+                    en_plural(total - end, "line", "lines"),
                     end + 1
                 ),
             });

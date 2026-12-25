@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, pick};
+use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
 use crate::input::ExternalInputRequest;
 use crate::tool::{Tool, ToolResult};
@@ -557,7 +557,8 @@ fn render_output(buf: &[u8], dropped: u64, lang: Lang) -> String {
                 "{kept}\n[输出超过 {BASH_OUTPUT_LIMIT} 字节上限，已截断，丢弃 {dropped} 字节]"
             ),
             Lang::En => format!(
-                "{kept}\n[output exceeded the {BASH_OUTPUT_LIMIT}-byte limit and was truncated; dropped {dropped} bytes]"
+                "{kept}\n[output exceeded the {BASH_OUTPUT_LIMIT}-byte limit and was truncated; dropped {dropped} {}]",
+                en_plural(dropped, "byte", "bytes")
             ),
         }
     }

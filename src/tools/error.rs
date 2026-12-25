@@ -11,7 +11,7 @@ use std::fmt::Display;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::lang::{Lang, pick};
+use crate::lang::{Lang, en_plural, pick};
 
 /// `bash` per-call `timeout` 的上限（秒）。回执里的「上限 N」从它取值。
 pub const BASH_MAX_TIMEOUT_SECS: u64 = 300;
@@ -316,8 +316,9 @@ pub fn too_large(lang: Lang, path: &Path, size: u64, limit: usize) -> String {
                 path.display()
             ),
             Lang::En => format!(
-                "tried to read \"{}\", but its size of {size} bytes exceeds the {limit}-byte limit",
-                path.display()
+                "tried to read \"{}\", but its size of {size} {} exceeds the {limit}-byte limit",
+                path.display(),
+                en_plural(size, "byte", "bytes")
             ),
         },
         pick(
@@ -342,7 +343,9 @@ pub fn output_budget(lang: Lang, range: &str, chars: usize, max: usize, total: u
                 "读取的范围 {range} 输出 {chars} 字符，超过单次上限 {max} 字符（该范围共 {total} 行）"
             ),
             Lang::En => format!(
-                "reading {range} produced {chars} characters, above the {max}-character per-call limit (that range holds {total} lines)"
+                "reading {range} produced {chars} {}, above the {max}-character per-call limit (that range holds {total} {})",
+                en_plural(chars, "character", "characters"),
+                en_plural(total, "line", "lines")
             ),
         },
         pick(

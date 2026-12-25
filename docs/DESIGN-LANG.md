@@ -79,6 +79,16 @@ fn desc(lang: Lang) -> &'static str { pick(lang, DESC_ZH, DESC_EN) }
 
 参数 schema 的每个 `"description"` 字段同样走 `pick`。
 
+### 2.3.1 英文 pack 的单复数
+
+中文没有单复数，英文有。计数类标记在英文侧一律走 `lang::en_plural(n, one, many)`：
+
+```rust
+format!("[{total} {}]", en_plural(total, "entry", "entries"))
+```
+
+否则会写出 `[1 entries]`、`1 occurrence(s)` 这类句子——它们不影响模型理解，却一眼看出是机器翻译，和「工具描述写给模型看」的定位不符。`Zh` 侧不调用它，文案一字不动。
+
 ### 2.4 错误回执
 
 `src/tools/error.rs` 的 `guide` / `guide_short` 等函数首参加 `Lang`，模板按语言切换，运行时事实（路径、错误文本、退出码）不翻译：

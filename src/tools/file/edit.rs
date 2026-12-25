@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, pick};
+use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -452,16 +452,25 @@ impl Tool for EditTool {
         let mut out = match cx.lang() {
             Lang::Zh => format!("已替换 {count} 处（模式：{mode_label}），文件共 {new_total} 行"),
             Lang::En => format!(
-                "Replaced {count} occurrence(s) (mode: {mode_label}); the file now has {new_total} lines"
+                "Replaced {count} {} (mode: {mode_label}); the file now has {new_total} {}",
+                en_plural(count, "occurrence", "occurrences"),
+                en_plural(new_total, "line", "lines")
             ),
         };
         let inline_ok = content.len() <= self.limits.diff_inline_max
             && new_content.len() <= self.limits.diff_inline_max;
         if inline_ok {
             let (diff, added, removed) = render_diff(cx.lang(), &content, &matches, count, &args.new_string);
-            out.push_str(&format!("\n[变更 +{added} -{removed} 行]\n{diff}"));
+            out.push_str(&match cx.lang() {
+                Lang::Zh => format!("\n[变更 +{added} -{removed} 行]\n{diff}"),
+                Lang::En => format!("\n[changed: +{added} -{removed} lines]\n{diff}"),
+            });
         } else {
-            out.push_str("\n[变更：文件超过内联 diff 上限，diff 已省略；需要确认时用 read 查看]");
+            out.push_str(pick(
+                cx.lang(),
+                "\n[变更：文件超过内联 diff 上限，diff 已省略；需要确认时用 read 查看]",
+                "\n[changed: the file exceeds the inline diff limit, so the diff was omitted; use read to confirm]",
+            ));
         }
         Ok(ToolResult::text(out))
     }

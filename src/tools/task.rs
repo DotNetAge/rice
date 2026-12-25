@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, pick};
+use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -70,8 +70,9 @@ fn summary(lang: Lang, items: &[TaskItem]) -> String {
             items.len()
         ),
         Lang::En => format!(
-            "{} tasks (pending {pending}, in_progress {in_progress}, completed {completed})",
-            items.len()
+            "{} {} (pending {pending}, in_progress {in_progress}, completed {completed})",
+            items.len(),
+            en_plural(items.len(), "task", "tasks")
         ),
     }
 }

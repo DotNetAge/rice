@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, pick};
+use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
 use crate::input::ExternalInputRequest;
 use crate::tool::{Tool, ToolResult};
@@ -302,7 +302,7 @@ fn normalize_questions(lang: Lang, raw: &Value) -> Result<Vec<AskQuestion>, Stri
 fn got_items(lang: Lang, n: usize) -> String {
     match lang {
         Lang::Zh => format!("{n} 项"),
-        Lang::En => format!("{n} items"),
+        Lang::En => format!("{n} {}", en_plural(n, "item", "items")),
     }
 }
 

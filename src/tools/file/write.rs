@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, pick};
+use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -178,13 +178,20 @@ impl Tool for WriteTool {
         let bytes = final_bytes.len();
         let mut out = match cx.lang() {
             Lang::Zh => format!("已写入 {shown}（{bytes} 字节，{kind_label}）"),
-            Lang::En => format!("Wrote {shown} ({bytes} bytes, {kind_label})"),
+            Lang::En => format!(
+                "Wrote {shown} ({bytes} {}, {kind_label})",
+                en_plural(bytes, "byte", "bytes")
+            ),
         };
         if let Some(old) = old_lines {
             let new = line_count(&String::from_utf8_lossy(&final_bytes));
             out.push_str(&match cx.lang() {
                 Lang::Zh => format!("\n[覆盖前共 {old} 行，现 {new} 行]"),
-                Lang::En => format!("\n[{old} lines before, {new} lines now]"),
+                Lang::En => format!(
+                    "\n[{old} {} before, {new} {} now]",
+                    en_plural(old, "line", "lines"),
+                    en_plural(new, "line", "lines")
+                ),
             });
         }
         Ok(ToolResult::text(out))

@@ -6,7 +6,7 @@ use crate::base64::base64_encode;
 use crate::tool::ImageData;
 
 use super::super::limits::{IMAGE_MAX_EDGE, image_jpeg_quality};
-use crate::lang::{Lang, pick};
+use crate::lang::{Lang, en_plural, pick};
 
 /// 读图结果：摘要文本 + 图片附件。
 pub(super) struct ImageRead {
@@ -54,7 +54,10 @@ pub(super) fn read_image(
                 pick(
                     lang,
                     &format!("[图片已读取：{name} (原始 {orig} 字节)]"),
-                    &format!("[image read: {name} (original {orig} bytes)]"),
+                    &format!(
+                        "[image read: {name} (original {orig} {})]",
+                        en_plural(orig, "byte", "bytes")
+                    ),
                 ),
                 after_hint_short = after_hint_short(lang),
             )
@@ -67,7 +70,8 @@ pub(super) fn read_image(
                         "[图片已读取（原始分辨率）：{name} ({w}×{h} px, 原始 {orig} 字节)]"
                     ),
                     &format!(
-                        "[image read at original resolution: {name} ({w}×{h} px, original {orig} bytes)]"
+                        "[image read at original resolution: {name} ({w}×{h} px, original {orig} {})]",
+                        en_plural(orig, "byte", "bytes")
                     ),
                 ),
                 after_hint = after_hint(lang),
@@ -78,7 +82,10 @@ pub(super) fn read_image(
                 pick(
                     lang,
                     &format!("[图片已读取：{name} ({w}×{h} px, 原始 {orig} 字节)]"),
-                    &format!("[image read: {name} ({w}×{h} px, original {orig} bytes)]"),
+                    &format!(
+                        "[image read: {name} ({w}×{h} px, original {orig} {})]",
+                        en_plural(orig, "byte", "bytes")
+                    ),
                 ),
                 after_hint = after_hint(lang),
             )
@@ -104,8 +111,12 @@ pub(super) fn read_image(
                         jpeg.len()
                     ),
                     &format!(
-                        "[image read and compressed: {name} ({w}×{h} px, original {orig} bytes, {} bytes after compression)]",
-                        jpeg.len()
+                        "[image read and compressed: {name} ({w}×{h} px, original {orig} {}, {} after compression)]",
+                        en_plural(orig, "byte", "bytes"),
+                        {
+                            let n = jpeg.len();
+                            format!("{n} {}", en_plural(n, "byte", "bytes"))
+                        }
                     ),
                 ),
                 after_hint = after_hint(lang),
@@ -121,7 +132,10 @@ pub(super) fn read_image(
                 pick(
                     lang,
                     &format!("[图片已读取：{name} (原始 {orig} 字节)]"),
-                    &format!("[image read: {name} (original {orig} bytes)]"),
+                    &format!(
+                        "[image read: {name} (original {orig} {})]",
+                        en_plural(orig, "byte", "bytes")
+                    ),
                 ),
                 after_hint_short(lang),
                 pick(

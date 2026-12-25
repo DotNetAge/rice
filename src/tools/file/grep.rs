@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use web_time::Instant;
 
 use crate::context::RunCx;
-use crate::lang::{Lang, pick};
+use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -446,7 +446,7 @@ impl Tool for GrepTool {
                 pick(
                     cx.lang(),
                     &format!("[命中 {shown} 个文件]"),
-                    &format!("[{shown} files matched]"),
+                    &format!("[{shown} {} matched]", en_plural(shown, "file", "files")),
                 )
             )),
             "count" => out.push_str(&format!(
@@ -454,7 +454,11 @@ impl Tool for GrepTool {
                 pick(
                     cx.lang(),
                     &format!("[命中 {shown} 个文件，共 {total_matches} 处]"),
-                    &format!("[{shown} files matched, {total_matches} hits in total]"),
+                    &format!(
+                        "[{shown} {} matched, {total_matches} {} in total]",
+                        en_plural(shown, "file", "files"),
+                        en_plural(total_matches, "hit", "hits")
+                    ),
                 )
             )),
             _ => out.push_str(&format!(
@@ -462,7 +466,11 @@ impl Tool for GrepTool {
                 pick(
                     cx.lang(),
                     &format!("[命中 {shown} 处，来自 {files_shown} 个文件]"),
-                    &format!("[{shown} hits from {files_shown} files]"),
+                    &format!(
+                        "[{shown} {} from {files_shown} {}]",
+                        en_plural(shown, "hit", "hits"),
+                        en_plural(files_shown, "file", "files")
+                    ),
                 )
             )),
         }
@@ -470,8 +478,8 @@ impl Tool for GrepTool {
             let unit = match (cx.lang(), mode == "content") {
                 (Lang::Zh, true) => "条",
                 (Lang::Zh, false) => "个文件",
-                (Lang::En, true) => "hits",
-                (Lang::En, false) => "files",
+                (Lang::En, true) => en_plural(shown, "hit", "hits"),
+                (Lang::En, false) => en_plural(shown, "file", "files"),
             };
             out.push_str(&format!(
                 "{}",
