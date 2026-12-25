@@ -7,6 +7,11 @@
 ## 安装与运行
 
 ```bash
+# 方式零：Homebrew（macOS / Linuxbrew）或 APT（Debian / Ubuntu），装的是预编译二进制
+brew install DotNetAge/ratom/ratom
+echo "deb [trusted=yes] https://dotnetage.github.io/ratom ./" | sudo tee /etc/apt/sources.list.d/ratom.list
+sudo apt-get update && sudo apt-get install ratom
+
 # 方式一：安装为全局命令（安装到 ~/.cargo/bin/ratom）
 cargo install --path .
 

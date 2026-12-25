@@ -85,6 +85,23 @@ cargo run --example custom_tool          # 自定义工具 + 授权 + 重起
 cargo run --example session -- /tmp/chat.jsonl "你好"   # 会话落盘
 ```
 
+## 安装
+
+```bash
+# macOS / Linux 走 Homebrew —— 预编译，不需要 Rust 工具链
+brew install DotNetAge/ratom/ratom
+
+# Debian / Ubuntu 走 APT
+echo "deb [trusted=yes] https://dotnetage.github.io/ratom ./" | sudo tee /etc/apt/sources.list.d/ratom.list
+sudo apt-get update && sudo apt-get install ratom
+
+# 或者源码编译 / 取预编译二进制放进 ~/.cargo/bin
+cargo install ratom
+cargo binstall ratom
+```
+
+每个版本都发布 macOS 与 Linux 的 `aarch64` / `x86_64` 共四份 `ratom-<version>-<target>.tar.gz` 与 `.deb`，并附 `SHA256SUMS`。Homebrew tap 仓库在 [DotNetAge/homebrew-ratom](https://github.com/DotNetAge/homebrew-ratom)。
+
 ## 测试
 
 `cargo test` 库测试 186 个，默认不触网；`--features tools` 下库测试达 276 个。真实端点联调通过 `RATOM_BASE_URL` 显式开启。

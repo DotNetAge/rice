@@ -85,6 +85,23 @@ cargo run --example custom_tool          # tool + authorization + resume
 cargo run --example session -- /tmp/chat.jsonl "hi"   # persist a conversation
 ```
 
+## Installation
+
+```bash
+# macOS / Linux via Homebrew — prebuilt, no Rust toolchain needed
+brew install DotNetAge/ratom/ratom
+
+# Debian / Ubuntu via APT
+echo "deb [trusted=yes] https://dotnetage.github.io/ratom ./" | sudo tee /etc/apt/sources.list.d/ratom.list
+sudo apt-get update && sudo apt-get install ratom
+
+# Or from source / prebuilt binary into ~/.cargo/bin
+cargo install ratom
+cargo binstall ratom
+```
+
+Every release ships `ratom-<version>-<target>.tar.gz` and `.deb` for `aarch64` and `x86_64` on macOS and Linux, with a `SHA256SUMS` beside them. The Homebrew tap lives at [DotNetAge/homebrew-ratom](https://github.com/DotNetAge/homebrew-ratom).
+
 ## Testing
 
 `cargo test` runs 186 library tests with no network access; `--features tools` raises the library count to 276. Live-endpoint tests are opt-in via `RATOM_BASE_URL`.
