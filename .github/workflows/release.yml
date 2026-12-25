@@ -28,11 +28,13 @@ jobs:
           - target: x86_64-apple-darwin
             os: macos-15-intel
             platform: macos
+          # ubuntu-22.04 而非 latest：deb 的 Depends 由 dpkg-shlibdeps 按构建机基线算，
+          # 用 24.04 会写成 libc6 (>= 2.39)，Debian 12 / Ubuntu 22.04 直接装不上
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             platform: linux
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
             platform: linux
     steps:
       - uses: actions/checkout@v5
@@ -109,72 +111,4 @@ jobs:
             gh release create "$tag" dist/* \
               --title "ratom ${version}" \
               --generate-notes
-          fi
-
-  apt:
-    name: 更新 APT 源（gh-pages）
-    needs: release
-    runs-on: ubuntu-latest
-    steps:
-      # 读 Cargo.toml 的版本号；顺带给 gh 提供 git 上下文（否则 gh release download 会报 "failed to run git"）
-      - uses: actions/checkout@v5
-
-      - name: 准备 gh-pages 工作区
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          if git ls-remote --exit-code --heads \
-              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages >/dev/null 2>&1; then
-            git clone --depth 1 --branch gh-pages \
-              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" pages
-          else
-            mkdir -p pages/pool
-            cd pages
-            git init -q
-            git checkout -q -b gh-pages
-            git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          fi
-          mkdir -p pages/pool
-
-      - name: 取回本轮 deb
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          gh release download "v${version}" --repo "${GITHUB_REPOSITORY}" \
-            --pattern "*.deb" --dir pages/pool --clobber
-
-      - name: 生成 Packages 索引
-        run: |
-          set -eu
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq dpkg-dev
-          cd pages
-          dpkg-scanpackages --multiversion pool /dev/null > Packages
-          gzip -9 -c Packages > Packages.gz
-          head -20 Packages
-
-      - name: 提交 gh-pages
-        run: |
-          set -eu
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          cd pages
-          git add -A
-          git -c user.name="github-actions[bot]" \
-              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-              commit -q -m "apt: ratom ${version}" || echo "无变更"
-          git push origin HEAD:gh-pages
-
-      - name: 确保 Pages 已启用（gh-pages 根目录）
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          if gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
-            echo "Pages 已启用"
-          else
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/pages" \
-              -f 'source[branch]=gh-pages' -f 'source[path]=/' || echo "启用失败，需手动在仓库设置中打开 Pages"
           fi

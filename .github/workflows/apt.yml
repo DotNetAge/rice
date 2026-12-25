@@ -1,0 +1,92 @@
+name: APT
+
+# 与构建解耦：任何已有 Release（含 .deb）都能单独把索引刷新一遍。
+# 这样 macOS runner 排队、被取消都不会挡住 Linux 的 apt 源。
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本（留空取最新 Release）"
+        required: false
+
+permissions:
+  contents: write
+  pages: write
+
+jobs:
+  pages:
+    name: 刷新 gh-pages 里的 APT 源
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 解析版本
+        id: version
+        run: |
+          set -eu
+          version="${{ inputs.version }}"
+          # release 事件用该 tag；dispatch 不带参数时回落到 Cargo.toml
+          if [ -z "$version" ]; then version="${{ github.event.release.tag_name }}"; fi
+          if [ -z "$version" ]; then
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          fi
+          echo "version=${version#v}" >> "$GITHUB_OUTPUT"
+
+      - name: 准备 gh-pages 工作区
+        run: |
+          set -eu
+          url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "$url" gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "$url" pages
+          else
+            mkdir -p pages
+            cd pages
+            git init -q
+            git checkout -q -b gh-pages
+            git remote add origin "$url"
+          fi
+          mkdir -p pages/pool
+
+      - name: 取回该版本 deb
+        run: |
+          set -eu
+          gh release download "v${{ steps.version.outputs.version }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "*.deb" --dir pages/pool --clobber
+          ls -l pages/pool
+
+      - name: 生成 Packages 索引
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev
+          cd pages
+          # --multiversion 让新旧版本共存，一个 pool 里可以躺多个版本
+          dpkg-scanpackages --multiversion pool /dev/null > Packages
+          gzip -9 -c Packages > Packages.gz
+          grep -E "^(Package|Version|Architecture|Filename):" Packages
+
+      - name: 提交 gh-pages
+        run: |
+          set -eu
+          cd pages
+          git add -A
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "apt: ratom ${{ steps.version.outputs.version }}" || echo "无变更"
+          git push origin HEAD:gh-pages
+
+      - name: 确保 Pages 已启用（gh-pages 根目录）
+        run: |
+          set -eu
+          if gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
+            echo "Pages 已启用"
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/pages" \
+              -f 'source[branch]=gh-pages' -f 'source[path]=/' \
+              || echo "自动启用失败，请在仓库 Settings → Pages 里选 gh-pages 分支根目录"
+          fi
