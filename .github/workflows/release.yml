@@ -17,31 +17,42 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # job 级 if 里拿不到 matrix 上下文，所以先算出一份矩阵再喂给 build。
+  # 好处是 macOS runner 排队被取消时，可以只重建 Linux：targets=x86_64-unknown-linux-gnu,...
+  plan:
+    name: 规划构建矩阵
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          all_targets = [
+              # macOS arm64 / Intel；macos-15-intel 是 macos-13 退役后的 x86_64 标签
+              {"target": "aarch64-apple-darwin", "os": "macos-latest", "platform": "macos"},
+              {"target": "x86_64-apple-darwin", "os": "macos-15-intel", "platform": "macos"},
+              # ubuntu-22.04 而非 latest：deb 的 Depends 由 dpkg-shlibdeps 按构建机基线算，
+              # 24.04 会写成 libc6 (>= 2.39)，Debian 12 / Ubuntu 22.04 直接装不上
+              {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-22.04", "platform": "linux"},
+              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-22.04-arm", "platform": "linux"},
+          ]
+          want = [t.strip() for t in os.environ.get("TARGETS", "").split(",") if t.strip()]
+          picked = [t for t in all_targets if not want or t["target"] in want]
+          print("matrix=" + json.dumps({"include": picked}))
+          PY
+          cat "$GITHUB_OUTPUT"
+
   build:
     name: 构建 ${{ matrix.target }}
+    needs: plan
     runs-on: ${{ matrix.os }}
-    # 允许只重建一部分平台（macOS runner 排队时先补 Linux）
-    if: inputs.targets == '' || contains(format(',{0},', inputs.targets), format(',{0},', matrix.target))
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # macOS arm64 / Intel；Linux x86_64 / arm64
-          # macos-15-intel 是 GitHub 在 macos-13 退役后提供的 x86_64 标签
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            platform: macos
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            platform: macos
-          # ubuntu-22.04 而非 latest：deb 的 Depends 由 dpkg-shlibdeps 按构建机基线算，
-          # 用 24.04 会写成 libc6 (>= 2.39)，Debian 12 / Ubuntu 22.04 直接装不上
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-            platform: linux
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04-arm
-            platform: linux
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v5
 
@@ -87,9 +98,9 @@ jobs:
 
   release:
     name: 发布 GitHub Release
-    needs: build
+    needs: [plan, build]
     # 部分平台被取消时，仍把已构建成功的产物发出去
-    if: always() && needs.build.result != 'cancelled'
+    if: always() && needs.build.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
