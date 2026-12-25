@@ -1,20 +1,20 @@
 ---
-name: rice-usage
+name: ratom-usage
 description: >
-  rice 库使用指南：用 Agent::ask / Agent::resume 发起运行、配置模型与工具、
+  ratom 库使用指南：用 Agent::ask / Agent::resume 发起运行、配置模型与工具、
   处理事件流与 Outcome 两态、停下来问人后重起、取消、Registry 控制平面与多 Agent 登记。
-  当使用 rice 开发 Agent 应用、接入 OpenAI 兼容端点、处理流式事件或排查
-  Agent 运行结果时使用；触发词：rice、Agent::ask、Agent::resume、Outcome、
-  问人与重起、事件回调、Registry、多 Agent、Bash 工具、rice。
+  当使用 ratom 开发 Agent 应用、接入 OpenAI 兼容端点、处理流式事件或排查
+  Agent 运行结果时使用；触发词：ratom、Agent::ask、Agent::resume、Outcome、
+  问人与重起、事件回调、Registry、多 Agent、Bash 工具、ratom。
 metadata:
-  name_zh: Rice 应用
+  name_zh: Ratom 应用
   version: "1.0.0"
   author: Ray
 ---
 
-# Rice 应用指南
+# Ratom 应用指南
 
-`rice` 是消费式 builder 的最小 Agent Harness 库：`Agent::ask(...).tool(...).run().await` 完成多轮思考-工具循环，终局为 `Outcome` 两态（`Answer` / `Stopped`）。
+`ratom` 是消费式 builder 的最小 Agent Harness 库：`Agent::ask(...).tool(...).run().await` 完成多轮思考-工具循环，终局为 `Outcome` 两态（`Answer` / `Stopped`）。
 
 完整调用面、事件表、协议细节与示例输出见 [references/usage-guide.md](references/usage-guide.md)；本文覆盖常规任务所需的决策与模板。
 
@@ -22,12 +22,12 @@ metadata:
 
 ## 何时使用
 
-- 在 Rust 项目中引入 `rice`，实现 Agent 对话、工具循环或流式输出
+- 在 Rust 项目中引入 `ratom`，实现 Agent 对话、工具循环或流式输出
 - 配置模型端点、环境变量、自定义 `OpenAi` 或自定义 `Llm`
 - 处理 `Outcome`、错误、事件顺序、取消与 `Registry` 状态
 - 并行跑多个 Agent 实例：各自的 `Session` + 共用的 `Registry` 登记与查询
 
-工具实现改用 `rice-tool-dev` 技能；钩子实现改用 `rice-hook-dev` 技能。
+工具实现改用 `ratom-tool-dev` 技能；钩子实现改用 `ratom-hook-dev` 技能。
 
 ## 核心决策路由
 
@@ -35,7 +35,7 @@ metadata:
 
 ```toml
 [dependencies]
-rice = { path = "../rice" }
+ratom = { path = "../ratom" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde_json = "1"
 async-trait = "0.1"
@@ -43,7 +43,7 @@ futures = "0.3"
 ```
 
 ```rust
-use rice::{Agent, Bash, Outcome};
+use ratom::{Agent, Bash, Outcome};
 
 let out = Agent::ask("当前目录下有哪些文件？")
     .system("你是简洁的助手；需要查看文件时使用 bash 工具。")
@@ -75,9 +75,9 @@ match out {
 
 | 配置 | 默认值 | 覆盖 |
 |---|---|---|
-| 端点 | `http://localhost:11434/v1` | `.base_url()` 或 `RICE_BASE_URL` |
-| 模型 | `minicpm-v4.6:latest` | `.model()` 或 `RICE_MODEL` |
-| 密钥 | `ollama` | `.api_key()` 或 `RICE_API_KEY` |
+| 端点 | `http://localhost:11434/v1` | `.base_url()` 或 `RATOM_BASE_URL` |
+| 模型 | `minicpm-v4.6:latest` | `.model()` 或 `RATOM_MODEL` |
+| 密钥 | `ollama` | `.api_key()` 或 `RATOM_API_KEY` |
 | 温度 | `0.7` | `.temperature()` |
 | 单次请求超时 | `600s` | `.timeout()` |
 | 最大轮数 | `30` | `.max_iterations()` |
@@ -94,7 +94,7 @@ match out {
 
 ```rust
 use futures::stream;
-use rice::{async_trait, ChatRequest, Chunk, Llm, LlmError, LlmStream, RunCx};
+use ratom::{async_trait, ChatRequest, Chunk, Llm, LlmError, LlmStream, RunCx};
 
 struct FixedLlm;
 
@@ -125,8 +125,8 @@ impl Llm for FixedLlm {
 - `.tool(tool)` 可重复调用，进入内置 `Toolbox`；重名后注册覆盖先注册；`specs()` 按名称排序。
 - `.executor(custom)` 完全替代内置 `Toolbox`，此时 `.tool()` 注册的工具被忽略；自定义执行器必须自己返回 `tools()` 定义并分发 `execute()`。
 - 内置 `Bash`：名称 `bash`，参数 `command`（必填；可选 `timeout` / `working_dir` / `justification` / `prefix_rule`），工作目录继承当前进程，单条命令超时 `120s`（可由 per-call `timeout` 覆盖，上限 `300s`），输出上限 `262144` 字节，Unix 下超时/取消杀进程组，非零退出码返回首行 `命令退出码 <code>` 并附完整输出，再追加原因与下一步；WASM 不提供 `Bash`（`tools` 模块仍存在，`tools::error` 跨平台）。
-- 参考工具集（`features = ["tools"]`）：`rice::tools::Toolkit` 一次装配预设（`Minimal` = `bash`+`read`/`write`/`edit`；`Standard` = 加 `ls`/`grep`/`glob`；`Full` = 加 `task_write`/`task_list`/`ask_user`），依赖经 `.file_state(...)` / `.policy(...)` / `.tasks(...)` 以 `Arc<dyn Trait>` 键注入；`task_write`/`task_list` 共享注入的 `TaskStore`（未注入返回 `missing_context` 引导错误），`ask_user` 返回 `ToolResult::needs_input` 并在 `details.questions` 带归一化问题列表；`read` 读图需 `.with_image_reading(true)`；`skill`（内核 `src/skill.rs`，`SkillRegistry` + `SkillTool`）在 native 下默认由 `FsSkillRegistry` 按 `.agents/skills` → `~/.agents/skills` 发现（项目覆盖用户），`Toolkit` 用 `.skills(...)` 注入自定义实现即覆盖，`Preset::Full` 自动启用；`rice::mcp::discover` 只读 `.agents/mcp.json` → `~/.agents/mcp.json` 清单，`McpToolProvider` 供生态包产出 `ToolExecutor`。
-- 未注册工具回传 `rice: 未注册工具 "<name>"`；非法 JSON 参数不调用工具，回传 `工具执行失败: 参数解析失败: <原因>`；空参数按 `{}`。
+- 参考工具集（`features = ["tools"]`）：`ratom::tools::Toolkit` 一次装配预设（`Minimal` = `bash`+`read`/`write`/`edit`；`Standard` = 加 `ls`/`grep`/`glob`；`Full` = 加 `task_write`/`task_list`/`ask_user`），依赖经 `.file_state(...)` / `.policy(...)` / `.tasks(...)` 以 `Arc<dyn Trait>` 键注入；`task_write`/`task_list` 共享注入的 `TaskStore`（未注入返回 `missing_context` 引导错误），`ask_user` 返回 `ToolResult::needs_input` 并在 `details.questions` 带归一化问题列表；`read` 读图需 `.with_image_reading(true)`；`skill`（内核 `src/skill.rs`，`SkillRegistry` + `SkillTool`）在 native 下默认由 `FsSkillRegistry` 按 `.agents/skills` → `~/.agents/skills` 发现（项目覆盖用户），`Toolkit` 用 `.skills(...)` 注入自定义实现即覆盖，`Preset::Full` 自动启用；`ratom::mcp::discover` 只读 `.agents/mcp.json` → `~/.agents/mcp.json` 清单，`McpToolProvider` 供生态包产出 `ToolExecutor`。
+- 未注册工具回传 `ratom: 未注册工具 "<name>"`；非法 JSON 参数不调用工具，回传 `工具执行失败: 参数解析失败: <原因>`；空参数按 `{}`。
 
 ### 6. 事件
 
@@ -184,7 +184,7 @@ let handle = tokio::spawn(async move {
 cancel.cancel();
 match handle.await? {
     Ok(out) => println!("{:?}", out.stop()),
-    Err(rice::Error::Cancelled) => println!("已取消"),
+    Err(ratom::Error::Cancelled) => println!("已取消"),
     Err(e) => println!("{e}"),
 }
 ```

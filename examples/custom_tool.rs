@@ -4,7 +4,7 @@
 //! 宿主补一条 `role=tool` 的裁决消息，再以 `Agent::resume` 续跑。
 
 use async_trait::async_trait;
-use rice::{Agent, BoxError, ExternalInputRequest, Message, Outcome, RunCx, Tool, ToolResult};
+use ratom::{Agent, BoxError, ExternalInputRequest, Message, Outcome, RunCx, Tool, ToolResult};
 use serde_json::{Value, json};
 
 /// 需要人工授权的工具：每次调用都返回授权请求，本轮到此结束，等宿主补答复重起。

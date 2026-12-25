@@ -64,7 +64,7 @@ pub(crate) mod test_support {
 
     /// 建一个干净的临时目录（同进程内按 tag 区分，重复调用先清空）。
     pub(crate) fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rice-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ratom-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

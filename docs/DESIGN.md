@@ -1,8 +1,8 @@
-# rice 设计文档
+# ratom 设计文档
 
-rice 是一个最小化、可嵌入的 Agent Harness 库：给它一个模型和一个工具，它把「思考 → 动手 → 再思考」这个循环跑完，把过程以事件流吐出来，把结果以一次性的终局对象交回去。它不做别的。
+ratom 是一个最小化、可嵌入的 Agent Harness 库：给它一个模型和一个工具，它把「思考 → 动手 → 再思考」这个循环跑完，把过程以事件流吐出来，把结果以一次性的终局对象交回去。它不做别的。
 
-本文只讲 rice 自己的设计。全文按「总 → 分 → 总」组织：第一章是总图与一次运行的全景，第二到九章按调用链一层一层拆开，每层回答三个问题——**这层负责什么、对外接口是什么、怎么扩展**；第十章回到总体，给类型索引、模块结构与扩展点总表；最后是取舍、边界与验证方式。
+本文只讲 ratom 自己的设计。全文按「总 → 分 → 总」组织：第一章是总图与一次运行的全景，第二到九章按调用链一层一层拆开，每层回答三个问题——**这层负责什么、对外接口是什么、怎么扩展**；第十章回到总体，给类型索引、模块结构与扩展点总表；最后是取舍、边界与验证方式。
 
 三句话总纲：
 
@@ -61,7 +61,7 @@ rice 是一个最小化、可嵌入的 Agent Harness 库：给它一个模型和
 
 ```mermaid
 classDiagram
-    namespace rice_core {
+    namespace ratom_core {
         class Agent {
             <<唯一具体编排器>>
             +ask(q) Agent
@@ -108,7 +108,7 @@ classDiagram
         }
     }
 
-    namespace rice_impl {
+    namespace ratom_impl {
         class OpenAi
         class Toolbox
         class Bash
@@ -148,7 +148,7 @@ flowchart LR
 
 读图三条规则：
 
-1. 虚线箭头 = 「实现」。四个 `..|>` 与一个 `..>`（`Agent` 使用 `Session`）都跨在 `rice_core` / `rice_impl` 之间或指向内部接口，**没有一条从 `rice_core` 反向指向 `rice_impl`**——这就是内核单向依赖的全部含义。
+1. 虚线箭头 = 「实现」。四个 `..|>` 与一个 `..>`（`Agent` 使用 `Session`）都跨在 `ratom_core` / `ratom_impl` 之间或指向内部接口，**没有一条从 `ratom_core` 反向指向 `ratom_impl`**——这就是内核单向依赖的全部含义。
 2. 实线菱形 = 「持有」。`Agent` 持有一个 `Llm`、一个 `ToolExecutor`、若干 `Tool`、若干 `LoopHook`；`Toolbox` 持有 `Tool`；工具自己需要的外部能力（如 `SkillTool` 持有的 `SkillRegistry`）也以同样方式注入。持有关系可替换，换成什么由宿主在 builder 上决定。
 3. 空心三角在左 = 「被调用者」。`Agent` 是全图唯一的具体类型，其余六个都是 trait。凡是要加能力，位置只有两个：**换一个实现**，或者**给 `Agent` 加一个注入点**。
 
@@ -222,7 +222,7 @@ sequenceDiagram
 ### 2.1 最小用法
 
 ```rust
-use rice::{Agent, Bash, Outcome};
+use ratom::{Agent, Bash, Outcome};
 
 let out = Agent::ask("当前目录下有哪些文件？")
     .tool(Bash::new())
@@ -505,7 +505,7 @@ for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 | `.run().await` | — | 返回 `Result<Outcome, Failure>`；内置 `MemorySession` |
 | `.run_with(&mut s).await` | — | 同上，历史从 `s` 读、成功轮次写回 `s` |
 
-环境变量（优先级低于 builder 方法）：`RICE_BASE_URL`、`RICE_API_KEY`、`RICE_MODEL`。
+环境变量（优先级低于 builder 方法）：`RATOM_BASE_URL`、`RATOM_API_KEY`、`RATOM_MODEL`。
 
 几条结构性保证：
 
@@ -900,7 +900,7 @@ pub enum Chunk {
 pub struct OpenAi { /* base_url, api_key, model, timeout, thinking, echo_reasoning */ }
 impl OpenAi {
     pub fn new(model: impl Into<String>) -> Self;
-    pub fn from_env() -> Self;                        // RICE_* 三件套
+    pub fn from_env() -> Self;                        // RATOM_* 三件套
     pub fn base_url(self, url: impl Into<String>) -> Self;
     pub fn api_key(self, key: impl Into<String>) -> Self;
     pub fn timeout(self, d: Duration) -> Self;
@@ -955,7 +955,7 @@ pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, LlmError>> 
 
 | feature | 打开后多出 | 关闭后消失 |
 |---|---|---|
-| `openai` | `reqwest`、wasm 绑定、`OpenAi` 客户端 | 传输层与内置客户端；不注入 `Llm` 时 `run()` 返回 `Error::Config`，`rice` 二进制因 `required-features` 不构建 |
+| `openai` | `reqwest`、wasm 绑定、`OpenAi` 客户端 | 传输层与内置客户端；不注入 `Llm` 时 `run()` 返回 `Error::Config`，`ratom` 二进制因 `required-features` 不构建 |
 | `control` | `Registry` / `RunHandle` / `Status` 状态机、`Agent::registry()` | 控制平面类型与方法整体消失（`RunId` 仍保留，事件与 `Outcome` 照常带 id） |
 | `tools`（默认关） | `tools::file` 六个文件工具（`ls`/`read`/`grep`/`glob`/`write`/`edit`）、`tools::task`（`task_write`/`task_list`）、`tools::ask_user`、`Toolkit` 与 `Preset`（`Minimal`/`Standard`/`Full`）；`tools::memory`/`limits`；native 侧启用 `regex`/`globset`/`image` 可选依赖 | 参考工具集整体；`tools::error`/`hash`/`path`/`state` 与 `Bash` 能力补齐不随此 feature 变化（始终编译） |
 
@@ -1022,7 +1022,7 @@ impl ToolExecutor for Toolbox { /* ... */ }
 
 | 环节 | 规格 |
 |---|---|
-| 未注册工具 | 回传 `rice: 未注册工具 "x"`，模型自纠 |
+| 未注册工具 | 回传 `ratom: 未注册工具 "x"`，模型自纠 |
 | 参数解析失败 | 内核解析 `arguments`，失败则不调用工具，直接回传 `工具执行失败: 参数解析失败: <err>`；空 `arguments` 视为 `{}` |
 | 工具报错 | 回传 `工具执行失败: <err>`，`success=false`，`error=Some(<err>)` |
 | 结果超限 | 超 `TOOL_RESULT_MAX_CHARS`（25000 字符）保留头尾、中间标注截断；按字符边界切，不切断 UTF-8（详见 §3.5） |
@@ -1357,7 +1357,7 @@ impl RunCx {
 
 ## 九、多 Agent：内核只给登记表，不给编排
 
-结论先说：**rice 没有「子代理」这个东西，也没有 `subagent` 工具。** 派发、收集、编排全部归应用层（Agent Daemon / Agent Server）或一个独立的编排库。
+结论先说：**ratom 没有「子代理」这个东西，也没有 `subagent` 工具。** 派发、收集、编排全部归应用层（Agent Daemon / Agent Server）或一个独立的编排库。
 
 ### 9.1 为什么不做
 
@@ -1430,7 +1430,7 @@ impl RunCx {
 ### 10.2 模块结构与依赖方向
 
 ```text
-rice/
+ratom/
 ├── Cargo.toml
 ├── README.md / README.zh-CN.md / CLI.md / AGENTS.md（DESIGN.md / DESIGN-TOOLS.md / DESIGN-SESSION.md / USAGE.md / TOOL_GUIDE.md / HOOK_GUIDE.md 在 docs/ 下）
 ├── src/
@@ -1469,21 +1469,21 @@ rice/
 │   │   ├── toolkit.rs  # Toolkit 与预设（native only）
 │   │   └── file/       # ls / read / grep / glob / write / edit（native only）
 │   └── bin/
-│       └── rice.rs     # 全局命令 CLI（问题/思考/工具/最终答案）
+│       └── ratom.rs     # 全局命令 CLI（问题/思考/工具/最终答案）
 ├── tests/
 │   ├── cli.rs          # CLI 端到端测试（回环服务验证 AGENTS.md 注入）
-│   ├── live.rs         # 真实端点集成测试（RICE_BASE_URL 门控，默认跳过）
+│   ├── live.rs         # 真实端点集成测试（RATOM_BASE_URL 门控，默认跳过）
 │   └── session_persistence.rs  # 会话落盘/恢复契约（脚本化 Llm，不触网）
 ├── examples/
 │   ├── stream.rs       # 事件流打印
 │   ├── custom_tool.rs  # 自定义工具 + 停下来问人 + 续跑
 │   ├── hooks.rs        # 钩子
-│   ├── usage_guide.rs  # 《Rice 使用指南》配套示例
+│   ├── usage_guide.rs  # 《Ratom 使用指南》配套示例
 │   ├── tool_guide.rs   # 《工具开发指南》配套示例（--check 离线自检）
 │   ├── hook_guide.rs   # 《钩子开发指南》配套示例（--abort / --fail 离线自检）
 │   ├── session.rs      # 会话持久化：JSONL 追加落盘 + 重放恢复
 │   └── browser/        # 浏览器 wasm 示例（独立 crate）
-└── .agents/skills/     # 与三份指南同源的项目技能：rice-usage / rice-tool-dev / rice-hook-dev
+└── .agents/skills/     # 与三份指南同源的项目技能：ratom-usage / ratom-tool-dev / ratom-hook-dev
 ```
 
 **依赖方向（单向，无环）**：
@@ -1555,8 +1555,8 @@ tool / hook / input / context
 - **单轮工具调度**：连续只读工具（`supports_parallel=true`）批处理并发，写类与需要人回答的串行；结果始终按调用顺序回填。通用并发调度不做，需要并发的工具或宿主自行承担。
 - **默认工具仅 `Bash` 且仅 native**：默认构建只内置 `Bash`（native）；参考工具集由 `tools` feature 开启。`tools` 模块在 wasm 下仍存在（`tools::error`/`hash`/`state`/`path` 与 `task` 跨平台），`file`/`ask_user`/`toolkit` 与 `Bash` 仅 native（`skill` 协议与内存对象、MCP 配置解析跨平台，wasm 下可用）；wasm 目标下宿主自行提供文件类工具。
 - **技能发现与 MCP 清单的信任边界**：`FsSkillRegistry` 默认读取 `~/.agents/skills`（用户目录），`mcp::discover` 默认读取 `~/.agents/mcp.json`；两者都是只读、不执行任何脚本，但技能正文会进入模型上下文、MCP 配置中的命令与凭据由生态包消费。宿主在不可信环境下应显式注入自己的 `SkillRegistry` / `McpConfig`，不要用默认发现。
-- **MCP 客户端不在内核**：`mcp` 只解析 `mcpServers` 清单并提供 `McpToolProvider` 扩展点；stdio / HTTP 传输、鉴权、生命周期与远端工具映射由 `rice-mcp` 等生态包实现。
-- **wasm 构建产物生成**：`examples/browser` 需 `cargo build --target wasm32-unknown-unknown --release --lib` + `wasm-bindgen --target web --out-dir pkg --out-name rice_browser_demo`（或等价的 `wasm-pack build --target web --out-dir pkg`）生成 `pkg/`，再由静态服务器托管 `index.html`。
+- **MCP 客户端不在内核**：`mcp` 只解析 `mcpServers` 清单并提供 `McpToolProvider` 扩展点；stdio / HTTP 传输、鉴权、生命周期与远端工具映射由 `ratom-mcp` 等生态包实现。
+- **wasm 构建产物生成**：`examples/browser` 需 `cargo build --target wasm32-unknown-unknown --release --lib` + `wasm-bindgen --target web --out-dir pkg --out-name ratom_browser_demo`（或等价的 `wasm-pack build --target web --out-dir pkg`）生成 `pkg/`，再由静态服务器托管 `index.html`。
 - **wasm 验收项**（浏览器内用真实 Chrome 加载 `index.html` 逐项过）：流式增量逐字追加（思考 / 内容）、`[完成]` 与用量输出；`fetch` 失败（连接拒绝 / 中断）、HTTP 非 2xx、SSE `error` 帧、流中 `AbortController` 取消，四种异常都以 `[错误]` 收尾；超时文案 `模型请求超时`、取消文案 `模型请求传输失败: 请求已取消`。
 - **CORS**：浏览器直连模型端点需端点允许跨域（Ollama 设 `OLLAMA_ORIGINS`），否则宿主经同源代理转发。
 - **wasm 流式超时**：`timeout` 在 wasm 上覆盖 fetch 建连与响应头；响应体流式读取阶段只响应取消令牌，不单独计时。
@@ -1564,15 +1564,15 @@ tool / hook / input / context
 
 ### 11.3 设计决策
 
-1. **crate 名 `rice`**（lib 名 `rice`，CLI 名 `rice`），环境变量前缀 `RICE_`。
-2. **内置默认端点** `http://localhost:11434/v1` + 默认模型 `minicpm-v4.6:latest`，按零配置直连本机 Ollama 的取向；环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL` 覆盖，builder 方法优先级最高。
+1. **crate 名 `ratom`**（lib 名 `ratom`，CLI 名 `ratom`），环境变量前缀 `RATOM_`。
+2. **内置默认端点** `http://localhost:11434/v1` + 默认模型 `minicpm-v4.6:latest`，按零配置直连本机 Ollama 的取向；环境变量 `RATOM_BASE_URL` / `RATOM_API_KEY` / `RATOM_MODEL` 覆盖，builder 方法优先级最高。
 3. **`enable_thinking` 默认 `true`**；严格 OpenAI 端点不接受该字段时用 `.thinking(false)` 关闭。`reasoning_content` 回传默认开启（DeepSeek / Qwen 多轮回传需要），严格 OpenAI 端点用 `.echo_reasoning(false)` 关闭。
-4. **CLI 以 `src/bin/rice.rs` 提供**（`[[bin]] name = "rice"`，可 `cargo install --path .` 安装），库本体保持最小；CLI 只依赖库的公开 API，启动时读取当前工作目录的 `AGENTS.md`（存在且非空时作为 system prompt）。
+4. **CLI 以 `src/bin/ratom.rs` 提供**（`[[bin]] name = "ratom"`，可 `cargo install --path .` 安装），库本体保持最小；CLI 只依赖库的公开 API，启动时读取当前工作目录的 `AGENTS.md`（存在且非空时作为 system prompt）。
 5. **共享传输连接池**：native 传输用进程级 `OnceLock<reqwest::Client>` 复用连接与 TLS 会话。它是不可变句柄，不构成"全局可变状态"，与"无全局单例"的约束不冲突。
 6. **MSRV 1.88**：`rust-version` 取实测下限——`reqwest → url → icu_*` 的传递依赖要求 1.88，1.85 会在依赖解析阶段直接拒绝。
 7. **feature 分层而非拆包**：`openai` / `control` / `tools` 用 `cfg` 裁剪同一 crate 的公开面，不拆子 crate——依赖方向保持单向、调用面保持平铺；下游要更小的体积只需 `default-features = false` 后按需打开。
 8. **失败即上下文**：`Failure` 同时给出 `Error` 与中断时的快照，宿主不会因为一次失败丢掉整段会话；`From<Failure> for Error` 保留 `?` 的人体工学。
-9. **项目内技能与指南同源**：`.agents/skills/rice-usage`、`rice-tool-dev`、`rice-hook-dev` 的 `references/` 分别对应 `docs/USAGE.md`、`TOOL_GUIDE.md`、`HOOK_GUIDE.md` 的裁剪版，随指南同步维护。
+9. **项目内技能与指南同源**：`.agents/skills/ratom-usage`、`ratom-tool-dev`、`ratom-hook-dev` 的 `references/` 分别对应 `docs/USAGE.md`、`TOOL_GUIDE.md`、`HOOK_GUIDE.md` 的裁剪版，随指南同步维护。
 10. **参考工具集以单个 `tools` feature 门控**（默认关闭）：9 个工具（文件 6、任务 2、提问 1）与 `Toolkit` 归 `tools`；技能工具与默认目录发现、MCP 清单解析归内核（§5.6）；`tools::error` 与 `Bash` 能力补齐不依赖第三方库、始终编译，避免冻结文案随 feature 变化。
 11. **重试在核内，按错误语义分档**（§3.4）：`Transient`（408/425/429/5xx/传输中断/超时）立刻重发，最多 2 次；`NeedsUser`（400/401/402/403/404/413/422 及其它未列 4xx）直接 `Failure` 交宿主弹窗；`Fatal` 终结。
 12. **文本载荷一律 `Arc<str>`**（§4.1）。
@@ -1582,7 +1582,7 @@ tool / hook / input / context
 
 ## 十二、怎么验证
 
-默认 `cargo test` 不触网（live 测试在未设 `RICE_BASE_URL` 时直接通过）。按职责分布：
+默认 `cargo test` 不触网（live 测试在未设 `RATOM_BASE_URL` 时直接通过）。按职责分布：
 
 1. **协议层单元测试**（`llm/sse.rs`、`llm/openai.rs`）
    - `sse` 解码器：分片边界（跨 chunk 行、CRLF、多字节字符切断、注释行、`[DONE]`）、单行超 1 MiB 被拒、上限内的长行仍可解码。
@@ -1604,8 +1604,8 @@ tool / hook / input / context
 
 4. **集成测试**
    - `tests/session_persistence.rs`：用脚本化 `Llm` 跑两轮会话，断言 JSONL 只增量落盘、system 不重复、`reasoning` 被剥离。
-   - `tests/cli.rs`：起本机回环 HTTP 服务，运行 `rice` 二进制并断言工作目录 `AGENTS.md` 被作为 `system` 消息注入。
-   - `tests/live.rs`：仅在设置了 `RICE_BASE_URL` 时请求真实 OpenAI 兼容端点并断言流式输出，未设置时直接跳过。
+   - `tests/cli.rs`：起本机回环 HTTP 服务，运行 `ratom` 二进制并断言工作目录 `AGENTS.md` 被作为 `system` 消息注入。
+   - `tests/live.rs`：仅在设置了 `RATOM_BASE_URL` 时请求真实 OpenAI 兼容端点并断言流式输出，未设置时直接跳过。
 
 5. **诊断探针**（`tests/wait_probe.rs`，两个 `#[ignore]` 测试）：对比 `Child::wait()` 与 `try_wait` 轮询在多 runtime 并发 / 单 runtime 串行下的耗时，用来验证 §3.5「子进程等待」的结论；默认不跑，`cargo test --test wait_probe -- --ignored --nocapture` 手动执行。
 

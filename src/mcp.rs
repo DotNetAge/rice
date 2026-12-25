@@ -191,7 +191,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn discover_prefers_project_over_user() {
-        let dir = std::env::temp_dir().join(format!("rice-mcp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ratom-mcp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("a")).unwrap();
         std::fs::create_dir_all(dir.join("b")).unwrap();

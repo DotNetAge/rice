@@ -1,13 +1,13 @@
 //! 默认 CLI：流式对话，将思考流与工具执行过程打印到屏幕。
 //!
-//! 用法：`rice <问题>`，或 `echo "问题" | rice`。
+//! 用法：`ratom <问题>`，或 `echo "问题" | ratom`。
 //! 安装：`cargo install --path .`。
 
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use rice::{Agent, Bash, Event, Outcome};
+use ratom::{Agent, Bash, Event, Outcome};
 use serde_json::Value;
 
 #[tokio::main(flavor = "current_thread")]
@@ -19,7 +19,7 @@ async fn main() -> ExitCode {
         question = buf.trim().to_string();
     }
     if question.is_empty() {
-        eprintln!("用法: rice <问题>，或通过标准输入传入问题");
+        eprintln!("用法: ratom <问题>，或通过标准输入传入问题");
         return ExitCode::from(1);
     }
 
@@ -119,7 +119,7 @@ mod tests {
     use std::fs;
 
     fn temp_path(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("rice-cli-{}-{name}", std::process::id()))
+        std::env::temp_dir().join(format!("ratom-cli-{}-{name}", std::process::id()))
     }
 
     #[test]

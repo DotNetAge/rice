@@ -370,10 +370,10 @@ mod tests {
 
     #[test]
     fn file_error_classifies_kinds() {
-        let path = PathBuf::from("/nonexistent-rice-path-xyz/file.txt");
+        let path = PathBuf::from("/nonexistent-ratom-path-xyz/file.txt");
         let not_found = std::io::Error::new(ErrorKind::NotFound, "No such file or directory");
         let s = file_error("读取", &path, &not_found);
-        assert!(s.contains("我读取 \"/nonexistent-rice-path-xyz/file.txt\" 时遇到文件系统错误。"));
+        assert!(s.contains("我读取 \"/nonexistent-ratom-path-xyz/file.txt\" 时遇到文件系统错误。"));
         assert!(s.contains("目标路径在文件系统中不存在（ENOENT）"));
         assert!(s.contains("下一步我应该：使用 glob 或 ls 工具定位正确路径后再读取。"));
 
@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn file_error_suggests_similar_paths() {
-        let dir = std::env::temp_dir().join(format!("rice-error-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ratom-error-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let real = dir.join("config.toml");
         std::fs::write(&real, "x").unwrap();

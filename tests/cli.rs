@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 fn temp_dir(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("rice-cli-it-{}-{name}", std::process::id()))
+    std::env::temp_dir().join(format!("ratom-cli-it-{}-{name}", std::process::id()))
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -69,12 +69,12 @@ async fn cli_injects_cwd_agents_md_as_system_prompt() {
 
     let run_dir = dir.clone();
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_rice"))
+        Command::new(env!("CARGO_BIN_EXE_ratom"))
             .arg("你好")
             .current_dir(&run_dir)
-            .env("RICE_BASE_URL", format!("http://{addr}/v1"))
-            .env("RICE_MODEL", "test-model")
-            .env("RICE_API_KEY", "test-key")
+            .env("RATOM_BASE_URL", format!("http://{addr}/v1"))
+            .env("RATOM_MODEL", "test-model")
+            .env("RATOM_API_KEY", "test-key")
             .output()
             .unwrap()
     })

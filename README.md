@@ -1,18 +1,20 @@
-# rice
+# ratom
 
 **A lightweight Agent Harness built for maximum speed and performance, ready to use out of the box.**
 
-[![CI](https://github.com/DotNetAge/rice/actions/workflows/ci.yml/badge.svg)](https://github.com/DotNetAge/rice/actions/workflows/ci.yml)
+[![CI](https://github.com/DotNetAge/ratom/actions/workflows/ci.yml/badge.svg)](https://github.com/DotNetAge/ratom/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/ratom.svg)](https://crates.io/crates/ratom)
+[![docs.rs](https://docs.rs/ratom/badge.svg)](https://docs.rs/ratom)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![rust: 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://github.com/DotNetAge/rice)
+[![rust: 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://github.com/DotNetAge/ratom)
 [![target: wasm32](https://img.shields.io/badge/wasm32--unknown--unknown-supported-green.svg)](#webassembly)
 
 [Usage guide](docs/USAGE.md) · [Tool guide](docs/TOOL_GUIDE.md) · [Hook guide](docs/HOOK_GUIDE.md) · [CLI](CLI.md) · [Design](docs/DESIGN.md) · [简体中文](README.zh-CN.md)
 
-rice runs the core loop of an agent — call the model, execute tools, feed results back, keep thinking — until it answers, stops to ask a human, or is cancelled.
+ratom runs the core loop of an agent — call the model, execute tools, feed results back, keep thinking — until it answers, stops to ask a human, or is cancelled.
 
 ```console
-$ rice "which files in src/ mention the TODO marker?"
+$ ratom "which files in src/ mention the TODO marker?"
 问题: which files in src/ mention the TODO marker?
 思考: The user wants a search over src/, I'll run grep via Bash…
 正在执行 bash, command="grep -rn TODO src/"
@@ -38,15 +40,15 @@ $ rice "which files in src/ mention the TODO marker?"
 
 ```toml
 [dependencies]
-rice = { git = "https://github.com/DotNetAge/rice" }
+ratom = "0.1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
-use rice::{Agent, Bash, Event, Outcome};
+use ratom::{Agent, Bash, Event, Outcome};
 
 #[tokio::main]
-async fn main() -> Result<(), rice::Error> {
+async fn main() -> Result<(), ratom::Error> {
     let out = Agent::ask("What files are in the current directory?")
         .tool(Bash::new())
         .on_event(|e| {
@@ -64,7 +66,7 @@ async fn main() -> Result<(), rice::Error> {
 }
 ```
 
-Configuration is three environment variables (`RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL`) against any OpenAI-compatible endpoint; the defaults point at local Ollama. Everything else is optional: model clients, tools, executors, hooks, sessions, and the control plane are all pluggable traits — see the [usage guide](docs/USAGE.md).
+Configuration is three environment variables (`RATOM_BASE_URL` / `RATOM_API_KEY` / `RATOM_MODEL`) against any OpenAI-compatible endpoint; the defaults point at local Ollama. Everything else is optional: model clients, tools, executors, hooks, sessions, and the control plane are all pluggable traits — see the [usage guide](docs/USAGE.md).
 
 ## WebAssembly
 
@@ -83,11 +85,11 @@ cargo run --example session -- /tmp/chat.jsonl "hi"   # persist a conversation
 
 ## Testing
 
-`cargo test` runs 181 library tests with no network access; `--features tools` raises the library count to 268. Live-endpoint tests are opt-in via `RICE_BASE_URL`.
+`cargo test` runs 181 library tests with no network access; `--features tools` raises the library count to 268. Live-endpoint tests are opt-in via `RATOM_BASE_URL`.
 
 ## Status
 
-Version `0.1.0`. The API is still changing; breaking changes ship as `feat!` commits. The name `rice` is taken on crates.io, so install from git for now; publishing under a final name is planned.
+Version `0.1.0`, published on [crates.io](https://crates.io/crates/ratom) with API docs at [docs.rs](https://docs.rs/ratom). The API is still changing; breaking changes ship as `feat!` commits.
 
 Contributions are welcome. For anything beyond a small fix, open an issue first.
 

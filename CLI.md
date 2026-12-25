@@ -1,36 +1,36 @@
-# rice CLI 使用说明
+# ratom CLI 使用说明
 
-`rice` 是本库自带的命令行程序：向一个 OpenAI 兼容的流式对话端点提问，自动调用 `Bash` 工具完成需要执行命令的任务，并把思考、工具调用过程与最终回答打印到终端。
+`ratom` 是本库自带的命令行程序：向一个 OpenAI 兼容的流式对话端点提问，自动调用 `Bash` 工具完成需要执行命令的任务，并把思考、工具调用过程与最终回答打印到终端。
 
-实现位于 `src/bin/rice.rs`，在 `Cargo.toml` 中以 `[[bin]] name = "rice"` 声明。
+实现位于 `src/bin/ratom.rs`，在 `Cargo.toml` 中以 `[[bin]] name = "ratom"` 声明。
 
 ## 安装与运行
 
 ```bash
-# 方式一：安装为全局命令（安装到 ~/.cargo/bin/rice）
+# 方式一：安装为全局命令（安装到 ~/.cargo/bin/ratom）
 cargo install --path .
 
 # 方式二：不安装，直接用 cargo 运行
-cargo run --bin rice -- "当前目录下有哪些文件？"
+cargo run --bin ratom -- "当前目录下有哪些文件？"
 
 # 方式三：使用已构建的二进制
-cargo build --bin rice
-./target/debug/rice "当前目录下有哪些文件？"
+cargo build --bin ratom
+./target/debug/ratom "当前目录下有哪些文件？"
 ```
 
-安装后可在任意目录直接执行 `rice`。
+安装后可在任意目录直接执行 `ratom`。
 
 ## 用法
 
 ```
-rice <问题>
-echo "<问题>" | rice
+ratom <问题>
+echo "<问题>" | ratom
 ```
 
-- **参数传入**：第一个参数之后的所有参数按单个空格拼接成问题。例如 `rice 列出 当前 目录` 的问题文本是 `列出 当前 目录`。
+- **参数传入**：第一个参数之后的所有参数按单个空格拼接成问题。例如 `ratom 列出 当前 目录` 的问题文本是 `列出 当前 目录`。
 - **标准输入传入**：没有传参数（或参数全是空白）时，从标准输入读到 EOF，去掉首尾空白后作为问题。
 - **参数与标准输入同时存在**：只要参数拼出的文本非空白，就只使用参数，不再读取标准输入。
-- **空问题**：两者都为空时向标准错误打印 `用法: rice <问题>，或通过标准输入传入问题`，退出码为 `1`，不发起任何网络请求。
+- **空问题**：两者都为空时向标准错误打印 `用法: ratom <问题>，或通过标准输入传入问题`，退出码为 `1`，不发起任何网络请求。
 
 注意：CLI 不解析任何选项。`--help`、`-h`、`--version` 都会像普通问题一样被拼成问题文本发给模型，不会被当作帮助或版本请求。目前也没有 `--model`、`--base-url` 之类的命令行开关，模型配置只能通过环境变量或修改源码调整。
 
@@ -38,26 +38,26 @@ echo "<问题>" | rice
 
 | 变量 | 作用 | 默认值 |
 |---|---|---|
-| `RICE_BASE_URL` | OpenAI 兼容端点的基础地址（包含 `/v1`） | `http://localhost:11434/v1`（本机 Ollama） |
-| `RICE_API_KEY` | 请求头 `Authorization: Bearer <key>` 使用的密钥 | `ollama` |
-| `RICE_MODEL` | 模型名 | `minicpm-v4.6:latest` |
+| `RATOM_BASE_URL` | OpenAI 兼容端点的基础地址（包含 `/v1`） | `http://localhost:11434/v1`（本机 Ollama） |
+| `RATOM_API_KEY` | 请求头 `Authorization: Bearer <key>` 使用的密钥 | `ollama` |
+| `RATOM_MODEL` | 模型名 | `minicpm-v4.6:latest` |
 
 - 变量为空字符串时等同于未设置，回退到默认值。
 - 三个变量都在每次运行时读取，修改后无需重新安装。
-- 默认端点面向本机 Ollama；接入其他服务时同时设置 `RICE_BASE_URL` 与 `RICE_API_KEY`，并确认模型名存在。
+- 默认端点面向本机 Ollama；接入其他服务时同时设置 `RATOM_BASE_URL` 与 `RATOM_API_KEY`，并确认模型名存在。
 - 端点的请求路径固定为 `<base_url>/chat/completions`，`base_url` 末尾多余的 `/` 会被去掉。
 
 示例：
 
 ```bash
 # 切换本机 Ollama 的模型
-RICE_MODEL=qwen3.5:2b rice "用一句话介绍 Rust"
+RATOM_MODEL=qwen3.5:2b ratom "用一句话介绍 Rust"
 
 # 接入其他 OpenAI 兼容服务
-RICE_BASE_URL=https://api.example.com/v1 \
-RICE_API_KEY=sk-xxx \
-RICE_MODEL=some-model \
-rice "当前目录下有哪些文件？"
+RATOM_BASE_URL=https://api.example.com/v1 \
+RATOM_API_KEY=sk-xxx \
+RATOM_MODEL=some-model \
+ratom "当前目录下有哪些文件？"
 ```
 
 ## 系统提示：自动加载工作目录的 `AGENTS.md`
@@ -69,7 +69,7 @@ CLI 启动时读取**当前工作目录**下的 `AGENTS.md`：
 - 只读当前工作目录这一份，不向上查找父目录，也不读取子目录。
 - 不解析其内容格式，原样交给模型；文件中的 `MUST` / `NEVER` 等措辞由模型自行遵循。
 
-因此在该目录下运行 `rice` 时，目录里的 `AGENTS.md` 会自动成为模型的系统级指令。
+因此在该目录下运行 `ratom` 时，目录里的 `AGENTS.md` 会自动成为模型的系统级指令。
 
 ## 固定行为
 
@@ -84,7 +84,7 @@ CLI 直接使用库的默认配置，不暴露以下参数的开关：
 | 流式输出 | 始终开启 |
 | 系统提示 | 自动加载当前工作目录的 `AGENTS.md`（存在且非空时） |
 
-如果模型端点不接受 `enable_thinking` 字段或思考耗时过长，需要修改 `src/bin/rice.rs` 中的 builder 调用（如 `.thinking(false)`、`.timeout(...)`、`.max_iterations(...)`），CLI 本身没有对应环境变量。
+如果模型端点不接受 `enable_thinking` 字段或思考耗时过长，需要修改 `src/bin/ratom.rs` 中的 builder 调用（如 `.thinking(false)`、`.timeout(...)`、`.max_iterations(...)`），CLI 本身没有对应环境变量。
 
 ## 内置工具
 
@@ -94,7 +94,7 @@ CLI 只注册一个工具：`Bash`。
 |---|---|
 | 工具名 | `bash` |
 | 参数 | `command`（字符串，必填，空白视为非法），在 shell 中执行；可选 `timeout`（秒，上限 300）、`working_dir`（须在基准目录内）、`justification`、`prefix_rule`（越界需授权时随 `request.details` 交给宿主审批界面） |
-| 工作目录 | 继承启动 `rice` 时的当前目录（可用 `working_dir` 指定，须解析到基准目录内；`working_dir` 不构成沙箱） |
+| 工作目录 | 继承启动 `ratom` 时的当前目录（可用 `working_dir` 指定，须解析到基准目录内；`working_dir` 不构成沙箱） |
 | 单条命令超时 | `120` 秒（可由 per-call `timeout` 覆盖，上限 300 秒），超时后终止整个进程组 |
 | 输出上限 | `256 KiB`，超出部分被截断并在末尾标注丢弃字节数 |
 | 失败判定 | 退出码非 0 视为失败，错误文本首行为 `命令退出码 <code>`，其后为完整输出，再追加原因与下一步（`tools::error::command_failed`） |
@@ -103,7 +103,7 @@ CLI 只注册一个工具：`Bash`。
 - 工具失败时，模型收到的工具结果文本为 `工具执行失败: <原因>`，CLI 在终端打印 `失败: <原因>`（原因可含多行：首行 `命令退出码 <code>`、完整输出、原因与下一步）。
 - `Bash` 只在 native 目标可用；wasm 目标不包含 `Bash` 与文件类工具（`tools` 模块仍存在，`tools::error` 等跨平台），CLI 也只面向 native 构建。
 - 模型生成的工具参数如果不是合法 JSON，不会执行命令，而是把 `工具执行失败: 参数解析失败: <原因>` 回传给模型。
-- 模型调用了未注册的工具名时，回传 `rice: 未注册工具 "<name>"`。
+- 模型调用了未注册的工具名时，回传 `ratom: 未注册工具 "<name>"`。
 
 工具调用完全自动执行，没有人工确认或授权步骤。
 
@@ -160,19 +160,19 @@ bash: line 1: 1+1: command not found)
 
 ```bash
 # 询问当前目录内容（模型会调用 bash 执行 ls）
-rice "当前目录下有哪些文件？"
+ratom "当前目录下有哪些文件？"
 
 # 通过标准输入传问题
-echo "统计当前目录下所有 .rs 文件的行数" | rice
+echo "统计当前目录下所有 .rs 文件的行数" | ratom
 
 # 多行问题
-rice "检查 git 状态，并总结有哪些未提交的改动"
+ratom "检查 git 状态，并总结有哪些未提交的改动"
 
 # 在脚本中使用，只保留最终输出
-rice "当前目录下有几个 Cargo.toml？" > answer.txt 2> error.txt
+ratom "当前目录下有几个 Cargo.toml？" > answer.txt 2> error.txt
 
 # 指定其他模型
-RICE_MODEL=qwen3.5:2b rice "用一句话介绍 Rust"
+RATOM_MODEL=qwen3.5:2b ratom "用一句话介绍 Rust"
 ```
 
 ## 限制

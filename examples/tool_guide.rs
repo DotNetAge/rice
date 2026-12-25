@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream;
-use rice::{
+use ratom::{
     Agent, BoxError, ChatRequest, Chunk, Event, ExternalInputRequest, Llm, LlmError, LlmStream,
     Message, Outcome, RunCx, Tool, ToolCallDelta, ToolResult, Toolbox, Usage,
 };

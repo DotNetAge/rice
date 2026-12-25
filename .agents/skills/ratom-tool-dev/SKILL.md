@@ -1,18 +1,18 @@
 ---
-name: rice-tool-dev
+name: ratom-tool-dev
 description: >
-  为 rice 编写自定义工具：实现 Tool trait、返回 ToolResult（text / images / request）或 Err、
+  为 ratom 编写自定义工具：实现 Tool trait、返回 ToolResult（text / images / request）或 Err、
   校验参数、读取 RunCx 注入值、协作取消、发授权请求、使用 Toolbox 或自定义 ToolExecutor，
-  以及包装内置 Bash。当要新增或修改 rice 工具、排查工具未被调用、工具失败回传或
+  以及包装内置 Bash。当要新增或修改 ratom 工具、排查工具未被调用、工具失败回传或
   授权请求流程时使用；触发词：自定义工具、Tool trait、ToolResult、ToolExecutor、Toolbox、
-  工具问人、permission、ask_user、参数 schema、Bash 工具、rice 工具。
+  工具问人、permission、ask_user、参数 schema、Bash 工具、ratom 工具。
 metadata:
-  name_zh: Rice 工具开发
+  name_zh: Ratom 工具开发
   version: "1.0.0"
   author: Ray
 ---
 
-# Rice 工具开发指南
+# Ratom 工具开发指南
 
 工具通过 `Tool` trait 声明名称、描述、JSON Schema 与异步执行逻辑，返回 `ToolResult`（文本 / 图片 / 问人请求）或 `Err`（回传模型失败信息）。完整说明与示例见 [references/tool-guide.md](references/tool-guide.md)。
 
@@ -20,12 +20,12 @@ metadata:
 
 ## 何时使用
 
-- 为 `rice` 新增自定义 `Tool`
+- 为 `ratom` 新增自定义 `Tool`
 - 工具需要读取宿主配置、协作取消、超时或人工授权
 - 实现或排查自定义 `ToolExecutor`、`Toolbox` 注册与工具分发
 - 需要包装或约束内置 `Bash` 工具
 
-库的整体调用、事件、问人与重起、`Registry` 见 `rice-usage` 技能；钩子见 `rice-hook-dev` 技能。
+库的整体调用、事件、问人与重起、`Registry` 见 `ratom-usage` 技能；钩子见 `ratom-hook-dev` 技能。
 
 ## 核心决策路由
 
@@ -43,7 +43,7 @@ metadata:
 
 ```rust
 use async_trait::async_trait;
-use rice::{BoxError, RunCx, Tool, ToolResult};
+use ratom::{BoxError, RunCx, Tool, ToolResult};
 use serde_json::{Value, json};
 
 struct WordCount;
@@ -69,9 +69,9 @@ impl Tool for WordCount {
     }
 
     async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let args = rice::tools::args::normalize_args("word_count", &self.parameters(), &args)?;
+        let args = ratom::tools::args::normalize_args("word_count", &self.parameters(), &args)?;
         let Some(text) = args.get("text").and_then(Value::as_str) else {
-            return Err(rice::tools::error::missing_param("word_count", "text").into());
+            return Err(ratom::tools::error::missing_param("word_count", "text").into());
         };
         let chars = text.chars().count();
         let words = text.split_whitespace().count();
@@ -100,9 +100,9 @@ impl Tool for WordCount {
 工具必须自己校验：
 
 ```rust
-let args = rice::tools::args::normalize_args("word_count", &self.parameters(), &args)?;
+let args = ratom::tools::args::normalize_args("word_count", &self.parameters(), &args)?;
 let Some(text) = args.get("text").and_then(Value::as_str) else {
-    return Err(rice::tools::error::missing_param("word_count", "text").into());
+    return Err(ratom::tools::error::missing_param("word_count", "text").into());
 };
 ```
 
@@ -116,18 +116,18 @@ let Some(text) = args.get("text").and_then(Value::as_str) else {
 use std::path::{Component, Path};
 
 async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-    let args = rice::tools::args::normalize_args("read_allowed", &self.parameters(), &args)?;
+    let args = ratom::tools::args::normalize_args("read_allowed", &self.parameters(), &args)?;
     let Some(rel) = args.get("path").and_then(Value::as_str) else {
-        return Err(rice::tools::error::missing_param("read_allowed", "path").into());
+        return Err(ratom::tools::error::missing_param("read_allowed", "path").into());
     };
     let Some(cfg) = cx.get::<AppConfig>() else {
-        return Err(rice::tools::error::missing_context("read_allowed", "AppConfig").into());
+        return Err(ratom::tools::error::missing_context("read_allowed", "AppConfig").into());
     };
     let rel_path = Path::new(rel);
     if rel_path.is_absolute()
         || rel_path.components().any(|c| matches!(c, Component::ParentDir))
     {
-        return Err(rice::tools::error::guide(
+        return Err(ratom::tools::error::guide(
             "尝试读取允许目录外的路径",
             "路径越界，工具只允许读取配置目录内的相对路径",
             "改用允许目录内的相对路径后重新调用",
@@ -136,7 +136,7 @@ async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError>
     }
     let target = cfg.allowed_dir.join(rel_path);
     let content = std::fs::read_to_string(&target)
-        .map_err(|e| rice::tools::error::file_error("读取", &target, &e))?;
+        .map_err(|e| ratom::tools::error::file_error("读取", &target, &e))?;
     let shown: String = content.chars().take(2000).collect();
     Ok(ToolResult::text(shown))
 }
@@ -147,7 +147,7 @@ async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError>
 ### 5. 授权请求
 
 ```rust
-use rice::ExternalInputRequest;
+use ratom::ExternalInputRequest;
 
 Ok(ToolResult::needs_input(ExternalInputRequest::new(
     "delete_file",
@@ -196,10 +196,10 @@ tokio::select! {
 
 - `.tool(...)` 注册到内置 `Toolbox`：按名称索引，重名后注册覆盖先注册；`specs()` 按名称排序。
 - `.executor(...)` 替代内置 `Toolbox`，`.tool()` 注册的工具被忽略；自定义执行器的 `tools()` 默认返回空，`supports_parallel(name)` 默认返回 `false`，模型将看不到工具 / 不会并发。
-- 未注册工具名返回 `rice: 未注册工具 "<name>"`。
+- 未注册工具名返回 `ratom: 未注册工具 "<name>"`。
 
 ```rust
-use rice::{ToolExecutor, ToolSpec, Toolbox};
+use ratom::{ToolExecutor, ToolSpec, Toolbox};
 
 struct LoggingExecutor {
     inner: Toolbox,

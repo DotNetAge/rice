@@ -182,7 +182,7 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = dir.join(format!(".{name}.rice-tmp-{}-{nanos}", std::process::id()));
+    let tmp = dir.join(format!(".{name}.ratom-tmp-{}-{nanos}", std::process::id()));
     std::fs::write(&tmp, bytes)?;
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn atomic_write_replaces_content() {
-        let dir = std::env::temp_dir().join(format!("rice-atomic-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ratom-atomic-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.txt");
         std::fs::write(&file, "old").unwrap();

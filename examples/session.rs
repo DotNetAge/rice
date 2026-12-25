@@ -23,7 +23,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use rice::{Agent, Bash, Error as RiceError, Identity, Message, Outcome, Session, SessionId};
+use ratom::{Agent, Bash, Error as RatomError, Identity, Message, Outcome, Session, SessionId};
 
 /// 一个文件会话：`get` 读全量、`append` 追一行。
 struct FileSession {
@@ -43,7 +43,7 @@ impl FileSession {
             id: SessionId::from_string("file-session"),
             workdir,
             sponsor: Identity::Human("user".into()),
-            responder: Identity::Agent("rice".into()),
+            responder: Identity::Agent("ratom".into()),
             messages: load(&path)?,
             path,
         })
@@ -67,25 +67,25 @@ impl Session for FileSession {
         &self.responder
     }
 
-    fn append(&mut self, msg: &Message) -> Result<(), RiceError> {
+    fn append(&mut self, msg: &Message) -> Result<(), RatomError> {
         // 思考内容不回传：落盘前剥离（在克隆上改，不动内核手里那条）。
         let mut stored = msg.clone();
         stored.reasoning = None;
         let line = serde_json::to_string(&stored)
-            .map_err(|e| RiceError::State(format!("序列化消息失败: {e}")))?;
+            .map_err(|e| RatomError::State(format!("序列化消息失败: {e}")))?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
-            .map_err(|e| RiceError::State(format!("打开会话文件失败: {e}")))?;
-        writeln!(file, "{line}").map_err(|e| RiceError::State(format!("写入会话失败: {e}")))?;
+            .map_err(|e| RatomError::State(format!("打开会话文件失败: {e}")))?;
+        writeln!(file, "{line}").map_err(|e| RatomError::State(format!("写入会话失败: {e}")))?;
         file.flush()
-            .map_err(|e| RiceError::State(format!("刷新会话失败: {e}")))?;
+            .map_err(|e| RatomError::State(format!("刷新会话失败: {e}")))?;
         self.messages.push(stored);
         Ok(())
     }
 
-    fn get(&mut self) -> Result<Vec<Message>, RiceError> {
+    fn get(&mut self) -> Result<Vec<Message>, RatomError> {
         Ok(self.messages.clone())
     }
 }
@@ -107,7 +107,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let has_system = session
         .get()?
         .first()
-        .is_some_and(|m| matches!(m.role, rice::Role::System));
+        .is_some_and(|m| matches!(m.role, ratom::Role::System));
 
     let mut agent = Agent::ask(question).tool(Bash::new());
     // 历史里已有 system 就不再设，避免重复。

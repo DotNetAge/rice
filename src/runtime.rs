@@ -346,7 +346,7 @@ impl Registry {
             let state = entry.lock_state();
             if state.status.is_terminal() {
                 return Err(Error::State(format!(
-                    "rice: runtime {id_str:?} 生命周期已结束（{}），不能重复登记",
+                    "ratom: runtime {id_str:?} 生命周期已结束（{}），不能重复登记",
                     state.status.as_str()
                 )));
             }
@@ -431,13 +431,13 @@ impl Registry {
                 }
                 Status::Running => {
                     return Err(Error::State(format!(
-                        "rice: runtime {:?} 已在运行中，不支持并发运行",
+                        "ratom: runtime {:?} 已在运行中，不支持并发运行",
                         id.as_str()
                     )));
                 }
                 other => {
                     return Err(Error::State(format!(
-                        "rice: runtime {:?} 生命周期已结束（{}），不能复用，宿主应生成新 ID",
+                        "ratom: runtime {:?} 生命周期已结束（{}），不能复用，宿主应生成新 ID",
                         id.as_str(),
                         other.as_str()
                     )));

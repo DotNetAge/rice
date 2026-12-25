@@ -1,11 +1,11 @@
-//! rice：最小化、可嵌入的 Agent Harness 库。
+//! ratom：最小化、可嵌入的 Agent Harness 库。
 //!
 //! 最小用法：
 //!
 //! ```no_run
-//! use rice::{Agent, Bash, Outcome};
+//! use ratom::{Agent, Bash, Outcome};
 //!
-//! # async fn demo() -> Result<(), rice::Error> {
+//! # async fn demo() -> Result<(), ratom::Error> {
 //! let out = Agent::ask("当前目录下有哪些文件？")
 //!     .tool(Bash::new())
 //!     .run()

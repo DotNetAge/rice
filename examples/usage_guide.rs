@@ -1,8 +1,8 @@
-//! 《Rice 使用指南》配套示例：系统提示、历史、工具、事件、控制平面。
+//! 《Ratom 使用指南》配套示例：系统提示、历史、工具、事件、控制平面。
 //!
 //! 用法：`cargo run --example usage_guide -- "请用 bash 查看当前目录，然后简要总结"`
 
-use rice::{Agent, Bash, Event, Message, Outcome, Registry};
+use ratom::{Agent, Bash, Event, Message, Outcome, Registry};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

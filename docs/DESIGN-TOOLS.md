@@ -1,6 +1,6 @@
-# rice 工具集设计（DESIGN-TOOLS）
+# ratom 工具集设计（DESIGN-TOOLS）
 
-本文件描述 rice 的**参考工具集**规格。它不是内核契约的一部分：内核只认 `Tool` / `ToolExecutor` 两个 trait（见 `DESIGN.md` 3.7、4），本文件描述的是「在这两个 trait 之上，一套生产可用的工具集应该长什么样、为什么这么切、Rust 里怎么落地」。
+本文件描述 ratom 的**参考工具集**规格。它不是内核契约的一部分：内核只认 `Tool` / `ToolExecutor` 两个 trait（见 `DESIGN.md` 3.7、4），本文件描述的是「在这两个 trait 之上，一套生产可用的工具集应该长什么样、为什么这么切、Rust 里怎么落地」。
 
 - 面向使用者的用法见 `TOOL_GUIDE.md`；本文件面向实现者与评审者。
 - 与内核冲突时以 `DESIGN.md` 为准；本文件除三处已拍板的内核扩展（§2.7 读图通道、§10.3 结果兜底、§10.4 只读并发调度）外，不引入新的内核概念、事件或全局状态。这三处与 `DESIGN.md` / `AGENTS.md` 的既有红线直接冲突，已随阶段 A 落地同步修订（§十二）。阶段 A（内核边界、地基、文件类、`bash` 补齐）、阶段 B（任务类、提问类）与阶段 C（技能类）均已落地。
@@ -160,7 +160,7 @@ direction TB
 - **Rust 结构体一律 PascalCase**，新工具加 `Tool` 后缀（`LsTool` `ReadTool` `GrepTool` `GlobTool` `WriteTool` `EditTool` `SkillTool` `TaskWriteTool` `TaskListTool` `AskUserTool`），避免与 `std::io::Read` 等常见类型撞名。
 - 既有结构体 `Bash`（`src/tools/bash.rs`）不改名；其工具名字符串本就是 `bash`，天然符合规则。
 
-**明确不做**（goharness 有、rice 不纳入；宿主需要时按 `TOOL_GUIDE.md` 自行实现 `Tool`；表中名称为 goharness 原名）：
+**明确不做**（goharness 有、ratom 不纳入；宿主需要时按 `TOOL_GUIDE.md` 自行实现 `Tool`；表中名称为 goharness 原名）：
 
 | 工具 | 不做的理由 |
 |---|---|
@@ -215,18 +215,18 @@ struct ReadArgs {
 
 ### 2.2 元信息：不加 ToolMeta，description 承担两层文本，且有预算
 
-goharness `ToolInfo` 的 `Tags`、`SecurityLevel`、`IsIdempotent`、`IsReadOnly`、`TimeoutSec`、`MaxResultSizeChars` 在 rice 里**不加**对应结构：
+goharness `ToolInfo` 的 `Tags`、`SecurityLevel`、`IsIdempotent`、`IsReadOnly`、`TimeoutSec`、`MaxResultSizeChars` 在 ratom 里**不加**对应结构：
 
-| 字段 | goharness 的消费者 | rice 的对应机制 |
+| 字段 | goharness 的消费者 | ratom 的对应机制 |
 |---|---|---|
 | `SecurityLevel` | 沙箱策略、注册表过滤、审计 | 无沙箱/审计层；安全语义由工具自己用 `ToolResult::needs_input`（可覆盖授权）与硬拒绝表达（§2.5） |
 | `Tags` | `FindAvailable` 的 keyword/terms 过滤（工具组是独立的 `toolGroupMaps`） | 注册即分组（§1.2），不做动态过滤 |
-| `IsIdempotent` | 重试器 | rice 不做重试（红线） |
+| `IsIdempotent` | 重试器 | ratom 不做重试（红线） |
 | `IsReadOnly` | 权限引擎、审计 | 无审计层；只读工具不问人即可 |
 | `TimeoutSec` | 执行器统一施加 deadline（默认 5 分钟） | 工具自己管（`grep`/`glob` 30s、`bash` 默认 120s、上限 300s）；内核兜底见 §10.3 |
 | `MaxResultSizeChars` | 执行器默认 25000 字符截断（`-1` 关闭） | 工具自己裁剪（§10.2）；内核硬上限见 §10.3 |
 
-**但 `ToolInfo.Prompt` 对应的一层不能丢**：goharness 每个工具有 `Description`（一行）+ `Prompt`（使用纪律），adapter 把两者合并成发给 LLM 的 description。rice 的 `Tool` 没有独立 `prompt()`，约定由 `description()` 承担两层文本：
+**但 `ToolInfo.Prompt` 对应的一层不能丢**：goharness 每个工具有 `Description`（一行）+ `Prompt`（使用纪律），adapter 把两者合并成发给 LLM 的 description。ratom 的 `Tool` 没有独立 `prompt()`，约定由 `description()` 承担两层文本：
 
 - 首行一句话：这是什么（供模型在工具列表里做选择）。
 - 空行后：使用纪律（何时用、何时不用、怎么用）。例：`bash`「文件搜索、内容检索、文件读取与编辑请用 glob/grep/read/edit/write，bash 只承担构建、测试、进程管理」；`edit`「同一文件的连续编辑无需重复 read；多处替换用 replace_all 或 limit」；`write`「覆盖已有文件前必须先用 read 读取」。
@@ -285,13 +285,13 @@ impl ToolResult {
 
 ### 2.4 状态注入契约，不是全局表
 
-goharness 的读前写状态是包级 `sync.Map`。rice 明禁可变全局状态，改为宿主注入的 `FileState`（§四）；**取不到就不做读前写校验**，不降级为全局表。会话隔离靠「注入实例即作用域」：宿主想按会话分片就注入按会话构造的实例，想共享就注入同一个实例，工具不猜会话（§4.1）。
+goharness 的读前写状态是包级 `sync.Map`。ratom 明禁可变全局状态，改为宿主注入的 `FileState`（§四）；**取不到就不做读前写校验**，不降级为全局表。会话隔离靠「注入实例即作用域」：宿主想按会话分片就注入按会话构造的实例，想共享就注入同一个实例，工具不猜会话（§4.1）。
 
 ### 2.5 权限：把决定交出去，由宿主回答
 
 goharness 的权限是「执行前 `Grant()` 预检 → 未放行则存 `PendingPermission` → 用户 `PermissionAllow` 后由 runtime 用原参数**执行工具** → 把真实结果作为 tool 结果追加」，LLM 全程看不到授权中间态。
 
-rice 不持有任何 pending 状态：写类工具在副作用**之前**把决定权交出去，返回 `ToolResult::needs_input`，内核就此收尾本次运行。宿主回答后重起一次运行，模型按回执重新调用工具，第二次 `decide` 命中 `Allow` 才真的执行（**重入式**，§十三 第 1 条）：
+ratom 不持有任何 pending 状态：写类工具在副作用**之前**把决定权交出去，返回 `ToolResult::needs_input`，内核就此收尾本次运行。宿主回答后重起一次运行，模型按回执重新调用工具，第二次 `decide` 命中 `Allow` 才真的执行（**重入式**，§十三 第 1 条）：
 
 ```
 1. 写类工具在副作用前调用 policy.decide(tool, args) → ApprovalDecision（§4.2）
@@ -324,7 +324,7 @@ rice 不持有任何 pending 状态：写类工具在副作用**之前**把决�
 - **为什么不是宿主批准后内核自动执行**：`RunCx` 只由内核构造（`pub(crate)`），宿主无法直接调用 `Tool::execute`；`Agent::resume` 只接续消息、不重放工具调用。重入式授权在授权闭环本身零内核改动下完成闭环，代价是模型多一轮调用（由 tool 回执明确指示，模型稳定执行）。零额外轮次需要内核提供 resume-execute 能力，**本版不做**，留待后续内核版本评估。
 - **未注入 `PermissionPolicy`**：越界写返回 Guided Err（配置缺失，§三），**不产生请求**——否则重入后永远无法放行，形成死循环。工作区内写不需要策略。
 - **硬拒绝不产生请求**（`.ssh/`、`.env` 类凭据、设备文件、二进制目标、`.git/`、`.agents/`、`.codex/`、`.aws/`，§5.5 全表）：直接 Guided Err，并说明「批准也无法继续」。理由：`request` 表达「用户可以覆盖的决定」，`Err` 表达「无论如何都不做」；混用会让用户以为批准就能写 `.ssh`。
-- **一次性 vs 会话级**由宿主策略实现：`decide` 可以消费批准（一次性）或保持（白名单），`bash` 可按 `prefix_rule` 登记前缀批准。rice 不规定存储形式。
+- **一次性 vs 会话级**由宿主策略实现：`decide` 可以消费批准（一次性）或保持（白名单），`bash` 可按 `prefix_rule` 登记前缀批准。ratom 不规定存储形式。
 
 ### 2.6 取消：每个长耗时工具自己查
 
@@ -342,7 +342,7 @@ rice 不持有任何 pending 状态：写类工具在副作用**之前**把决�
 4. 图片不进 `Event::ToolExecEnd`（事件只描述文本结果）；需要展示图片的宿主从 `Outcome.messages` / 快照读。
 5. 历史只追加：图片消息一经追加不修改、不剔除；`Agent::resume` 的快照天然带上它。
 
-**为什么用独立 user 消息而不是塞进 tool 消息**：OpenAI 兼容端点的 `role=tool` 消息 `content` 只接受文本，混入 `image_url` 会被 400；goharness 同样把工具图片作为独立 user 消息追加（`ImageHook` → `ToolResult.ImageBlocks`）。rice 的 `to_wire_message` 已支持 user 消息里的 `Part::Image`（转 `image_url` data URL），**适配器零改动**。
+**为什么用独立 user 消息而不是塞进 tool 消息**：OpenAI 兼容端点的 `role=tool` 消息 `content` 只接受文本，混入 `image_url` 会被 400；goharness 同样把工具图片作为独立 user 消息追加（`ImageHook` → `ToolResult.ImageBlocks`）。ratom 的 `to_wire_message` 已支持 user 消息里的 `Part::Image`（转 `image_url` data URL），**适配器零改动**。
 
 **顺序已核对**：`normalize_tool_pairs` 会把 tool 结果拉回所属 assistant 之后、其余消息保持相对顺序；`assistant(tool_calls) → tool… → user(images)` 重排后顺序不变，不会拆散配对。`Message` 目前没有承载图片的 user 构造器（`agent.rs::build_messages` 是手工拼 `Message { role: User, content: parts, .. }`），内核需新增 `Message::images(Vec<Part>)`，`.image()` 与工具图片通道共用。
 
@@ -565,7 +565,7 @@ let agent = toolkit.install(Agent::ask("...")); // 注册工具 + 以 Arc<dyn Tr
 - **根的来源**：文件工具构造时必须传入根目录（`ReadTool::new(root)`、`WriteTool::new(root)` 等），`Toolkit::new(workdir)` 统一注入；`Bash` 的 `work_dir` 保持可选（缺省进程当前目录），`Toolkit` 安装时显式设为同一 workdir。
 - **设备文件黑名单**（零 I/O 字符串比对）：`/dev/zero` `/dev/random` `/dev/urandom` `/dev/null` `/dev/tty` `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/{0,1,2}` `/proc/self/fd/{0,1,2}`。
 - **二进制扩展名黑名单**：`.exe .dll .so .dylib .bin .dat .o .a .class .pyc .pyo .pyd .deb .rpm .dmg .iso .img .zip .gz .bz2 .xz .tar .7z .rar`。
-- **富文档（PDF/DOCX/XLSX/EPUB）不支持**：`read` 遇到这些扩展名返回 Guided Err，指明「本工具只读文本与图片；富文档请由宿主注册专用工具」。理由：rice 不引入文档解析依赖。**图片支持**（png/jpg/jpeg/gif/bmp/webp/svg），走 §2.7 的读图分支。
+- **富文档（PDF/DOCX/XLSX/EPUB）不支持**：`read` 遇到这些扩展名返回 Guided Err，指明「本工具只读文本与图片；富文档请由宿主注册专用工具」。理由：ratom 不引入文档解析依赖。**图片支持**（png/jpg/jpeg/gif/bmp/webp/svg），走 §2.7 的读图分支。
 - **路径参数四别名**：主名 `file_path`（snake_case），别名 `filePath` / `filepath` / `path` 互认（§2.1）；`ls`/`grep`/`glob` 的目录参数主名 `path`。
 - **可配置上限**：每个文件工具接受 `FileLimits`（`ReadTool::with_limits(...)` 等），默认值见 §10.2；不配置时用默认值。
 - **wasm**：文件类依赖 `std::fs`，整体 `#[cfg(not(target_arch = "wasm32"))]`；wasm 宿主用自建工具或纯内存工具（读图通道本身跨平台可用）。
@@ -663,7 +663,7 @@ let agent = toolkit.install(Agent::ask("...")); // 注册工具 + 以 Arc<dyn Tr
 | 非零退出 | `error::command_failed(code, output)` Guided Err：首行保留 `命令退出码 <code>`，其后完整输出（R8），再接原因与下一步 |
 | 环境注入 | 构造期 `Bash::with_env([("FOO", "bar")])` 追加/覆盖子进程环境变量（`ProcessEnv`）；默认沿用当前进程环境，不隐式清空 |
 | 取消 | 与内核取消协作：`cx.is_cancelled()` 命中即终止子进程并返回 `error::cancelled("bash")` |
-| **不是沙箱** | `working_dir` 只约束子进程的启动目录，命令内 `cd ..`、绝对路径访问仍可离开 `WorkDir`；进程级隔离是宿主责任，rice 不做沙箱，文档与 `description` 不得暗示有隔离 |
+| **不是沙箱** | `working_dir` 只约束子进程的启动目录，命令内 `cd ..`、绝对路径访问仍可离开 `WorkDir`；进程级隔离是宿主责任，ratom 不做沙箱，文档与 `description` 不得暗示有隔离 |
 | 同步义务 | `AGENTS.md` §3 的 bash 文案（错误文本从裸 `命令退出码 <code>` 改为保留该首行并追加原因/下一步；取消/超时/缺参文案同步）、`CLI.md` 的 bash 说明、`TOOL_GUIDE.md` 参数表与既有 bash 逐字测试一并更新 |
 
 ### 5.8 依赖与 feature
@@ -746,7 +746,7 @@ pub enum TaskStatus { Pending, InProgress, Completed }
 
 `description` 必须写明三条：①全量替换：每次传入完整清单，不要只传改动项；②建议同一时刻只保留一个 `in_progress`（不强制，多于一个只在回执提示）；③步骤没有 id，按数组顺序引用（对齐 Codex `update_plan` 的 `{step, status}` 形状）。
 
-**不采纳 Codex 的 `explanation` 字段**：Codex 把它送进 TUI 的 `PlanUpdate` 事件；rice 工具没有事件通道，该字段没有消费者，宿主 UI 如需说明可由 `active_form` 或任务正文承载。
+**不采纳 Codex 的 `explanation` 字段**：Codex 把它送进 TUI 的 `PlanUpdate` 事件；ratom 工具没有事件通道，该字段没有消费者，宿主 UI 如需说明可由 `active_form` 或任务正文承载。
 
 ### 7.3 为什么是全量替换，不是四工具 + 状态机
 
@@ -796,7 +796,7 @@ pub enum TaskStatus { Pending, InProgress, Completed }
 
 ### 9.2 问人的硬约束
 
-rice 的问人语义（`DESIGN.md` §5.3）：工具返回 `ToolResult::needs_input` 之后，**同轮剩余工具不执行，不发 `ToolExecEnd`，本次运行就此收尾**。因此：
+ratom 的问人语义（`DESIGN.md` §5.3）：工具返回 `ToolResult::needs_input` 之后，**同轮剩余工具不执行，不发 `ToolExecEnd`，本次运行就此收尾**。因此：
 
 - 一轮里出现多个问人型调用时，只有第一个生效，其余被丢弃且不产生 tool 结果 → 模型下一轮会看到缺失结果的工具调用；`normalize_tool_pairs` 会补 `工具调用未执行: 会话在结果返回前中断`，会话不会坏，但浪费一轮。
 - 从提交角度：问人那轮不提交（`DESIGN.md` §3.3），所以下次运行看不到半轮残留；`normalize_tool_pairs` 补的是**请求副本**里的缺口，不改已存消息。二者分工明确——存储保持忠实，请求保证合法。
@@ -905,7 +905,7 @@ pub trait ToolExecutor: Send + Sync {
 
 ## 十一、与 goharness 的差异
 
-| 项 | goharness | rice | 原因 |
+| 项 | goharness | ratom | 原因 |
 |---|---|---|---|
 | 工具元信息 | `ToolInfo` 多字段 | 无 `ToolMeta`；`description()` 承担 Description+Prompt 两层，且有字符预算 | 无消费者（§2.2） |
 | 权限 | `Grant()` 预检 + 魔法词 + 会话白名单 + `execpolicy` 前缀规则（allow/prompt/forbidden），批准后 runtime 执行工具 | `PermissionPolicy::decide` 三态（`Allow`/`Prompt`/`Forbid(reason)`）+ `ToolResult::needs_input` 重入式执行；`bash` 带 `justification`/`prefix_rule` 前缀批准（批准后模型多一轮重调） | 内核不做策略；`RunCx` 不可由宿主构造；零额外轮次本版不做（§2.5、§十三 1、13） |
@@ -961,11 +961,11 @@ pub trait ToolExecutor: Send + Sync {
 
 ### 同步义务
 
-按 `AGENTS.md` §7 的顺序：`src/` → 测试 → `DESIGN.md` → `TOOL_GUIDE.md` → `.agents/skills/rice-tool-dev/references/tool-guide.md` → `examples/`。每个新工具的 description 与回执文案都属模型可见契约，需要与 `AGENTS.md` §3 同级审阅。本版必须同步的既有文档点：
+按 `AGENTS.md` §7 的顺序：`src/` → 测试 → `DESIGN.md` → `TOOL_GUIDE.md` → `.agents/skills/ratom-tool-dev/references/tool-guide.md` → `examples/`。每个新工具的 description 与回执文案都属模型可见契约，需要与 `AGENTS.md` §3 同级审阅。本版必须同步的既有文档点：
 
 - `DESIGN.md`：2 设计原则（非目标里的「并发调度」「串行语义」→ 改为「单轮只读并发、写类串行」，对齐 §10.4）；3.7（`ToolResult` 三配料、`Tool` / `ToolExecutor` 的 `supports_parallel`、参考工具集指向本文件、`Bash` 参数与文案）；7.3（`regex` / `globset` / `image` 可选依赖与 `tools` feature）；11 已知边界（「单轮串行语义」「默认工具仅 Bash」两条）。
 - `AGENTS.md`：§2 红线（「并发调度」「参考工具集零内核感知/不改 Message」加已拍板的三个例外；feature 清单加入 `tools`）；§3 冻结契约（`Tool::execute` 签名与 `ToolResult` 字段、`Bash` 文案、`TOOL_RESULT_MAX_CHARS`）；§7 CI 门（feature 组合从 5 种扩为含 `tools` 的 6 种，wasm 追加 `--features tools` 检查）；§8 路由表（「15 个」与 PascalCase 旧名改 snake_case 11 个）。
-- `TOOL_GUIDE.md` 与 `rice-tool-dev` 参考：`Done(String)` → `Done(ToolResult)`、§八 Bash 参数表与错误文案、新增 `supports_parallel` 说明。
+- `TOOL_GUIDE.md` 与 `ratom-tool-dev` 参考：`Done(String)` → `Done(ToolResult)`、§八 Bash 参数表与错误文案、新增 `supports_parallel` 说明。
 - `CLI.md`：`bash` 的 `timeout` / `working_dir` 说明。
 - `Cargo.toml`：`include` 列表补 `DESIGN-SESSION.md`（当前未打包）。
 
@@ -973,9 +973,9 @@ pub trait ToolExecutor: Send + Sync {
 
 对照 Codex 后确认的能力缺口，**本版不做**，记录备查：
 
-1. **持久命令会话**：Codex `exec_command` + `write_stdin`（`yield_time_ms` 到期返回 `session_id` 而不杀进程、`tty`、按次 `max_output_tokens`、stdin 续写、进程清理与 TTL）。rice 的 `bash` 是一次性的，起 dev server / REPL 必被超时杀掉；需要进程管理器、输出环形缓冲与清理策略，改动在内核与 `bash`。
-2. **`apply_patch` 可选工具**：一次补丁多文件 Add/Update/Delete/Move，`@@` 上下文行消歧，先全量校验再写（Codex 用 freeform + Lark 语法）。补上当前「无删除/改名工具，只能走 bash」的缺口；rice 的 JSON 函数工具只能退化为 `patch: String` 参数，且不同模型家族对补丁格式熟练度差异大（GPT 系熟 `apply_patch`、Claude 系熟 `edit`），定位为宿主可选工具、不做默认。
-3. **模型主动提权**：Codex `request_permissions`（模型带 reason 申请文件/网络权限，按 turn 或 session 生效）。rice 只有工具撞墙后的「问人」请求；当前由 `bash` 的 `justification` / `prefix_rule` 近似覆盖，不单立工具。
+1. **持久命令会话**：Codex `exec_command` + `write_stdin`（`yield_time_ms` 到期返回 `session_id` 而不杀进程、`tty`、按次 `max_output_tokens`、stdin 续写、进程清理与 TTL）。ratom 的 `bash` 是一次性的，起 dev server / REPL 必被超时杀掉；需要进程管理器、输出环形缓冲与清理策略，改动在内核与 `bash`。
+2. **`apply_patch` 可选工具**：一次补丁多文件 Add/Update/Delete/Move，`@@` 上下文行消歧，先全量校验再写（Codex 用 freeform + Lark 语法）。补上当前「无删除/改名工具，只能走 bash」的缺口；ratom 的 JSON 函数工具只能退化为 `patch: String` 参数，且不同模型家族对补丁格式熟练度差异大（GPT 系熟 `apply_patch`、Claude 系熟 `edit`），定位为宿主可选工具、不做默认。
+3. **模型主动提权**：Codex `request_permissions`（模型带 reason 申请文件/网络权限，按 turn 或 session 生效）。ratom 只有工具撞墙后的「问人」请求；当前由 `bash` 的 `justification` / `prefix_rule` 近似覆盖，不单立工具。
 4. **`tool_search` / `defer_loading`**：工具很多（MCP、宿主自建）时按需加载 description。当前由 `Preset` + description 字符预算覆盖；接入 MCP 后再评估。
 5. **`shell_snapshot`**：缓存 shell 环境快照加速重复命令；纯性能项，等 `bash` 有实测瓶颈再看。
 

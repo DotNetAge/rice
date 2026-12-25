@@ -1,14 +1,14 @@
-//! 浏览器端最小示例：点击按钮，用 `rice` 流式请求 OpenAI 兼容端点并把增量写进页面。
+//! 浏览器端最小示例：点击按钮，用 `ratom` 流式请求 OpenAI 兼容端点并把增量写进页面。
 //!
 //! 构建：`cargo build --target wasm32-unknown-unknown --release --lib` 后
-//! `wasm-bindgen --target web --out-dir pkg --out-name rice_browser_demo target/wasm32-unknown-unknown/release/rice_browser_demo.wasm`
+//! `wasm-bindgen --target web --out-dir pkg --out-name ratom_browser_demo target/wasm32-unknown-unknown/release/ratom_browser_demo.wasm`
 //! （或等价的 `wasm-pack build --target web --out-dir pkg`）
-//! 然后在 `rice/examples/browser` 下起静态服务器打开 `index.html`
+//! 然后在 `ratom/examples/browser` 下起静态服务器打开 `index.html`
 //! （模型端点需允许跨域：Ollama 设置 `OLLAMA_ORIGINS='*'`）。
 
 use std::sync::Arc;
 
-use rice::{Agent, Event, Outcome};
+use ratom::{Agent, Event, Outcome};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;

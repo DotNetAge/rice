@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use futures::stream;
-use rice::{
-    Agent, ChatRequest, Chunk, Error as RiceError, Identity, Llm, LlmError, LlmStream, Message,
+use ratom::{
+    Agent, ChatRequest, Chunk, Error as RatomError, Identity, Llm, LlmError, LlmStream, Message,
     Role, RunCx, Session, SessionId,
 };
 
@@ -57,7 +57,7 @@ impl FileSession {
             id: SessionId::from_string("file-session"),
             workdir: std::env::current_dir()?,
             sponsor: Identity::Human("user".into()),
-            responder: Identity::Agent("rice".into()),
+            responder: Identity::Agent("ratom".into()),
             messages: load(path)?,
             path: path.to_path_buf(),
         })
@@ -81,24 +81,24 @@ impl Session for FileSession {
         &self.responder
     }
 
-    fn append(&mut self, msg: &Message) -> Result<(), RiceError> {
+    fn append(&mut self, msg: &Message) -> Result<(), RatomError> {
         let mut stored = msg.clone();
         stored.reasoning = None;
         let line = serde_json::to_string(&stored)
-            .map_err(|e| RiceError::State(format!("序列化消息失败: {e}")))?;
+            .map_err(|e| RatomError::State(format!("序列化消息失败: {e}")))?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
-            .map_err(|e| RiceError::State(format!("打开会话文件失败: {e}")))?;
-        writeln!(file, "{line}").map_err(|e| RiceError::State(format!("写入会话失败: {e}")))?;
+            .map_err(|e| RatomError::State(format!("打开会话文件失败: {e}")))?;
+        writeln!(file, "{line}").map_err(|e| RatomError::State(format!("写入会话失败: {e}")))?;
         file.flush()
-            .map_err(|e| RiceError::State(format!("刷新会话失败: {e}")))?;
+            .map_err(|e| RatomError::State(format!("刷新会话失败: {e}")))?;
         self.messages.push(stored);
         Ok(())
     }
 
-    fn get(&mut self) -> Result<Vec<Message>, RiceError> {
+    fn get(&mut self) -> Result<Vec<Message>, RatomError> {
         Ok(self.messages.clone())
     }
 }
@@ -139,7 +139,7 @@ async fn run_once(path: &Path, question: &str, reply: &'static str) -> Result<()
 
 #[tokio::test]
 async fn session_appends_only_new_messages_across_runs() -> Result<(), Box<dyn Error>> {
-    let path = std::env::temp_dir().join(format!("rice-session-{}.jsonl", std::process::id()));
+    let path = std::env::temp_dir().join(format!("ratom-session-{}.jsonl", std::process::id()));
     let _ = fs::remove_file(&path);
 
     // ── 第一次运行：system 不入会话，落盘的是首问 + 回答 ──

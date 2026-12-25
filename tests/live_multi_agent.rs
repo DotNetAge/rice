@@ -1,17 +1,17 @@
 //! 真实端点集成测试：多 Agent 登记表、问人后重起、取消。
 //!
-//! 仅在设置 `RICE_BASE_URL` 时执行，未设置直接跳过（不触网）。
+//! 仅在设置 `RATOM_BASE_URL` 时执行，未设置直接跳过（不触网）。
 //!
 //! 运行：
 //! ```bash
-//! RICE_BASE_URL=http://localhost:11434/v1 RICE_MODEL=minicpm-v4.6:latest \
+//! RATOM_BASE_URL=http://localhost:11434/v1 RATOM_MODEL=minicpm-v4.6:latest \
 //!   cargo test --features tools --test live_multi_agent -- --nocapture
 //! ```
 //!
 //! 需要 `control`（`Registry`）；`ask_user` 那一项还需要 `tools`。
 #![cfg(feature = "control")]
 
-use rice::{Agent, Cancel, Error, Identity, MemorySession, Registry};
+use ratom::{Agent, Cancel, Error, Identity, MemorySession, Registry};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
@@ -20,9 +20,9 @@ fn env_or(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-/// 未设置 `RICE_BASE_URL` 时返回 `None`：测试应直接跳过。
+/// 未设置 `RATOM_BASE_URL` 时返回 `None`：测试应直接跳过。
 fn endpoint() -> Option<String> {
-    std::env::var("RICE_BASE_URL")
+    std::env::var("RATOM_BASE_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
 }
@@ -34,7 +34,7 @@ async fn live_parallel_instances_share_registry() {
     let Some(base_url) = endpoint() else {
         return;
     };
-    let model = env_or("RICE_MODEL", "minicpm-v4.6:latest");
+    let model = env_or("RATOM_MODEL", "minicpm-v4.6:latest");
 
     let reg = Registry::new();
     let mut joins = Vec::new();
@@ -53,7 +53,7 @@ async fn live_parallel_instances_share_registry() {
         let model = model.clone();
         joins.push(tokio::spawn(async move {
             let out = Agent::ask(job)
-                .tool(rice::Bash::new())
+                .tool(ratom::Bash::new())
                 .base_url(base)
                 .model(model)
                 .thinking(false)
@@ -77,7 +77,7 @@ async fn live_parallel_instances_share_registry() {
     for join in joins {
         let (id, out, committed) = join.await.expect("任务不应 panic");
         let out = out.expect("真实端点请求应成功");
-        assert_eq!(out.stop(), rice::StopReason::Finished, "{id} 应正常结束");
+        assert_eq!(out.stop(), ratom::StopReason::Finished, "{id} 应正常结束");
         assert!(committed >= 2, "{id} 的会话应至少留下 user + assistant");
         assert!(reg.get(&id).is_none(), "{id} 已被宿主摘除，不应还能查到");
     }
@@ -92,28 +92,28 @@ async fn live_ask_user_then_resume() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use rice::{ExternalReply, Message, Outcome};
+    use ratom::{ExternalReply, Message, Outcome};
 
     let Some(base_url) = endpoint() else {
         return;
     };
-    let model = env_or("RICE_MODEL", "minicpm-v4.6:latest");
+    let model = env_or("RATOM_MODEL", "minicpm-v4.6:latest");
 
     let asked = Arc::new(AtomicUsize::new(0));
     let sink = asked.clone();
     let mut session = MemorySession::new(
         Identity::Human("test".into()),
-        Identity::Agent("rice".into()),
+        Identity::Agent("ratom".into()),
     )
     .expect("身份不同");
 
     let out = Agent::ask("请用 ask_user 工具问用户最喜欢哪种水果，拿到回答后用一句话下结论")
-        .tool(rice::tools::AskUserTool::new())
+        .tool(ratom::tools::AskUserTool::new())
         .base_url(&base_url)
         .model(&model)
         .thinking(false)
         .on_event(move |event| {
-            if matches!(event, rice::Event::NeedsInput(_)) {
+            if matches!(event, ratom::Event::NeedsInput(_)) {
                 sink.fetch_add(1, Ordering::Relaxed);
             }
         })
@@ -135,7 +135,7 @@ async fn live_ask_user_then_resume() {
     else {
         panic!("期望 Stopped + request，实际 {:?}", out.stop());
     };
-    assert_eq!(out.stop(), rice::StopReason::NeedsInput);
+    assert_eq!(out.stop(), ratom::StopReason::NeedsInput);
 
     // details 的形态：{"questions":[{id, header, question, options:[{label, description}]}]}
     let questions = req
@@ -163,7 +163,7 @@ async fn live_ask_user_then_resume() {
         .await
         .expect("补答复后应成功");
 
-    assert_eq!(out.stop(), rice::StopReason::Finished);
+    assert_eq!(out.stop(), ratom::StopReason::Finished);
     let answer = out.answer().unwrap_or_default();
     assert!(!answer.trim().is_empty(), "补答复后应有最终答案");
     assert!(

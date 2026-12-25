@@ -579,7 +579,7 @@ mod tests {
     fn with_description_and_env_builders() {
         let bash = Bash::new()
             .with_description(DESC_MINIMAL)
-            .with_env([("RICE_TEST_ENV", "v1")]);
+            .with_env([("RATOM_TEST_ENV", "v1")]);
         assert_eq!(bash.description(), DESC_MINIMAL);
         assert_eq!(bash.envs.len(), 1);
     }
@@ -587,9 +587,9 @@ mod tests {
     #[tokio::test]
     async fn env_is_injected_and_inherits_process_env() {
         let bash = Bash::new()
-            .with_env([("RICE_TEST_ENV", "v1")])
+            .with_env([("RATOM_TEST_ENV", "v1")])
             .timeout(Duration::from_secs(15));
-        let out = run(&bash, "echo \"$RICE_TEST_ENV\"").await.unwrap();
+        let out = run(&bash, "echo \"$RATOM_TEST_ENV\"").await.unwrap();
         assert!(out.contains("v1"), "应注入环境变量: {out:?}");
     }
 
@@ -632,7 +632,7 @@ mod tests {
 
     #[tokio::test]
     async fn per_call_working_dir_overrides_constructor() {
-        let base = std::env::temp_dir().join(format!("rice-bash-wd-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("ratom-bash-wd-{}", std::process::id()));
         let sub = base.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         let bash = Bash::new().work_dir(&base).timeout(Duration::from_secs(15));
@@ -838,7 +838,7 @@ mod tests {
     async fn timeout_kills_process_group() {
         let start = Instant::now();
         let pid_file =
-            std::env::temp_dir().join(format!("rice-bash-kill-group-{}.pid", std::process::id()));
+            std::env::temp_dir().join(format!("ratom-bash-kill-group-{}.pid", std::process::id()));
         let _ = std::fs::remove_file(&pid_file);
         let cmd = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
         let bash = Bash::new().timeout(Duration::from_millis(500));
@@ -893,7 +893,7 @@ mod tests {
         cancel.cancel();
         let cx = RunCx::new(cancel, Extensions::new(), RunId::from("rt-test"));
         let marker =
-            std::env::temp_dir().join(format!("rice-bash-precancel-{}", std::process::id()));
+            std::env::temp_dir().join(format!("ratom-bash-precancel-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
         let command = format!("touch {}", marker.display());
         let err = Bash::new()

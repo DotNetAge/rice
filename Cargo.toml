@@ -1,13 +1,13 @@
 [package]
-name = "rice"
+name = "ratom"
 version = "0.1.0"
 edition = "2024"
 # 实测下限：reqwest → url → icu_* 传递依赖要求 1.88（1.85 会在解析期直接拒绝）。
 rust-version = "1.88"
 description = "最小化、可嵌入的 Agent Harness 库"
 license = "MIT"
-repository = "https://github.com/DotNetAge/rice"
-documentation = "https://github.com/DotNetAge/rice#readme"
+repository = "https://github.com/DotNetAge/ratom"
+documentation = "https://docs.rs/ratom"
 readme = "README.md"
 keywords = ["agent", "llm", "harness", "react", "openai"]
 categories = ["api-bindings", "asynchronous"]
@@ -30,12 +30,12 @@ include = [
 ]
 
 [lib]
-name = "rice"
+name = "ratom"
 path = "src/lib.rs"
 
 [[bin]]
-name = "rice"
-path = "src/bin/rice.rs"
+name = "ratom"
+path = "src/bin/ratom.rs"
 required-features = ["openai"]
 
 [[example]]

@@ -1,18 +1,18 @@
 ---
-name: rice-hook-dev
+name: ratom-hook-dev
 description: >
-  为 rice 编写循环钩子：实现 LoopHook、BeforeLLM / AfterLLM 注入与审计、
+  为 ratom 编写循环钩子：实现 LoopHook、BeforeLLM / AfterLLM 注入与审计、
   选择 HookResult（Continue / Append / Abort / Fail）、理解 priority 升序与 abort LIFO 收尾、
-  AbortReason 三类原因。当要新增或修改 rice 钩子、做提醒注入、审计统计、策略中止、
+  AbortReason 三类原因。当要新增或修改 ratom 钩子、做提醒注入、审计统计、策略中止、
   预算保护或清理收尾，以及排查钩子未生效、顺序错误、中止语义时使用；触发词：
-  LoopHook、BeforeLLM、AfterLLM、HookResult、AbortReason、钩子、LIFO、rice hook。
+  LoopHook、BeforeLLM、AfterLLM、HookResult、AbortReason、钩子、LIFO、ratom hook。
 metadata:
-  name_zh: Rice 钩子开发
+  name_zh: Ratom 钩子开发
   version: "1.0.0"
   author: Ray
 ---
 
-# Rice 钩子开发指南
+# Ratom 钩子开发指南
 
 `LoopHook` 在每轮模型调用前后插入异步逻辑，可追加消息、中止循环或报错，并在错误/中止/轮数耗尽时按 LIFO 收尾。完整说明与实测输出见 [references/hook-guide.md](references/hook-guide.md)。
 
@@ -23,7 +23,7 @@ metadata:
 - 按策略主动中止循环，或以错误终止循环
 - 在异常收尾时按 LIFO 顺序清理资源
 
-工具实现用 `rice-tool-dev` 技能；库整体使用、事件与「停下来问人」用 `rice-usage` 技能。
+工具实现用 `ratom-tool-dev` 技能；库整体使用、事件与「停下来问人」用 `ratom-usage` 技能。
 
 ## 核心决策路由
 
@@ -107,7 +107,7 @@ pub trait LoopHook: Send + Sync {
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
-use rice::{
+use ratom::{
     AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook, Message, RunCx,
 };
 

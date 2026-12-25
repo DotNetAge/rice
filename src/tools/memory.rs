@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn check_stale_reports_not_read_fresh_stale() {
         let state = MemoryFileState::new();
-        let path = Path::new("/tmp/rice-a.txt");
+        let path = Path::new("/tmp/ratom-a.txt");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         assert_eq!(state.check_stale(path, t0, 1), StaleCheck::NotRead);
 
@@ -136,18 +136,18 @@ mod tests {
         let state = MemoryFileState::new();
         for i in 0..STALE_STATE_MAX {
             state.record_stale(
-                Path::new(&format!("/tmp/rice-{i}.txt")),
+                Path::new(&format!("/tmp/ratom-{i}.txt")),
                 SystemTime::UNIX_EPOCH,
                 i as u64,
             );
         }
         assert_eq!(
-            state.check_stale(Path::new("/tmp/rice-0.txt"), SystemTime::UNIX_EPOCH, 0),
+            state.check_stale(Path::new("/tmp/ratom-0.txt"), SystemTime::UNIX_EPOCH, 0),
             StaleCheck::Fresh
         );
-        state.record_stale(Path::new("/tmp/rice-new.txt"), SystemTime::UNIX_EPOCH, 999);
+        state.record_stale(Path::new("/tmp/ratom-new.txt"), SystemTime::UNIX_EPOCH, 999);
         assert_eq!(
-            state.check_stale(Path::new("/tmp/rice-0.txt"), SystemTime::UNIX_EPOCH, 0),
+            state.check_stale(Path::new("/tmp/ratom-0.txt"), SystemTime::UNIX_EPOCH, 0),
             StaleCheck::NotRead,
             "超限应整表清空"
         );

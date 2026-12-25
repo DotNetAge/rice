@@ -307,7 +307,7 @@ mod tests {
     use super::*;
 
     fn temp_workdir(tag: &str) -> (WorkDir, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("rice-path-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ratom-path-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let wd = WorkDir::new(&dir);
@@ -372,7 +372,7 @@ mod tests {
     fn symlink_escape_is_rejected() {
         use std::os::unix::fs::symlink;
         let (wd, root) = temp_workdir("link");
-        let outside = std::env::temp_dir().join(format!("rice-outside-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("ratom-outside-{}", std::process::id()));
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), "x").unwrap();
         symlink(&outside, root.join("link")).unwrap();

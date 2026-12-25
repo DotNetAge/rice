@@ -1,8 +1,8 @@
-# rice 会话模块设计（DESIGN-SESSION）
+# ratom 会话模块设计（DESIGN-SESSION）
 
 > **落地状态与边界**：本文是**宿主侧文件会话的实现参考规范**，不是内核契约。内核只提供 `Session` 协议与 `MemorySession`（始终编译，含 wasm），不内置落盘实现；`FileSession` / `FileSessionStore` 等文件实现由宿主按同一接口自行实现，可参考本文的目录布局、JSONL 格式与崩溃恢复策略。事实来源：`src/` > `DESIGN.md` > 本文；已落地状态见 `TODO.md`。
 
-本文只管一件事：**宿主需要落盘时，消息怎么可靠地存下去、怎么原样取回来。** 上下文策略（窗口、摘要、裁剪、检索）不在本文范围，也不在 `rice` 范围；大对象路径引用（§8.3）不属于内核契约，内核 `Part::Image.data` 保持 base64 内嵌，宿主可在应用层另增 `ImageHook` 对工具结果重塑后再推入上下文。
+本文只管一件事：**宿主需要落盘时，消息怎么可靠地存下去、怎么原样取回来。** 上下文策略（窗口、摘要、裁剪、检索）不在本文范围，也不在 `ratom` 范围；大对象路径引用（§8.3）不属于内核契约，内核 `Part::Image.data` 保持 base64 内嵌，宿主可在应用层另增 `ImageHook` 对工具结果重塑后再推入上下文。
 
 **与既有文档的边界**：`DESIGN.md` 定义内核 ReAct 语义与 `Session` 协议；`DESIGN-TOOLS.md` 定义工具规格与注入契约；`AGENTS.md` §2/§3 的会话与文案红线以 `DESIGN.md` 和 `src/` 为准。本文 §1.2、§二、§7.3、§8.3、§九中关于「内核内置文件实现」的表述均按本段边界理解，不作为内核实现要求。
 
@@ -51,7 +51,7 @@ direction TB
         }
     }
 
-    namespace rice_existing {
+    namespace ratom_existing {
         class Message
         class Path {
             <<datatype>>
@@ -473,7 +473,7 @@ fsync 的开关粒度是**单个会话句柄**，不是全局配置——同一�
 
 内核的 `Part::Image.data` 始终内嵌 base64，不做路径引用、不引入 `blobs/` 目录。宿主若要把大对象外置，应在应用层另增 `ImageHook` 对工具结果重塑后再推入上下文，内核保持最直接简单的形态。
 
-以下是宿主自行实现外置存储时的参考布局，不作为 `rice` 的契约：图片、文件、视频这类大对象不写进会话文件，原文件落在该会话自己的 `blobs/` 目录下，`messages` 里只写路径引用。
+以下是宿主自行实现外置存储时的参考布局，不作为 `ratom` 的契约：图片、文件、视频这类大对象不写进会话文件，原文件落在该会话自己的 `blobs/` 目录下，`messages` 里只写路径引用。
 
 ```
 .agents/sessions/01JD3K7M-9F2A4C1E.jsonl

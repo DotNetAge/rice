@@ -24,7 +24,7 @@ updated: 2026-12-24
 
 # 工具开发指南
 
-说明如何为 `rice` 编写自定义工具：`Tool` 协议、返回值的三种配料、参数校验、上下文读取、取消、授权请求、`Toolbox` 与自定义 `ToolExecutor`。配套可运行示例为 `examples/tool_guide.rs`。
+说明如何为 `ratom` 编写自定义工具：`Tool` 协议、返回值的三种配料、参数校验、上下文读取、取消、授权请求、`Toolbox` 与自定义 `ToolExecutor`。配套可运行示例为 `examples/tool_guide.rs`。
 
 > 本文与源码同步描述：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、`tools::error` 三段式回执与 `tools::args` 全层级参数归一化。`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write` / `task_list` / `ask_user`；`skill`（内核 `src/skill.rs`）在 native 下默认按 `.agents/skills` → `~/.agents/skills` 发现，宿主注入 `SkillRegistry` 即覆盖；`mcp` 只解析 `.agents/mcp.json` → `~/.agents/mcp.json` 清单，客户端运行时归生态包。派发与多 Agent 编排不在本库（`DESIGN.md` §九）。
 
@@ -47,7 +47,7 @@ updated: 2026-12-24
 
 ```rust
 use async_trait::async_trait;
-use rice::{BoxError, RunCx, Tool, ToolResult};
+use ratom::{BoxError, RunCx, Tool, ToolResult};
 use serde_json::{Value, json};
 
 struct WordCount;
@@ -123,7 +123,7 @@ let out = Agent::ask("统计 hello rust world 的字符数和词数")
 工具需要外部输入（人工授权、补充信息）时，把请求装进结果返回，**不要阻塞等待**：
 
 ```rust
-use rice::ExternalInputRequest;
+use ratom::ExternalInputRequest;
 
 async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
     Ok(ToolResult::needs_input(ExternalInputRequest::new(
@@ -304,7 +304,7 @@ let out = Agent::ask("...")
 
 - 每次 `.tool()` 把工具装箱存入 `Agent`；`run()` 时依次注册进内置 `Toolbox`。
 - `Toolbox` 按名称索引，重名时后注册的覆盖先注册的；`specs()` 按名称排序后发给模型。
-- 未注册工具名返回错误 `rice: 未注册工具 "<name>"`，内核按普通工具错误回传模型。
+- 未注册工具名返回错误 `ratom: 未注册工具 "<name>"`，内核按普通工具错误回传模型。
 
 直接使用 `Toolbox`：
 
@@ -325,7 +325,7 @@ if let Some(tool) = toolbox.get("word_count") {
 
 ```rust
 use async_trait::async_trait;
-use rice::{BoxError, RunCx, ToolExecutor, ToolResult, ToolSpec, Toolbox};
+use ratom::{BoxError, RunCx, ToolExecutor, ToolResult, ToolSpec, Toolbox};
 
 struct LoggingExecutor {
     inner: Toolbox,
@@ -365,14 +365,14 @@ let out = Agent::ask("...")
 - 注入 `.executor(...)` 后，内置 `Toolbox` 不再创建，`.tool()` 注册的工具会被忽略（不会报错，也不会发给模型）。
 - `tools()` 返回的 `Vec<ToolSpec>` 就是发给模型的工具定义；默认实现返回空，模型将看不到任何工具。自定义执行器必须自行返回完整定义。
 - `supports_parallel(name)` 默认返回 `false`（串行）；只有连续声明 `true` 的调用才会并发，结果仍按调用顺序回填。
-- `execute()` 必须自己按名称分发；未注册名称建议返回与内置一致的 `rice: 未注册工具 "<name>"`。
+- `execute()` 必须自己按名称分发；未注册名称建议返回与内置一致的 `ratom: 未注册工具 "<name>"`。
 - `ToolExecutor` 要求 `Send + Sync + 'static`，执行器随 `Agent` 移动，不能借用局部数据。
 
 ## 八、内置 `Bash` 工具
 
 ```rust
 use std::time::Duration;
-use rice::Bash;
+use ratom::Bash;
 
 let bash = Bash::new()
     .work_dir("/path/to/project")
@@ -405,9 +405,9 @@ let bash = Bash::new()
 
 ```rust
 use std::sync::Arc;
-use rice::tools::{MemoryFileState, Preset, Toolkit};
-use rice::tools::state::{FileState, TaskStore};
-use rice::tools::memory::MemoryTaskStore;
+use ratom::tools::{MemoryFileState, Preset, Toolkit};
+use ratom::tools::state::{FileState, TaskStore};
+use ratom::tools::memory::MemoryTaskStore;
 
 let agent = Toolkit::new(workdir)
     .file_state(Arc::new(MemoryFileState::new()) as Arc<dyn FileState>)
@@ -425,8 +425,8 @@ let agent = Toolkit::new(workdir)
 - **文件类**：`ls` `read`（支持读图，需 `with_image_reading(true)`）`grep` `glob` 只读，声明 `supports_parallel() = true`；`write` `edit` 写前校验（注入 `FileState` 时）、受保护路径硬拒绝、工作目录外写走 `PermissionPolicy` 三态。上限集中在 `FileLimits`（各字符预算 20000，低于内核 `TOOL_RESULT_MAX_CHARS = 25000`）。
 - **任务类**（`task_write` / `task_list`）：全量替换清单（无 id、无状态机），回执只给摘要；`TaskStore` 未注入时返回 `missing_context` 引导错误。`Toolkit::task_tools(agent)` 可单独追加这两个工具。
 - **提问类**（`ask_user`）：只负责发出请求，不做 UI；一次 1–3 题、每题 2–3 个互斥选项、`header` ≤12 字符，`details.questions` 为归一化后的问题列表。约束：同轮只会有第一个请求生效，其余被丢弃（`DESIGN-TOOLS.md` §9.2）。
-- **技能与 MCP 清单**：native 下 `FsSkillRegistry::new(workdir)` 按 `.agents/skills` → `~/.agents/skills` 动态发现 `SKILL.md`（兼容 `skill.md`，项目覆盖用户），`with_roots` 可扩展目录；`SkillDoc.location` 在回执中给出资源基准，但读取权限仍由宿主 `FileState` 决定。`rice::mcp::discover(workdir)` 按 `.agents/mcp.json` → `~/.agents/mcp.json` 读 `mcpServers`，`McpToolProvider` 供生态包产出 `ToolExecutor`；内核不启动 MCP 服务。
-- **模板库**：所有工具（含 `Bash`、文件/任务/提问类及内核 `skill`）的错误统一经 `rice::tools::error` 构造（`guide` 三段式、`missing_param`、`invalid_value`、`unknown_param`、`missing_context`、`cancelled`、`command_failed` 等）；参数名解析统一经 `rice::tools::args` 全层级归一化，兼容六种命名法，自定义工具可直接复用。
+- **技能与 MCP 清单**：native 下 `FsSkillRegistry::new(workdir)` 按 `.agents/skills` → `~/.agents/skills` 动态发现 `SKILL.md`（兼容 `skill.md`，项目覆盖用户），`with_roots` 可扩展目录；`SkillDoc.location` 在回执中给出资源基准，但读取权限仍由宿主 `FileState` 决定。`ratom::mcp::discover(workdir)` 按 `.agents/mcp.json` → `~/.agents/mcp.json` 读 `mcpServers`，`McpToolProvider` 供生态包产出 `ToolExecutor`；内核不启动 MCP 服务。
+- **模板库**：所有工具（含 `Bash`、文件/任务/提问类及内核 `skill`）的错误统一经 `ratom::tools::error` 构造（`guide` 三段式、`missing_param`、`invalid_value`、`unknown_param`、`missing_context`、`cancelled`、`command_failed` 等）；参数名解析统一经 `ratom::tools::args` 全层级归一化，兼容六种命名法，自定义工具可直接复用。
 
 ## 十、编写建议
 

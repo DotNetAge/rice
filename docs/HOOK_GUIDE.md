@@ -161,7 +161,7 @@ pub trait LoopHook: Send + Sync {
 
 ```rust
 use async_trait::async_trait;
-use rice::{
+use ratom::{
     AbortReason, AfterLlm, Agent, BeforeLlm, HookResult, LoopHook, Message, RunCx,
 };
 

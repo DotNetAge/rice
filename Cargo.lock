@@ -856,6 +856,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratom"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "getrandom 0.3.4",
+ "globset",
+ "image",
+ "js-sys",
+ "libc",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -923,28 +945,6 @@ dependencies = [
  "wasm-streams",
  "web-sys",
  "webpki-roots",
-]
-
-[[package]]
-name = "rice"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "getrandom 0.3.4",
- "globset",
- "image",
- "js-sys",
- "libc",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
 ]
 
 [[package]]

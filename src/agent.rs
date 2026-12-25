@@ -1339,8 +1339,8 @@ fn default_llm(
     thinking: bool,
     echo_reasoning: bool,
 ) -> Result<Box<dyn Llm>, Error> {
-    let base = base_url.unwrap_or_else(|| env_or("RICE_BASE_URL", DEFAULT_BASE_URL));
-    let key = api_key.unwrap_or_else(|| env_or("RICE_API_KEY", DEFAULT_API_KEY));
+    let base = base_url.unwrap_or_else(|| env_or("RATOM_BASE_URL", DEFAULT_BASE_URL));
+    let key = api_key.unwrap_or_else(|| env_or("RATOM_API_KEY", DEFAULT_API_KEY));
     Ok(Box::new(
         OpenAi::new(model)
             .base_url(base)
@@ -1375,7 +1375,7 @@ fn env_or(key: &str, default: &str) -> String {
 }
 
 fn default_model() -> String {
-    env_or("RICE_MODEL", DEFAULT_MODEL)
+    env_or("RATOM_MODEL", DEFAULT_MODEL)
 }
 
 #[cfg(test)]
@@ -2092,7 +2092,7 @@ mod tests {
 
     #[tokio::test]
     async fn system_images_and_tool_specs() {
-        let img = std::env::temp_dir().join(format!("rice-test-{}.png", new_run_id()));
+        let img = std::env::temp_dir().join(format!("ratom-test-{}.png", new_run_id()));
         let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0];
         std::fs::write(&img, &png).unwrap();
 
@@ -2147,7 +2147,7 @@ mod tests {
     async fn missing_image_file_is_config_error() {
         let mock = MockLlm::new(vec![content_chunks("never")]);
         let err = Agent::ask("hi")
-            .image("/nonexistent/rice/not-here.png")
+            .image("/nonexistent/ratom/not-here.png")
             .llm(mock.clone())
             .run()
             .await
@@ -2208,7 +2208,8 @@ mod tests {
 
     #[tokio::test]
     async fn resume_with_image_appends_user_message_instead_of_patching_assistant() {
-        let path = std::env::temp_dir().join(format!("rice-resume-img-{}.png", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("ratom-resume-img-{}.png", std::process::id()));
         std::fs::write(&path, b"\x89PNG\r\n").unwrap();
         let mock = MockLlm::new(vec![content_chunks("ok")]);
         let history = vec![
@@ -2415,7 +2416,10 @@ mod tests {
             .find(|m| m.role == Role::Tool)
             .expect("应存在 role=tool 的消息");
         assert!(tool_msg.text().contains("未注册工具"));
-        assert_eq!(tool_msg.text(), r#"工具执行失败: rice: 未注册工具 "ghost""#);
+        assert_eq!(
+            tool_msg.text(),
+            r#"工具执行失败: ratom: 未注册工具 "ghost""#
+        );
         assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_1"));
 
         let events = events.lock().unwrap();
@@ -2432,7 +2436,7 @@ mod tests {
             } => {
                 assert!(!*success);
                 assert!(result.is_empty());
-                assert_eq!(error.as_deref(), Some(r#"rice: 未注册工具 "ghost""#));
+                assert_eq!(error.as_deref(), Some(r#"ratom: 未注册工具 "ghost""#));
             }
             other => panic!("意外事件: {other:?}"),
         }
@@ -2996,7 +3000,7 @@ mod tests {
         let (echo, _) = EchoTool::new();
         let mock = MockLlm::new(vec![tool_chunks("c1", "echo", r#"{"text":"hi"}"#)]);
         let err = Agent::ask("问题")
-            .system("你是 rice")
+            .system("你是 ratom")
             .tool(echo)
             .llm(mock)
             .max_iterations(1)

@@ -24,7 +24,7 @@ updated: 2026-12-24
 - 十七、范围边界 [L391-L396]
 - 十八、配套示例 [L398-L423]
 
-# Rice 使用指南
+# Ratom 使用指南
 
 面向库使用者的完整说明：如何引入、配置、发起运行、读事件、处理终局、问人、取消、登记运行实例。所有 API 以当前 `src/` 为准，可运行示例在 `../examples/usage_guide.rs`。
 
@@ -34,7 +34,7 @@ updated: 2026-12-24
 
 ```toml
 [dependencies]
-rice = { git = "https://github.com/DotNetAge/rice" }   # 本地开发可改用 path
+ratom = "0.1.0"   # 本地开发可改用 path
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # 宿主自己的异步入口
 serde_json = "1"     # 自定义工具时解析参数
 ```
@@ -48,7 +48,7 @@ serde_json = "1"     # 自定义工具时解析参数
 只要纯循环内核：
 
 ```toml
-rice = { git = "https://github.com/DotNetAge/rice", default-features = false }
+ratom = { version = "0.1.0", default-features = false }
 ```
 
 ## 二、入口
@@ -127,7 +127,7 @@ pub enum Outcome {
 ## 六、消息与上下文构造
 
 ```rust
-use rice::Message;
+use ratom::Message;
 
 Message::system("你是...");
 Message::user("问题");
@@ -146,9 +146,9 @@ Message::images(vec![/* Part::Image */]); // 图片通道：本轮工具产出�
 
 | 项 | 默认 | 覆盖方式 |
 |---|---|---|
-| 端点 | `http://localhost:11434/v1`（本机 Ollama） | `.base_url(...)` 或 `RICE_BASE_URL` |
-| 模型 | `minicpm-v4.6:latest` | `.model(...)` 或 `RICE_MODEL` |
-| 密钥 | `ollama` | `.api_key(...)` 或 `RICE_API_KEY` |
+| 端点 | `http://localhost:11434/v1`（本机 Ollama） | `.base_url(...)` 或 `RATOM_BASE_URL` |
+| 模型 | `minicpm-v4.6:latest` | `.model(...)` 或 `RATOM_MODEL` |
+| 密钥 | `ollama` | `.api_key(...)` 或 `RATOM_API_KEY` |
 | 温度 | `0.7` | `.temperature(...)` |
 | 单次请求超时 | `600s` | `.timeout(...)` |
 | 最大思考轮数 | `30` | `.max_iterations(...)` |
@@ -161,7 +161,7 @@ Message::images(vec![/* Part::Image */]); // 图片通道：本轮工具产出�
 
 ```rust
 use std::time::Duration;
-use rice::{Agent, OpenAi};
+use ratom::{Agent, OpenAi};
 
 let llm = OpenAi::new("qwen3.5:2b")
     .base_url("http://localhost:11434/v1")
@@ -172,12 +172,12 @@ let llm = OpenAi::new("qwen3.5:2b")
 let out = Agent::ask("你好").llm(llm).run().await?;
 ```
 
-`OpenAi::from_env()` 从三个 `RICE_*` 环境变量取默认值；服务端未返回 `usage` 时事件里的 `usage` 为 `None`。
+`OpenAi::from_env()` 从三个 `RATOM_*` 环境变量取默认值；服务端未返回 `usage` 时事件里的 `usage` 为 `None`。
 
 接非 OpenAI 兼容端点时实现 `Llm`，该 trait 只有一个方法：
 
 ```rust
-use rice::{ChatRequest, Llm, LlmError, LlmStream};
+use ratom::{ChatRequest, Llm, LlmError, LlmStream};
 
 struct MyLlm;
 
@@ -193,7 +193,7 @@ impl Llm for MyLlm {
 ## 八、工具接入
 
 ```rust
-use rice::{BoxError, RunCx, Tool, ToolResult};
+use ratom::{BoxError, RunCx, Tool, ToolResult};
 
 struct Weather;
 
@@ -224,7 +224,7 @@ let out = Agent::ask("广州天气").tool(Weather).run().await?;
 - 参考工具集一套装配：
 
 ```rust
-use rice::tools::{Preset, Toolkit};
+use ratom::tools::{Preset, Toolkit};
 
 let agent = Toolkit::new(".")
     .preset(Preset::Standard)      // bash + 六个文件工具
@@ -267,10 +267,10 @@ let agent = Toolkit::new(".")
 ## 十、会话
 
 ```rust
-use rice::{Agent, Identity, MemorySession};
+use ratom::{Agent, Identity, MemorySession};
 
 let mut session =
-    MemorySession::new(Identity::Human("ray".into()), Identity::Agent("rice".into()))?
+    MemorySession::new(Identity::Human("ray".into()), Identity::Agent("ratom".into()))?
         .with_workdir(".");
 
 let out = Agent::ask("先看看 Cargo.toml")
@@ -289,7 +289,7 @@ let out = Agent::ask("先看看 Cargo.toml")
 工具需要人给一个输入（授权、选择）时返回 `ToolResult::needs_input(request)`，内核把这次运行正常收尾：
 
 ```rust
-use rice::{Agent, ExternalReply, Message, Outcome};
+use ratom::{Agent, ExternalReply, Message, Outcome};
 
 if let Outcome::Stopped { request: Some(req), messages, .. } = out {
     // req.details 自带 UI 需要的全部信息（问题列表、授权范围…）
@@ -310,7 +310,7 @@ if let Outcome::Stopped { request: Some(req), messages, .. } = out {
 ## 十二、取消
 
 ```rust
-use rice::{Agent, Cancel};
+use ratom::{Agent, Cancel};
 
 let cancel = Cancel::new();
 let c2 = cancel.clone();
@@ -326,7 +326,7 @@ let out = Agent::ask("...").cancel(cancel).run().await;
 ## 十三、控制平面 Registry
 
 ```rust
-use rice::{Agent, Registry};
+use ratom::{Agent, Registry};
 
 let reg = Registry::new();
 let run = Agent::ask("...").registry(reg.clone()).run_id("rt-0001").run();
@@ -350,11 +350,11 @@ reg.unregister("rt-0001");   // 摘除由宿主做
 
 ```rust
 use std::sync::Arc;
-use rice::tools::{Preset, Toolkit};
+use ratom::tools::{Preset, Toolkit};
 
 // 显式指定默认发现器；Preset::Full 在 native 下未注入时会自动使用它
 let agent = Toolkit::new(".")
-    .skills(Arc::new(rice::FsSkillRegistry::new(".")))
+    .skills(Arc::new(ratom::FsSkillRegistry::new(".")))
     .preset(Preset::Full)
     .install(Agent::ask("按技能给出的步骤做事"));
 ```
@@ -365,7 +365,7 @@ let agent = Toolkit::new(".")
 
 ```rust
 use std::sync::Arc;
-use rice::{BoxError, SkillDoc, SkillRegistry, SkillSummary, SkillTool};
+use ratom::{BoxError, SkillDoc, SkillRegistry, SkillSummary, SkillTool};
 
 struct MySkills;
 
@@ -394,7 +394,7 @@ let out = Agent::ask("按技能给出的步骤做事")
 
 ### MCP 清单
 
-`rice::mcp::discover(workdir)` 按 `.agents/mcp.json` → `~/.agents/mcp.json` 读取 `mcpServers`（项目覆盖用户），只返回清单，不启动子进程、不发起网络请求。生态包实现 `McpToolProvider::build(&config)` 产出 `ToolExecutor`，经 `Agent::executor(...)` 注入即可把远端工具接入内核；只应接入 `enabled_servers()`。
+`ratom::mcp::discover(workdir)` 按 `.agents/mcp.json` → `~/.agents/mcp.json` 读取 `mcpServers`（项目覆盖用户），只返回清单，不启动子进程、不发起网络请求。生态包实现 `McpToolProvider::build(&config)` 产出 `ToolExecutor`，经 `Agent::executor(...)` 注入即可把远端工具接入内核；只应接入 `enabled_servers()`。
 
 ## 十五、常见坑
 
@@ -416,7 +416,7 @@ let out = Agent::ask("按技能给出的步骤做事")
 
 ## 十七、范围边界
 
-以下能力明确不在 rice 内：
+以下能力明确不在 ratom 内：
 
 - 上下文压缩：会话历史只追加，不截断、不淘汰、不改写。供应商 KV/前缀缓存以历史不可变为前提；token 控制只发生在进历史之前（预算、上限、重复调用闸门）
 - 多供应商 SDK：内置一种协议（OpenAI 兼容 SSE），其余后端实现 `Llm` trait
@@ -437,13 +437,13 @@ let out = Agent::ask("按技能给出的步骤做事")
 真实端点运行示例：
 
 ```bash
-RICE_MODEL=qwen3.5:2b cargo run --example usage_guide
+RATOM_MODEL=qwen3.5:2b cargo run --example usage_guide
 ```
 
-真机集成测试（不设 `RICE_BASE_URL` 时各自跳过，不触网）：
+真机集成测试（不设 `RATOM_BASE_URL` 时各自跳过，不触网）：
 
 ```bash
-RICE_BASE_URL=http://localhost:11434/v1 cargo test --test live
-RICE_BASE_URL=http://localhost:11434/v1 RICE_MODEL=minicpm-v4.6:latest \
+RATOM_BASE_URL=http://localhost:11434/v1 cargo test --test live
+RATOM_BASE_URL=http://localhost:11434/v1 RATOM_MODEL=minicpm-v4.6:latest \
   cargo test --features tools --test live_multi_agent -- --nocapture --test-threads=1
 ```

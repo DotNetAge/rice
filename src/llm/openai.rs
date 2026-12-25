@@ -43,19 +43,19 @@ impl OpenAi {
         }
     }
 
-    /// 从环境变量 `RICE_*` 读取配置创建客户端。
+    /// 从环境变量 `RATOM_*` 读取配置创建客户端。
     pub fn from_env() -> Self {
-        let model = std::env::var("RICE_MODEL")
+        let model = std::env::var("RATOM_MODEL")
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_MODEL.to_string());
         let mut client = Self::new(model);
-        if let Ok(v) = std::env::var("RICE_BASE_URL")
+        if let Ok(v) = std::env::var("RATOM_BASE_URL")
             && !v.is_empty()
         {
             client.base_url = v;
         }
-        if let Ok(v) = std::env::var("RICE_API_KEY")
+        if let Ok(v) = std::env::var("RATOM_API_KEY")
             && !v.is_empty()
         {
             client.api_key = v;

@@ -1,12 +1,12 @@
-//! 真实端点集成测试：仅在设置 `RICE_BASE_URL` 时执行，未设置时直接跳过。
+//! 真实端点集成测试：仅在设置 `RATOM_BASE_URL` 时执行，未设置时直接跳过。
 //!
-//! 运行：`RICE_BASE_URL=http://localhost:11434/v1 cargo test --test live -- --nocapture`
-//! 可选环境变量：`RICE_API_KEY`、`RICE_MODEL`（默认同库默认值）。
+//! 运行：`RATOM_BASE_URL=http://localhost:11434/v1 cargo test --test live -- --nocapture`
+//! 可选环境变量：`RATOM_API_KEY`、`RATOM_MODEL`（默认同库默认值）。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rice::{Agent, Event, Outcome, StopReason};
+use ratom::{Agent, Event, Outcome, StopReason};
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
@@ -17,7 +17,7 @@ fn env_or(key: &str, default: &str) -> String {
 
 #[tokio::test]
 async fn live_streaming_answer() {
-    let Ok(base_url) = std::env::var("RICE_BASE_URL") else {
+    let Ok(base_url) = std::env::var("RATOM_BASE_URL") else {
         return;
     };
     if base_url.trim().is_empty() {
@@ -28,8 +28,8 @@ async fn live_streaming_answer() {
     let sink = deltas.clone();
     let out = Agent::ask("1+1等于几？只回答数字")
         .base_url(base_url)
-        .api_key(env_or("RICE_API_KEY", "ollama"))
-        .model(env_or("RICE_MODEL", "minicpm-v4.6:latest"))
+        .api_key(env_or("RATOM_API_KEY", "ollama"))
+        .model(env_or("RATOM_MODEL", "minicpm-v4.6:latest"))
         .thinking(false)
         .on_event(move |event| {
             if matches!(event, Event::ContentDelta(_)) {

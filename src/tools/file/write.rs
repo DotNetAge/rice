@@ -303,7 +303,7 @@ mod tests {
         let outside = dir
             .parent()
             .unwrap()
-            .join(format!("rice-outside-target-{}.txt", std::process::id()));
+            .join(format!("ratom-outside-target-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&outside);
         let rel = format!("../{}", outside.file_name().unwrap().to_string_lossy());
 

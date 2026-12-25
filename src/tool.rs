@@ -186,7 +186,7 @@ impl ToolExecutor for Toolbox {
     async fn execute(&self, cx: &RunCx, name: &str, args: Value) -> Result<ToolResult, BoxError> {
         match self.tools.get(name) {
             Some(tool) => tool.execute(cx, args).await,
-            None => Err(format!("rice: 未注册工具 {name:?}").into()),
+            None => Err(format!("ratom: 未注册工具 {name:?}").into()),
         }
     }
 
