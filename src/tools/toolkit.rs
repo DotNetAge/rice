@@ -12,7 +12,7 @@ use crate::agent::Agent;
 
 use super::Bash;
 use super::ask_user::AskUserTool;
-use super::bash::{DESC as BASH_DESC, DESC_MINIMAL as BASH_DESC_MINIMAL};
+
 use super::file::{EditTool, GlobTool, GrepTool, LsTool, ReadTool, WriteTool};
 use super::limits::FileLimits;
 use super::path::WorkDir;
@@ -188,14 +188,9 @@ impl Toolkit {
         }
 
         // bash 始终注册（Toolkit 是 native 装配器）
-        let mut bash =
-            Bash::new()
-                .work_dir(&root)
-                .with_description(if self.preset == Preset::Minimal {
-                    BASH_DESC_MINIMAL
-                } else {
-                    BASH_DESC
-                });
+        let mut bash = Bash::new()
+            .work_dir(&root)
+            .minimal(self.preset == Preset::Minimal);
         if let Some(timeout) = self.bash_timeout {
             bash = bash.timeout(timeout);
         }
@@ -268,7 +263,11 @@ mod tests {
     }
 
     async fn specs_for(preset: Preset) -> Vec<ToolSpec> {
-        let dir = temp_dir(&format!("toolkit-{preset:?}"));
+        specs_for_lang(preset, crate::lang::Lang::En).await
+    }
+
+    async fn specs_for_lang(preset: Preset, lang: crate::lang::Lang) -> Vec<ToolSpec> {
+        let dir = temp_dir(&format!("toolkit-{preset:?}-{lang:?}"));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let llm = Recorder {
             seen: seen.clone(),
@@ -278,7 +277,7 @@ mod tests {
             .file_state(Arc::new(MemoryFileState::new()) as Arc<dyn FileState>)
             .policy(Arc::new(AllowAll))
             .preset(preset)
-            .install(crate::agent::Agent::ask("hi").llm(llm));
+            .install(add_lang(crate::agent::Agent::ask("hi").llm(llm), lang));
         let _ = agent.run().await;
         let specs = seen.lock().unwrap().first().cloned().unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
@@ -536,5 +535,83 @@ mod tests {
             "# 宿主自定义"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn add_lang(agent: crate::agent::Agent, lang: crate::lang::Lang) -> crate::agent::Agent {
+        match lang {
+            crate::lang::Lang::Zh => agent.use_zh(),
+            crate::lang::Lang::En => agent,
+        }
+    }
+
+    fn has_cjk(s: &str) -> bool {
+        s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    }
+
+    fn collect_desc(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                for (k, val) in map {
+                    if k == "description" {
+                        if let Value::String(s) = val {
+                            out.push(s.clone());
+                        }
+                    } else {
+                        collect_desc(val, out);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|x| collect_desc(x, out)),
+            _ => {}
+        }
+    }
+
+    const ZH_PACK_FORBIDDEN: [&str; 5] = [
+        "Tool failed",
+        "Next I should",
+        "Cause: ",
+        "(Recommended)",
+        "not registered",
+    ];
+
+    /// 两套 pack 齐全：En 无 CJK，Zh 必为中文且不含固定英文短语。
+    #[tokio::test]
+    async fn lang_packs_are_complete_and_never_mixed() {
+        for preset in [Preset::Minimal, Preset::Standard, Preset::Full] {
+            let en = specs_for_lang(preset, crate::lang::Lang::En).await;
+            let zh = specs_for_lang(preset, crate::lang::Lang::Zh).await;
+            assert_eq!(en.len(), zh.len(), "{preset:?} 两套语言工具数应一致");
+            for (e, z) in en.iter().zip(zh.iter()) {
+                assert_eq!(e.name, z.name);
+                assert!(!has_cjk(&e.description), "En 描述含中文: {}", e.description);
+                assert!(has_cjk(&z.description), "Zh 描述应为中文: {}", z.description);
+
+                let mut en_desc = Vec::new();
+                let mut zh_desc = Vec::new();
+                collect_desc(&e.parameters, &mut en_desc);
+                collect_desc(&z.parameters, &mut zh_desc);
+                assert_eq!(
+                    en_desc.len(),
+                    zh_desc.len(),
+                    "{} 两套 schema 的描述条数应一致",
+                    e.name
+                );
+                for (ed, zd) in en_desc.iter().zip(zh_desc.iter()) {
+                    assert!(!has_cjk(ed), "{} 的 En schema 描述含中文: {ed}", e.name);
+                    assert!(has_cjk(zd), "{} 的 Zh schema 描述应为中文: {zd}", e.name);
+                    assert!(
+                        !ZH_PACK_FORBIDDEN.iter().any(|p| zd.contains(p)),
+                        "{} 的 Zh schema 描述混入英文短语: {zd}",
+                        e.name
+                    );
+                }
+                assert!(
+                    !ZH_PACK_FORBIDDEN.iter().any(|p| z.description.contains(p)),
+                    "{} 的 Zh 描述混入英文短语: {}",
+                    e.name,
+                    z.description
+                );
+            }
+        }
     }
 }

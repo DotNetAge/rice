@@ -48,18 +48,19 @@ pub(crate) mod test_support {
     use std::path::PathBuf;
 
     use crate::context::{Cancel, Extensions, RunCx};
+    use crate::lang::Lang;
     use crate::runtime::RunId;
 
     pub(crate) fn cx() -> RunCx {
-        RunCx::new(Cancel::new(), Extensions::new(), RunId::from("rt-test"))
+        RunCx::new(Cancel::new(), Extensions::new(), RunId::from("rt-test"), Lang::Zh)
     }
 
     pub(crate) fn cx_cancel(cancel: Cancel) -> RunCx {
-        RunCx::new(cancel, Extensions::new(), RunId::from("rt-test"))
+        RunCx::new(cancel, Extensions::new(), RunId::from("rt-test"), Lang::Zh)
     }
 
     pub(crate) fn cx_with(values: Extensions) -> RunCx {
-        RunCx::new(Cancel::new(), values, RunId::from("rt-test"))
+        RunCx::new(Cancel::new(), values, RunId::from("rt-test"), Lang::Zh)
     }
 
     /// 建一个干净的临时目录（同进程内按 tag 区分，重复调用先清空）。

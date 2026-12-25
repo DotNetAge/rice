@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
+use crate::lang::{Lang, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -18,7 +19,13 @@ use super::super::path::{self, WorkDir};
 use super::image::read_image;
 use super::{file_state, parse_args};
 
-const DESC: &str = "读取文本文件（按行号显示）或图片文件。\n\n文本按 `行号\\t内容` 返回，用 offset（1 起）与 limit 分页；把内容复制给 edit 的 old_string 时去掉行号与前缀制表符。图片会作为紧随其后消息里的视觉附件返回，不要因为文本只有元数据就认为没读到图。读取成功后记录文件状态，供后续 write/edit 的读前写校验使用；大文件先用 grep 定位片段。";
+const DESC_ZH: &str = "读取文本文件（按行号显示）或图片文件。\n\n文本按 `行号\\t内容` 返回，用 offset（1 起）与 limit 分页；把内容复制给 edit 的 old_string 时去掉行号与前缀制表符。图片会作为紧随其后消息里的视觉附件返回，不要因为文本只有元数据就认为没读到图。读取成功后记录文件状态，供后续 write/edit 的读前写校验使用；大文件先用 grep 定位片段。";
+
+const DESC_EN: &str = "Read a text file (with line numbers) or an image file.\n\nText is returned as `line-number\\tcontent`; page with offset (1-based) and limit. When copying content into edit's old_string, strip the line numbers and the leading tab. Images come back as visual attachments in the message that follows; do not assume an image was not read just because the text carries only metadata. A successful read records the file state used by the read-before-write check in write/edit; for a large file use grep to locate the region first.";
+
+fn desc(lang: Lang) -> &'static str {
+    pick(lang, DESC_ZH, DESC_EN)
+}
 
 #[derive(Deserialize)]
 struct ReadArgs {
@@ -71,18 +78,18 @@ impl Tool for ReadTool {
         "read"
     }
 
-    fn description(&self) -> &str {
-        DESC
+    fn description(&self, lang: Lang) -> &str {
+        desc(lang)
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "file_path": {"type": "string", "description": "要读取的文件路径（相对工作目录或绝对路径）；别名 filePath / filepath / path"},
-                "offset": {"type": "integer", "description": "起始行号（从 1 开始），默认 1"},
-                "limit": {"type": "integer", "description": "最多读取的行数，默认 500"},
-                "detail": {"type": "string", "enum": ["high", "original"], "description": "图片细节：high 压缩到长边 512（缺省），original 原样回传；仅图片生效"}
+                "file_path": {"type": "string", "description": pick(lang, "要读取的文件路径（相对工作目录或绝对路径）；别名 filePath / filepath / path", "File to read (relative to the working directory, or absolute); aliases: filePath / filepath / path")},
+                "offset": {"type": "integer", "description": pick(lang, "起始行号（从 1 开始），默认 1", "First line number (1-based); defaults to 1")},
+                "limit": {"type": "integer", "description": pick(lang, "最多读取的行数，默认 500", "Maximum lines to read; defaults to 500")},
+                "detail": {"type": "string", "enum": ["high", "original"], "description": pick(lang, "图片细节：high 压缩到长边 512（缺省），original 原样回传；仅图片生效", "Image detail: high downsizes the long side to 512 (default), original returns it as-is; images only")}
             },
             "required": ["file_path"]
         })
@@ -93,29 +100,59 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let args: ReadArgs = parse_args("read", &self.parameters(), &args)?;
+        let args: ReadArgs = parse_args(cx.lang(), "read", &self.parameters(cx.lang()), &args)?;
         if cx.is_cancelled() {
-            return Err(error::cancelled("read").into());
+            return Err(error::cancelled(cx.lang(), "read").into());
         }
         let display = args.file_path.clone();
         let path = self
             .workdir
-            .resolve_existing(&args.file_path, "读取")
+            .resolve_existing(cx.lang(), &args.file_path, pick(cx.lang(), "读取", "read"))
             .map_err(BoxError::from)?;
-        let meta = std::fs::metadata(&path).map_err(|e| error::file_error("读取", &path, &e))?;
+        let meta = std::fs::metadata(&path).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "读取", "read"), &path, &e))?;
         if meta.is_dir() {
+            let lang = cx.lang();
             return Err(error::guide(
-                &format!("尝试读取 \"{display}\"，但它是目录"),
-                "目标路径是目录，不能按文件读取",
-                "用 ls 列出目录内容，或改读目录里的具体文件",
+                lang,
+                &match lang {
+                    Lang::Zh => format!("尝试读取 \"{display}\"，但它是目录"),
+                    Lang::En => {
+                        format!("tried to read \"{display}\", but it is a directory")
+                    }
+                },
+                pick(
+                    lang,
+                    "目标路径是目录，不能按文件读取",
+                    "the target path is a directory and cannot be read as a file",
+                ),
+                pick(
+                    lang,
+                    "用 ls 列出目录内容，或改读目录里的具体文件",
+                    "list the directory with ls, or read a specific file inside it",
+                ),
             )
             .into());
         }
         if path::is_device_path(&path) {
+            let lang = cx.lang();
             return Err(error::guide(
-                &format!("尝试读取 \"{display}\"，但它是设备文件"),
-                "设备文件（/dev/*、/proc/self/fd/*）没有可读的固定内容，属于硬拒绝范围",
-                "告知用户该路径是设备文件；需要运行命令请用 bash",
+                lang,
+                &match lang {
+                    Lang::Zh => format!("尝试读取 \"{display}\"，但它是设备文件"),
+                    Lang::En => {
+                        format!("tried to read \"{display}\", but it is a device file")
+                    }
+                },
+                pick(
+                    lang,
+                    "设备文件（/dev/*、/proc/self/fd/*）没有可读的固定内容，属于硬拒绝范围",
+                    "device files (/dev/*, /proc/self/fd/*) have no fixed readable content and are hard-denied",
+                ),
+                pick(
+                    lang,
+                    "告知用户该路径是设备文件；需要运行命令请用 bash",
+                    "tell the user this path is a device file; use bash if a command must run",
+                ),
             )
             .into());
         }
@@ -123,35 +160,58 @@ impl Tool for ReadTool {
         // ── 图片分支 ──
         if path::is_image_ext(&path) {
             if !self.limits.image_reading {
+                let lang = cx.lang();
                 return Err(error::guide(
-                    &format!("尝试读取图片 \"{display}\"，但当前宿主未开启图片读取"),
-                    "图片无法按文本读取",
-                    "告知用户该文件是图片，或由宿主用 .image() 附带 / 开启 image_reading",
+                    lang,
+                    &match lang {
+                        Lang::Zh => {
+                            format!("尝试读取图片 \"{display}\"，但当前宿主未开启图片读取")
+                        }
+                        Lang::En => format!(
+                            "tried to read the image \"{display}\", but the host did not enable image reading"
+                        ),
+                    },
+                    pick(
+                        lang,
+                        "图片无法按文本读取",
+                        "an image cannot be read as text",
+                    ),
+                    pick(
+                        lang,
+                        "告知用户该文件是图片，或由宿主用 .image() 附带 / 开启 image_reading",
+                        "tell the user this file is an image, or let the host attach it with .image() / enable image_reading",
+                    ),
                 )
                 .into());
             }
             let size = meta.len();
             if size > self.limits.max_image_bytes as u64 {
-                return Err(error::too_large(&path, size, self.limits.max_image_bytes).into());
+                return Err(error::too_large(cx.lang(), &path, size, self.limits.max_image_bytes).into());
             }
             let detail = args.detail.as_deref().unwrap_or("high");
             if detail != "high" && detail != "original" {
-                return Err(error::invalid_value(
+                return Err(error::invalid_value(cx.lang(), 
                     "read",
                     "detail",
                     &format!("\"{detail}\""),
-                    "detail 只能是 \"high\"（压缩到长边 512，缺省）或 \"original\"（原样回传）",
+                    pick(
+                        cx.lang(),
+                        "detail 只能是 \"high\"（压缩到长边 512，缺省）或 \"original\"（原样回传）",
+                        "detail must be \"high\" (compressed to 512 px on the long edge, the default) or \"original\" (returned as-is)",
+                    ),
                 )
                 .into());
             }
             let bytes =
-                std::fs::read(&path).map_err(|e| error::file_error("读取图片", &path, &e))?;
+                std::fs::read(&path).map_err(|e| {
+                    error::file_error(cx.lang(), pick(cx.lang(), "读取图片", "read the image"), &path, &e)
+                })?;
             let mime = path::image_mime(&path).unwrap_or("application/octet-stream");
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| display.clone());
-            let out = read_image(&name, mime, &bytes, detail);
+            let out = read_image(cx.lang(), &name, mime, &bytes, detail);
             return Ok(ToolResult {
                 text: out.text,
                 images: vec![out.image],
@@ -161,15 +221,26 @@ impl Tool for ReadTool {
 
         // ── 文本分支 ──
         if path::is_binary_ext(&path) {
-            return Err(error::guide(
-                &format!("尝试读取 \"{display}\"，但它是二进制文件"),
-                "二进制扩展名不在文本读取范围内，按文本读只会得到乱码",
-                "用 bash（如 file/strings）检查该文件，或告知用户该文件类型",
+            return Err(error::guide(cx.lang(), 
+                &match cx.lang() {
+                    Lang::Zh => format!("尝试读取 \"{display}\"，但它是二进制文件"),
+                    Lang::En => format!("tried to read \"{display}\", but it is a binary file"),
+                },
+                pick(
+                    cx.lang(),
+                    "二进制扩展名不在文本读取范围内，按文本读只会得到乱码",
+                    "this binary extension is outside the text reading range; reading it as text only yields garbage",
+                ),
+                pick(
+                    cx.lang(),
+                    "用 bash（如 file/strings）检查该文件，或告知用户该文件类型",
+                    "inspect the file with bash (e.g. file/strings), or tell the user its type",
+                ),
             )
             .into());
         }
         if path::is_rich_doc_ext(&path) {
-            return Err(error::guide(
+            return Err(error::guide(cx.lang(), 
                 &format!("尝试读取 \"{display}\"，但富文档不在本工具支持范围"),
                 "本工具只读文本与图片；富文档（PDF/DOCX/XLSX/EPUB）需要专用解析器",
                 "由宿主注册专用工具解析，或告知用户该文件是富文档",
@@ -178,12 +249,12 @@ impl Tool for ReadTool {
         }
         let size = meta.len();
         if size > self.limits.max_read_bytes as u64 {
-            return Err(error::too_large(&path, size, self.limits.max_read_bytes).into());
+            return Err(error::too_large(cx.lang(), &path, size, self.limits.max_read_bytes).into());
         }
-        let bytes = std::fs::read(&path).map_err(|e| error::file_error("读取", &path, &e))?;
+        let bytes = std::fs::read(&path).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "读取", "read"), &path, &e))?;
         let probe = &bytes[..bytes.len().min(8192)];
         if probe.contains(&0) {
-            return Err(error::guide(
+            return Err(error::guide(cx.lang(), 
                 &format!("尝试读取 \"{display}\"，但文件含二进制内容"),
                 "文件包含 NUL 字节，不是可读文本",
                 "用 bash 工具（如 file/strings）检查，或告知用户该文件类型",
@@ -196,33 +267,49 @@ impl Tool for ReadTool {
         let total = lines.len();
         if total == 0 {
             record_read(cx, &path, mtime, &bytes);
-            return Ok(ToolResult::text(format!(
-                "[文件为空] 文件 \"{display}\" 为空（0 字节）；请确认路径是否正确。"
-            )));
+            return Ok(ToolResult::text(match cx.lang() {
+                Lang::Zh => format!("[文件为空] 文件 \"{display}\" 为空（0 字节）；请确认路径是否正确。"),
+                Lang::En => format!(
+                    "[empty file] \"{display}\" is empty (0 bytes); check that the path is correct."
+                ),
+            }));
         }
         let offset = args.offset.unwrap_or(1);
         if offset == 0 {
-            return Err(error::invalid_value(
+            return Err(error::invalid_value(cx.lang(), 
                 "read",
                 "offset",
                 "0",
-                "offset 从 1 开始计数；从第 1 行开始请用 offset=1 或省略",
+                pick(
+                    cx.lang(),
+                    "offset 从 1 开始计数；从第 1 行开始请用 offset=1 或省略",
+                    "offset is 1-based; to start at the first line use offset=1 or omit it",
+                ),
             )
             .into());
         }
         if args.limit == Some(0) {
-            return Err(error::invalid_value(
+            return Err(error::invalid_value(cx.lang(), 
                 "read",
                 "limit",
                 "0",
-                "limit 必须是大于 0 的整数；需要更多行请用 offset 分页",
+                pick(
+                    cx.lang(),
+                    "limit 必须是大于 0 的整数；需要更多行请用 offset 分页",
+                    "limit must be a positive integer; page with offset to read more lines",
+                ),
             )
             .into());
         }
         if offset > total {
-            return Ok(ToolResult::text(format!(
-                "[offset {offset} 超出总行数 {total}；共 {total} 行，请用 1..={total} 的 offset 重新读取]"
-            )));
+            return Ok(ToolResult::text(match cx.lang() {
+                Lang::Zh => format!(
+                    "[offset {offset} 超出总行数 {total}；共 {total} 行，请用 1..={total} 的 offset 重新读取]"
+                ),
+                Lang::En => format!(
+                    "[offset {offset} is beyond the {total} lines of this file; re-read with an offset in 1..={total}]"
+                ),
+            }));
         }
         let default_limit = if self.limits.dynamic_default_lines {
             self.limits.default_read_lines.min(total / 20 + 50).max(1)
@@ -239,7 +326,7 @@ impl Tool for ReadTool {
         let chars = out.chars().count();
         if chars > self.limits.max_read_chars {
             let range = format!("{offset}-{end}");
-            return Err(error::output_budget(
+            return Err(error::output_budget(cx.lang(), 
                 &range,
                 chars,
                 self.limits.max_read_chars,
@@ -248,13 +335,23 @@ impl Tool for ReadTool {
             .into());
         }
         if end >= total {
-            out.push_str(&format!("[共 {total} 行]"));
+            out.push_str(&match cx.lang() {
+                Lang::Zh => format!("[共 {total} 行]"),
+                Lang::En => format!("[{total} lines total]"),
+            });
         } else {
-            out.push_str(&format!(
-                "[已读 {offset}-{end} 行，共 {total} 行；还有 {} 行未读，用 offset={} 继续]",
-                total - end,
-                end + 1
-            ));
+            out.push_str(&match cx.lang() {
+                Lang::Zh => format!(
+                    "[已读 {offset}-{end} 行，共 {total} 行；还有 {} 行未读，用 offset={} 继续]",
+                    total - end,
+                    end + 1
+                ),
+                Lang::En => format!(
+                    "[read lines {offset}-{end} of {total}; {} lines remain, continue with offset={}]",
+                    total - end,
+                    end + 1
+                ),
+            });
         }
         record_read(cx, &path, mtime, &bytes);
         Ok(ToolResult::text(out))
@@ -537,9 +634,9 @@ mod tests {
     async fn schema_matches_struct_and_budget() {
         let tool = ReadTool::new(std::env::temp_dir());
         assert_eq!(tool.name(), "read");
-        assert!(tool.description().chars().count() <= 1200);
+        assert!(tool.description(Lang::Zh).chars().count() <= 1200);
         assert!(tool.supports_parallel());
-        let schema = tool.parameters();
+        let schema = tool.parameters(Lang::Zh);
         assert_eq!(schema["required"], json!(["file_path"]));
         // schema 必填字段必须能被 struct 解析出来（模型给了值不能被静默忽略）
         assert!(schema["properties"]["file_path"].is_object());

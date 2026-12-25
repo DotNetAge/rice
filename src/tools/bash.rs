@@ -8,7 +8,7 @@
 //! - 超时：有部分输出 → `Done` + `[已超时：超过 N 秒被终止，输出可能不完整]`；
 //!   无输出 → `error::command_timeout`。
 //! - 非零退出 → `error::command_failed`（首行 `命令退出码 <code>` 冻结，保留完整输出）。
-//! - 取消 → `error::cancelled("bash")`。
+//! - 取消 → `error::cancelled(cx.lang(), "bash")`。
 //! - 不是沙箱：`working_dir` 只约束子进程启动目录，命令内仍可离开基准目录。
 
 use std::path::PathBuf;
@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::context::RunCx;
+use crate::lang::{Lang, pick};
 use crate::error::BoxError;
 use crate::input::ExternalInputRequest;
 use crate::tool::{Tool, ToolResult};
@@ -36,10 +37,23 @@ pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(BASH_MAX_TIMEOUT_SECS
 /// 命令输出上限（字节）。
 pub const BASH_OUTPUT_LIMIT: usize = 256 * 1024;
 
-pub(crate) const DESC: &str = "在 shell 中执行命令，返回标准输出与标准错误。\n\nbash 只承担构建、测试、进程管理；文件搜索、内容检索、文件读取与编辑请用 glob/grep/read/edit/write。可选参数：timeout（秒，上限 300，缺省 120）、working_dir（相对基准目录，必须在工作目录内）、justification / prefix_rule（申请授权时的理由与可复用命令前缀）。不是沙箱：working_dir 只约束启动目录，命令内 cd .. 或绝对路径仍可离开工作目录。";
+pub(crate) const DESC_ZH: &str = "在 shell 中执行命令，返回标准输出与标准错误。\n\nbash 只承担构建、测试、进程管理；文件搜索、内容检索、文件读取与编辑请用 glob/grep/read/edit/write。可选参数：timeout（秒，上限 300，缺省 120）、working_dir（相对基准目录，必须在工作目录内）、justification / prefix_rule（申请授权时的理由与可复用命令前缀）。不是沙箱：working_dir 只约束启动目录，命令内 cd .. 或绝对路径仍可离开工作目录。";
 
-#[cfg(any(test, all(feature = "tools", not(target_arch = "wasm32"))))]
-pub(crate) const DESC_MINIMAL: &str = "在 shell 中执行命令，返回标准输出与标准错误。\n\nbash 只承担构建、测试、进程管理；文件读取与编辑请用 read/edit/write。可选参数：timeout（秒，上限 300，缺省 120）、working_dir（相对基准目录，必须在工作目录内）、justification / prefix_rule（申请授权时的理由与可复用命令前缀）。不是沙箱：working_dir 只约束启动目录，命令内 cd .. 或绝对路径仍可离开工作目录。";
+pub(crate) const DESC_EN: &str = "Run a command in a shell and return stdout and stderr.\n\nbash is only for building, testing and process management; use glob/grep/read/edit/write for file search, content search, file reading and editing. Optional parameters: timeout (seconds, max 300, default 120), working_dir (relative to the base directory, must stay inside the working directory), justification / prefix_rule (reason shown for an approval request, and a reusable command prefix). This is not a sandbox: working_dir only constrains the starting directory; cd .. or an absolute path inside the command can still leave it.";
+
+pub(crate) const DESC_MINIMAL_ZH: &str = "在 shell 中执行命令，返回标准输出与标准错误。\n\nbash 只承担构建、测试、进程管理；文件读取与编辑请用 read/edit/write。可选参数：timeout（秒，上限 300，缺省 120）、working_dir（相对基准目录，必须在工作目录内）、justification / prefix_rule（申请授权时的理由与可复用命令前缀）。不是沙箱：working_dir 只约束启动目录，命令内 cd .. 或绝对路径仍可离开工作目录。";
+
+pub(crate) const DESC_MINIMAL_EN: &str = "Run a command in a shell and return stdout and stderr.\n\nbash is only for building, testing and process management; use read/edit/write for file reading and editing. Optional parameters: timeout (seconds, max 300, default 120), working_dir (relative to the base directory, must stay inside the working directory), justification / prefix_rule (reason shown for an approval request, and a reusable command prefix). This is not a sandbox: working_dir only constrains the starting directory; cd .. or an absolute path inside the command can still leave it.";
+
+/// 按语言与 preset 取默认描述。
+pub(crate) fn desc(lang: Lang, minimal: bool) -> &'static str {
+    match (minimal, lang) {
+        (false, Lang::Zh) => DESC_ZH,
+        (false, Lang::En) => DESC_EN,
+        (true, Lang::Zh) => DESC_MINIMAL_ZH,
+        (true, Lang::En) => DESC_MINIMAL_EN,
+    }
+}
 
 /// Bash 工具。不做命令白名单校验——需要授权门控时由宿主经 `PermissionPolicy` 注入。
 pub struct Bash {
@@ -47,6 +61,7 @@ pub struct Bash {
     timeout: Option<Duration>,
     envs: Vec<(String, String)>,
     description: Option<String>,
+    minimal: bool,
 }
 
 impl Bash {
@@ -57,6 +72,7 @@ impl Bash {
             timeout: None,
             envs: Vec::new(),
             description: None,
+            minimal: false,
         }
     }
 
@@ -85,9 +101,17 @@ impl Bash {
         self
     }
 
-    /// 覆盖模型可见的 description（`Toolkit` 按预设选择点名了哪些工具）。
+    /// 覆盖模型可见的 description（宿主自定义文案，两套语言共用这一份）。
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    /// 声明当前预设是 Minimal（`Toolkit` 用），决定默认描述点名哪些工具。
+    ///
+    /// 只改取哪一份默认文案，不覆盖语言：语言仍由 [`Lang`] 决定。
+    pub fn minimal(mut self, minimal: bool) -> Self {
+        self.minimal = minimal;
         self
     }
 }
@@ -118,19 +142,22 @@ impl Tool for Bash {
         "bash"
     }
 
-    fn description(&self) -> &str {
-        self.description.as_deref().unwrap_or(DESC)
+    fn description(&self, lang: Lang) -> &str {
+        match &self.description {
+            Some(d) => d,
+            None => desc(lang, self.minimal),
+        }
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "要执行的 shell 命令"},
-                "timeout": {"type": "number", "description": "超时秒数（大于 0，上限 300），缺省 120"},
-                "working_dir": {"type": "string", "description": "子进程启动目录（相对工作目录，必须在工作目录内）；缺省沿用基准目录"},
-                "justification": {"type": "string", "description": "申请授权时给用户看的理由（仅授权请求时使用）"},
-                "prefix_rule": {"type": "array", "items": {"type": "string"}, "description": "建议可复用的命令前缀，如 [\"git\", \"pull\"]（仅授权请求时使用）"}
+                "command": {"type": "string", "description": pick(lang, "要执行的 shell 命令", "The shell command to run")},
+                "timeout": {"type": "number", "description": pick(lang, "超时秒数（大于 0，上限 300），缺省 120", "Timeout in seconds (> 0, max 300), default 120")},
+                "working_dir": {"type": "string", "description": pick(lang, "子进程启动目录（相对工作目录，必须在工作目录内）；缺省沿用基准目录", "Starting directory of the child process (relative to the working directory, must stay inside it); defaults to the base directory")},
+                "justification": {"type": "string", "description": pick(lang, "申请授权时给用户看的理由（仅授权请求时使用）", "Reason shown to the user when asking for approval (approval requests only)")},
+                "prefix_rule": {"type": "array", "items": {"type": "string"}, "description": pick(lang, "建议可复用的命令前缀，如 [\"git\", \"pull\"]（仅授权请求时使用）", "Suggested reusable command prefix, e.g. [\"git\", \"pull\"] (approval requests only)")}
             },
             "required": ["command"]
         })
@@ -138,9 +165,9 @@ impl Tool for Bash {
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         if cx.is_cancelled() {
-            return Err(error::cancelled("bash").into());
+            return Err(error::cancelled(cx.lang(), "bash").into());
         }
-        let args = super::args::normalize_args("bash", &self.parameters(), &args)?;
+        let args = super::args::normalize_args("bash", cx.lang(), &self.parameters(cx.lang()), &args)?;
         let raw_args = args.clone();
         let parsed: BashArgs = match serde_json::from_value(args) {
             Ok(p) => p,
@@ -150,20 +177,24 @@ impl Tool for Bash {
                     .strip_prefix("missing field `")
                     .and_then(|r| r.split('`').next())
                 {
-                    return Err(error::missing_param("bash", field).into());
+                    return Err(error::missing_param(cx.lang(), "bash", field).into());
                 }
-                return Err(error::invalid_args("bash", msg).into());
+                return Err(error::invalid_args(cx.lang(), "bash", msg).into());
             }
         };
         let Some(command) = parsed.command.as_deref() else {
-            return Err(error::missing_param("bash", "command").into());
+            return Err(error::missing_param(cx.lang(), "bash", "command").into());
         };
         if command.trim().is_empty() {
-            return Err(error::invalid_value(
+            return Err(error::invalid_value(cx.lang(), 
                 "bash",
                 "command",
                 "\"\"",
-                "command 不能为空；填入要执行的 shell 命令后重新调用",
+                pick(
+                    cx.lang(),
+                    "command 不能为空；填入要执行的 shell 命令后重新调用",
+                    "command must not be empty; pass the shell command to run, then call again",
+                ),
             )
             .into());
         }
@@ -173,14 +204,20 @@ impl Tool for Bash {
         let timeout = match parsed.timeout {
             Some(secs) => {
                 if !secs.is_finite() || secs <= 0.0 || secs > max_secs {
-                    return Err(error::invalid_value(
+                    return Err(error::invalid_value(cx.lang(), 
                         "bash",
                         "timeout",
                         &format!("{secs}"),
-                        &format!(
-                            "timeout 必须是大于 0 且不超过 {} 秒的数；拆小命令或调低 timeout 后重新调用",
-                            BASH_MAX_TIMEOUT.as_secs()
-                        ),
+                        &match cx.lang() {
+                            Lang::Zh => format!(
+                                "timeout 必须是大于 0 且不超过 {} 秒的数；拆小命令或调低 timeout 后重新调用",
+                                BASH_MAX_TIMEOUT.as_secs()
+                            ),
+                            Lang::En => format!(
+                                "timeout must be greater than 0 and at most {} seconds; split the command or lower the timeout, then call again",
+                                BASH_MAX_TIMEOUT.as_secs()
+                            ),
+                        },
                     )
                     .into());
                 }
@@ -206,12 +243,25 @@ impl Tool for Bash {
         {
             None => base.root().to_path_buf(),
             Some(raw) => {
-                let (path, inside) = base.resolve_write_target(raw, "切换工作目录")?;
+                let (path, inside) = base.resolve_write_target(cx.lang(), raw, pick(cx.lang(), "切换工作目录", "change the working directory"))?;
                 if !path.is_dir() {
-                    return Err(error::guide(
-                        &format!("尝试把 bash 的工作目录切到 \"{raw}\"，但它不是目录"),
-                        "目标路径存在但不是目录",
-                        "确认要进入的目录路径后重新调用，或省略 working_dir 使用默认工作目录",
+                    return Err(error::guide(cx.lang(), 
+                        &match cx.lang() {
+                            Lang::Zh => format!("尝试把 bash 的工作目录切到 \"{raw}\"，但它不是目录"),
+                            Lang::En => format!(
+                                "tried to switch the bash working directory to \"{raw}\", but it is not a directory"
+                            ),
+                        },
+                        pick(
+                            cx.lang(),
+                            "目标路径存在但不是目录",
+                            "the target path exists but is not a directory",
+                        ),
+                        pick(
+                            cx.lang(),
+                            "确认要进入的目录路径后重新调用，或省略 working_dir 使用默认工作目录",
+                            "confirm the directory path and call again, or omit working_dir to use the default one",
+                        ),
                     )
                     .into());
                 }
@@ -219,12 +269,25 @@ impl Tool for Bash {
                     path
                 } else {
                     let Some(policy) = cx.get::<Arc<dyn PermissionPolicy>>().cloned() else {
-                        return Err(error::guide(
-                            &format!(
-                                "尝试把 bash 的工作目录切到基准目录外的 \"{raw}\"，但宿主未注入 PermissionPolicy"
+                        return Err(error::guide(cx.lang(), 
+                            &match cx.lang() {
+                                Lang::Zh => format!(
+                                    "尝试把 bash 的工作目录切到基准目录外的 \"{raw}\"，但宿主未注入 PermissionPolicy"
+                                ),
+                                Lang::En => format!(
+                                    "tried to switch the bash working directory to \"{raw}\" outside the base directory, but the host injected no PermissionPolicy"
+                                ),
+                            },
+                            pick(
+                                cx.lang(),
+                                "越界工作目录需要宿主策略放行，当前没有可用的授权策略",
+                                "a working directory outside the base directory needs a host policy, and none is available",
                             ),
-                            "越界工作目录需要宿主策略放行，当前没有可用的授权策略",
-                            "只使用工作目录内的 working_dir；或由宿主注入 PermissionPolicy 后重试",
+                            pick(
+                                cx.lang(),
+                                "只使用工作目录内的 working_dir；或由宿主注入 PermissionPolicy 后重试",
+                                "use a working_dir inside the working directory, or have the host inject a PermissionPolicy and retry",
+                            ),
                         )
                         .into());
                     };
@@ -252,12 +315,26 @@ impl Tool for Bash {
                             )));
                         }
                         ApprovalDecision::Forbid(reason) => {
-                            return Err(error::guide(
-                                &format!(
-                                    "尝试把 bash 的工作目录切到基准目录外的 \"{raw}\"，但宿主策略拒绝"
+                            return Err(error::guide(cx.lang(), 
+                                &match cx.lang() {
+                                    Lang::Zh => format!(
+                                        "尝试把 bash 的工作目录切到基准目录外的 \"{raw}\"，但宿主策略拒绝"
+                                    ),
+                                    Lang::En => format!(
+                                        "tried to switch the bash working directory to \"{raw}\" outside the base directory, but the host policy denied it"
+                                    ),
+                                },
+                                &match cx.lang() {
+                                    Lang::Zh => format!("宿主策略禁止该操作：{reason}（批准也无法继续）"),
+                                    Lang::En => format!(
+                                        "the host policy forbids this operation: {reason} (approval would not help)"
+                                    ),
+                                },
+                                pick(
+                                    cx.lang(),
+                                    "不要重试同一操作；改用工作目录内的目录，或告知用户该路径被策略禁止",
+                                    "do not retry the same operation; use a directory inside the working directory, or tell the user the path is denied by policy",
                                 ),
-                                &format!("宿主策略禁止该操作：{reason}（批准也无法继续）"),
-                                "不要重试同一操作；改用工作目录内的目录，或告知用户该路径被策略禁止",
                             )
                             .into());
                         }
@@ -282,9 +359,9 @@ impl Tool for Bash {
         cmd.kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|e| {
-            error::guide(
+            error::guide(cx.lang(), 
                 "启动 bash 执行命令时失败",
-                &error::with_detail("无法启动 bash 进程", e),
+                &error::with_detail(cx.lang(), "无法启动 bash 进程", e),
                 "检查系统是否提供 bash 可执行文件与执行权限后重试",
             )
         })?;
@@ -317,7 +394,7 @@ impl Tool for Bash {
         let selected = tokio::select! {
             _ = cx.cancelled() => {
                 kill_group(pid).await;
-                return Err(error::cancelled("bash").into());
+                return Err(error::cancelled(cx.lang(), "bash").into());
             }
             r = &mut fut => Some(r),
             _ = &mut sleep => None,
@@ -326,9 +403,9 @@ impl Tool for Bash {
         let (stdout, stderr, status) = match selected {
             Some((out, err, status)) => {
                 let status = status.map_err(|e| {
-                    error::guide(
+                    error::guide(cx.lang(), 
                         "等待 bash 进程结束时失败",
-                        &error::with_detail("进程等待出错", e),
+                        &error::with_detail(cx.lang(), "进程等待出错", e),
                         "重新执行命令；若持续失败，改用其他方式完成并告知用户",
                     )
                 })?;
@@ -345,9 +422,9 @@ impl Tool for Bash {
             }
         };
 
-        let (text, _dropped) = merge_output(stdout, stderr);
+        let (text, _dropped) = merge_output(stdout, stderr, cx.lang());
         if status.is_none() {
-            return timeout_outcome(text, timeout.as_secs());
+            return timeout_outcome(cx.lang(), text, timeout.as_secs());
         }
         let status: ExitStatus = status.expect("非超时路径一定有退出状态");
         if status.success() {
@@ -356,20 +433,22 @@ impl Tool for Bash {
             // 失败时同样把输出带回模型：编译错误、权限拒绝、路径不存在的原因都在这里，
             // 只给退出码会让模型只能盲猜重试。首行 `命令退出码 <code>` 冻结。
             let code = status.code().unwrap_or(-1);
-            Err(error::command_failed(code, &text).into())
+            Err(error::command_failed(cx.lang(), code, &text).into())
         }
     }
 }
 
 /// 超时收尾：已经产生的输出带回并标注不完整；一点输出都没有时给引导错误，
 /// 让模型自己决定拆小命令还是调大上限。
-fn timeout_outcome(text: String, secs: u64) -> Result<ToolResult, BoxError> {
+fn timeout_outcome(lang: Lang, text: String, secs: u64) -> Result<ToolResult, BoxError> {
     if text.trim().is_empty() {
-        return Err(error::command_timeout(secs).into());
+        return Err(error::command_timeout(lang, secs).into());
     }
-    Ok(ToolResult::text(format!(
-        "{text}\n[已超时：超过 {secs} 秒被终止，输出可能不完整]"
-    )))
+    Ok(ToolResult::text(pick(
+        lang,
+        &format!("{text}\n[已超时：超过 {secs} 秒被终止，输出可能不完整]"),
+        &format!("{text}\n[Timed out: killed after {secs} s, output may be incomplete]"),
+    ).to_string()))
 }
 
 /// 读取轮询间隔：无数据时也按此周期醒来检查子进程是否已退出。
@@ -456,7 +535,7 @@ where
 }
 
 /// 合并 stdout 与 stderr（先 stdout 后 stderr），总量截断到上限并标注丢弃字节数。
-fn merge_output(stdout: (Vec<u8>, u64), stderr: (Vec<u8>, u64)) -> (String, u64) {
+fn merge_output(stdout: (Vec<u8>, u64), stderr: (Vec<u8>, u64), lang: Lang) -> (String, u64) {
     let (mut buf, out_dropped) = stdout;
     let (err_buf, err_dropped) = stderr;
     buf.extend_from_slice(&err_buf);
@@ -465,15 +544,22 @@ fn merge_output(stdout: (Vec<u8>, u64), stderr: (Vec<u8>, u64)) -> (String, u64)
         dropped += (buf.len() - BASH_OUTPUT_LIMIT) as u64;
         buf.truncate(BASH_OUTPUT_LIMIT);
     }
-    (render_output(&buf, dropped), dropped)
+    (render_output(&buf, dropped, lang), dropped)
 }
 
-fn render_output(buf: &[u8], dropped: u64) -> String {
+fn render_output(buf: &[u8], dropped: u64, lang: Lang) -> String {
     let kept = String::from_utf8_lossy(buf);
     if dropped == 0 {
         kept.into_owned()
     } else {
-        format!("{kept}\n[输出超过 {BASH_OUTPUT_LIMIT} 字节上限，已截断，丢弃 {dropped} 字节]")
+        match lang {
+            Lang::Zh => format!(
+                "{kept}\n[输出超过 {BASH_OUTPUT_LIMIT} 字节上限，已截断，丢弃 {dropped} 字节]"
+            ),
+            Lang::En => format!(
+                "{kept}\n[output exceeded the {BASH_OUTPUT_LIMIT}-byte limit and was truncated; dropped {dropped} bytes]"
+            ),
+        }
     }
 }
 
@@ -538,7 +624,7 @@ mod tests {
     }
 
     fn cx() -> RunCx {
-        RunCx::new(Cancel::new(), Extensions::new(), RunId::from("rt-test"))
+        RunCx::new(Cancel::new(), Extensions::new(), RunId::from("rt-test"), Lang::Zh)
     }
 
     async fn run(bash: &Bash, command: &str) -> Result<String, String> {
@@ -556,12 +642,12 @@ mod tests {
     fn metadata_matches_design() {
         let bash = Bash::new();
         assert_eq!(bash.name(), "bash");
-        assert_eq!(bash.description(), DESC, "默认 description 应与常量一致");
+        assert_eq!(bash.description(Lang::Zh), DESC_ZH, "默认 description 应与常量一致");
         assert!(
-            bash.description().chars().count() <= 1200,
+            bash.description(Lang::Zh).chars().count() <= 1200,
             "description 预算 ≤1200"
         );
-        let schema = bash.parameters();
+        let schema = bash.parameters(Lang::Zh);
         assert_eq!(schema["properties"]["command"]["type"], "string");
         for key in ["timeout", "working_dir", "justification", "prefix_rule"] {
             assert!(
@@ -578,9 +664,9 @@ mod tests {
     #[test]
     fn with_description_and_env_builders() {
         let bash = Bash::new()
-            .with_description(DESC_MINIMAL)
+            .with_description(DESC_MINIMAL_ZH)
             .with_env([("RATOM_TEST_ENV", "v1")]);
-        assert_eq!(bash.description(), DESC_MINIMAL);
+        assert_eq!(bash.description(Lang::Zh), DESC_MINIMAL_ZH);
         assert_eq!(bash.envs.len(), 1);
     }
 
@@ -693,12 +779,12 @@ mod tests {
     #[test]
     fn timeout_outcome_branches() {
         // 纯函数：超时收尾的两条分支不依赖子进程调度，断言 100% 确定。
-        let ok = timeout_outcome("partial-line\n".to_string(), 2).unwrap();
+        let ok = timeout_outcome(Lang::Zh, "partial-line\n".to_string(), 2).unwrap();
         assert_eq!(
             ok.text,
             "partial-line\n\n[已超时：超过 2 秒被终止，输出可能不完整]"
         );
-        let err = timeout_outcome("  \n\t ".to_string(), 2)
+        let err = timeout_outcome(Lang::Zh, "  \n\t ".to_string(), 2)
             .unwrap_err()
             .to_string();
         assert!(err.contains("超过 2 秒未完成"), "得到 {err}");
@@ -736,7 +822,7 @@ mod tests {
             (512 * 1024 - BASH_OUTPUT_LIMIT) as u64,
             "丢弃量应覆盖超出上限的全部字节"
         );
-        let (text, dropped) = merge_output((kept, dropped), (Vec::new(), 0));
+        let (text, dropped) = merge_output((kept, dropped), (Vec::new(), 0), Lang::Zh);
         assert!(
             text.len() <= BASH_OUTPUT_LIMIT + 200,
             "渲染后不得超上限太多"
@@ -841,11 +927,13 @@ mod tests {
             std::env::temp_dir().join(format!("ratom-bash-kill-group-{}.pid", std::process::id()));
         let _ = std::fs::remove_file(&pid_file);
         let cmd = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
-        let bash = Bash::new().timeout(Duration::from_millis(500));
+        // 超时给到 2 秒：全套测试并发跑满时 shell 启动 + 派生后台进程可能被推迟数百毫秒，
+        // 余量只用来吸收这段延迟，断言的是「超时后整组被杀」，不是耗时上限。
+        let bash = Bash::new().timeout(Duration::from_millis(2000));
         let err = run(&bash, &cmd).await.unwrap_err();
         assert!(
             start.elapsed() < Duration::from_secs(10),
-            "超时应约 500ms 内返回，实际 {:?}",
+            "超时应约 2s 内返回，实际 {:?}",
             start.elapsed()
         );
         assert!(err.contains("超时"), "超时命令应返回超时错误，得到 {err}");
@@ -866,7 +954,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_token_kills_running_command() {
         let cancel = Cancel::new();
-        let cx = RunCx::new(cancel.clone(), Extensions::new(), RunId::from("rt-test"));
+        let cx = RunCx::new(cancel.clone(), Extensions::new(), RunId::from("rt-test"), Lang::Zh);
         let bash = Bash::new().timeout(Duration::from_secs(30));
         let task = tokio::spawn(async move {
             let args = json!({"command": "sleep 30"});
@@ -891,7 +979,7 @@ mod tests {
     async fn pre_cancelled_token_returns_cancelled_without_running() {
         let cancel = Cancel::new();
         cancel.cancel();
-        let cx = RunCx::new(cancel, Extensions::new(), RunId::from("rt-test"));
+        let cx = RunCx::new(cancel, Extensions::new(), RunId::from("rt-test"), Lang::Zh);
         let marker =
             std::env::temp_dir().join(format!("ratom-bash-precancel-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
@@ -956,16 +1044,17 @@ mod tests {
     #[test]
     fn render_output_marks_dropped_bytes() {
         let buf = vec![b'a'; BASH_OUTPUT_LIMIT];
-        let out = render_output(&buf, 10);
+        let out = render_output(&buf, 10, Lang::Zh);
         assert!(out.contains("丢弃 10 字节"));
-        let short = render_output(b"hello", 0);
+        let short = render_output(b"hello", 0, Lang::Zh);
         assert_eq!(short, "hello");
     }
 
     #[test]
     fn merge_output_keeps_total_within_limit() {
         let half = BASH_OUTPUT_LIMIT / 2;
-        let (text, dropped) = merge_output((vec![b'a'; half], 0), (vec![b'b'; half + 100], 0));
+        let (text, dropped) =
+            merge_output((vec![b'a'; half], 0), (vec![b'b'; half + 100], 0), Lang::Zh);
         assert_eq!(dropped, 100, "合并后超出的部分应计入丢弃");
         assert!(text.len() <= BASH_OUTPUT_LIMIT + 200);
         assert!(text.contains("丢弃 100 字节"));

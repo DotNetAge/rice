@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use web_time::Instant;
 
 use crate::context::RunCx;
+use crate::lang::{Lang, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -18,7 +19,13 @@ use super::super::limits::FileLimits;
 use super::super::path::{self, WorkDir};
 use super::parse_args;
 
-const DESC: &str = "按文件名模式查找文件，按修改时间降序返回绝对路径。\n\n模式不含 / 时按文件名在任意深度匹配（如 *.rs）；含 / 时按相对路径匹配，** 匹配零或多层（如 src/**/*.rs）。跳过隐藏目录与重目录（.git / node_modules / target 等）。按内容查找请用 grep。";
+const DESC_ZH: &str = "按文件名模式查找文件，按修改时间降序返回绝对路径。\n\n模式不含 / 时按文件名在任意深度匹配（如 *.rs）；含 / 时按相对路径匹配，** 匹配零或多层（如 src/**/*.rs）。跳过隐藏目录与重目录（.git / node_modules / target 等）。按内容查找请用 grep。";
+
+const DESC_EN: &str = "Find files by filename pattern, returning absolute paths sorted by modified time descending.\n\nA pattern without / matches the filename at any depth (e.g. *.rs); with / it matches the relative path, where ** matches zero or more levels (e.g. src/**/*.rs). Hidden and heavy directories (.git / node_modules / target etc.) are skipped. To search by content use grep.";
+
+fn desc(lang: Lang) -> &'static str {
+    pick(lang, DESC_ZH, DESC_EN)
+}
 
 #[derive(Deserialize)]
 struct GlobArgs {
@@ -52,7 +59,7 @@ impl GlobTool {
     }
 }
 
-fn compile_matcher(pattern: &str) -> Result<GlobMatcher, String> {
+fn compile_matcher(lang: Lang, pattern: &str) -> Result<GlobMatcher, String> {
     let full = if pattern.contains('/') {
         pattern.to_string()
     } else {
@@ -64,10 +71,18 @@ fn compile_matcher(pattern: &str) -> Result<GlobMatcher, String> {
         .map(|g| g.compile_matcher())
         .map_err(|e| {
             error::invalid_value(
+                lang,
                 "glob",
                 "pattern",
                 &format!("\"{pattern}\""),
-                &format!("pattern 必须是合法 glob 模式（如 *.rs、src/**/*.rs）；解析失败：{e}"),
+                &match lang {
+                    Lang::Zh => format!(
+                        "pattern 必须是合法 glob 模式（如 *.rs、src/**/*.rs）；解析失败：{e}"
+                    ),
+                    Lang::En => format!(
+                        "pattern must be a valid glob (e.g. *.rs, src/**/*.rs); parse failed: {e}"
+                    ),
+                },
             )
         })
 }
@@ -78,17 +93,17 @@ impl Tool for GlobTool {
         "glob"
     }
 
-    fn description(&self) -> &str {
-        DESC
+    fn description(&self, lang: Lang) -> &str {
+        desc(lang)
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "glob 模式；不含 / 按文件名任意深度匹配，含 / 按相对路径匹配，** 匹配零或多层"},
-                "path": {"type": "string", "description": "搜索起始目录，默认工作目录"},
-                "head_limit": {"type": "integer", "description": "最多返回多少个匹配，默认 200"}
+                "pattern": {"type": "string", "description": pick(lang, "glob 模式；不含 / 按文件名任意深度匹配，含 / 按相对路径匹配，** 匹配零或多层", "Glob pattern; without / it matches the filename at any depth, with / it matches the relative path, and ** matches zero or more levels")},
+                "path": {"type": "string", "description": pick(lang, "搜索起始目录，默认工作目录", "Directory to start from; defaults to the working directory")},
+                "head_limit": {"type": "integer", "description": pick(lang, "最多返回多少个匹配，默认 200", "Maximum number of matches to return; defaults to 200")}
             },
             "required": ["pattern"]
         })
@@ -99,16 +114,20 @@ impl Tool for GlobTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let args: GlobArgs = parse_args("glob", &self.parameters(), &args)?;
+        let args: GlobArgs = parse_args(cx.lang(), "glob", &self.parameters(cx.lang()), &args)?;
         if cx.is_cancelled() {
-            return Err(error::cancelled("glob").into());
+            return Err(error::cancelled(cx.lang(), "glob").into());
         }
         if args.pattern.is_empty() {
-            return Err(error::invalid_value(
+            return Err(error::invalid_value(cx.lang(), 
                 "glob",
                 "pattern",
                 "\"\"",
-                "pattern 不能为空；填入文件名模式（如 *.rs 或 src/**/*.rs）后重新调用",
+                pick(
+                    cx.lang(),
+                    "pattern 不能为空；填入文件名模式（如 *.rs 或 src/**/*.rs）后重新调用",
+                    "pattern must not be empty; pass a file name pattern such as *.rs or src/**/*.rs, then call again",
+                ),
             )
             .into());
         }
@@ -116,18 +135,22 @@ impl Tool for GlobTool {
             .head_limit
             .unwrap_or(self.limits.glob_default_head_limit);
         if head_limit == 0 {
-            return Err(error::invalid_value(
+            return Err(error::invalid_value(cx.lang(), 
                 "glob",
                 "head_limit",
                 "0",
-                "head_limit 必须大于 0；需要更多结果请调大 head_limit 或缩小搜索范围",
+                pick(
+                    cx.lang(),
+                    "head_limit 必须大于 0；需要更多结果请调大 head_limit 或缩小搜索范围",
+                    "head_limit must be greater than 0; raise head_limit or narrow the search scope for more results",
+                ),
             )
             .into());
         }
-        let matcher = compile_matcher(&args.pattern)?;
+        let matcher = compile_matcher(cx.lang(), &args.pattern)?;
         let dir = self
             .workdir
-            .resolve_dir(args.path.as_deref(), "搜索")
+            .resolve_dir(cx.lang(), args.path.as_deref(), pick(cx.lang(), "搜索", "search"))
             .map_err(BoxError::from)?;
         let started = Instant::now();
         let timeout = self.limits.search_timeout;
@@ -143,7 +166,7 @@ impl Tool for GlobTool {
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 if cx.is_cancelled() {
-                    return Err(error::cancelled("glob").into());
+                    return Err(error::cancelled(cx.lang(), "glob").into());
                 }
                 if started.elapsed() >= timeout {
                     timed_out = true;
@@ -196,16 +219,39 @@ impl Tool for GlobTool {
             out.push('\n');
             shown += 1;
         }
-        out.push_str(&format!("[共 {total} 个匹配，显示前 {shown} 个]"));
+        out.push_str(&format!(
+            "{}",
+            pick(
+                cx.lang(),
+                &format!("[共 {total} 个匹配，显示前 {shown} 个]"),
+                &format!("[{total} matches, showing the first {shown}]"),
+            )
+        ));
         if truncated {
             out.push_str(&format!(
-                "\n[已截断：输出超过 {max_chars} 字符上限，请缩小搜索目录或调小 head_limit]"
+                "{}",
+                pick(
+                    cx.lang(),
+                    &format!(
+                        "\n[已截断：输出超过 {max_chars} 字符上限，请缩小搜索目录或调小 head_limit]"
+                    ),
+                    &format!(
+                        "\n[truncated: output exceeded the {max_chars}-character limit; narrow the search directory or lower head_limit]"
+                    ),
+                )
             ));
         }
         if timed_out {
             out.push_str(&format!(
-                "\n[未搜完：超过 {}s，结果不完整]",
-                timeout.as_secs()
+                "{}",
+                pick(
+                    cx.lang(),
+                    &format!("\n[未搜完：超过 {}s，结果不完整]", timeout.as_secs()),
+                    &format!(
+                        "\n[search incomplete: exceeded {} s, results are partial]",
+                        timeout.as_secs()
+                    ),
+                )
             ));
         }
         Ok(ToolResult::text(out))
@@ -327,8 +373,8 @@ mod tests {
     async fn schema_and_budget() {
         let tool = GlobTool::new(std::env::temp_dir());
         assert_eq!(tool.name(), "glob");
-        assert!(tool.description().chars().count() <= 1200);
+        assert!(tool.description(Lang::Zh).chars().count() <= 1200);
         assert!(tool.supports_parallel());
-        assert_eq!(tool.parameters()["required"], json!(["pattern"]));
+        assert_eq!(tool.parameters(Lang::Zh)["required"], json!(["pattern"]));
     }
 }

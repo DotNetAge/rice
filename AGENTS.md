@@ -24,7 +24,10 @@
 ## 3. 行为契约（逐字固定，禁止擅改）
 
 - 事件：13 种变体、`StopReason`（六值）、事件顺序以 `DESIGN.md` §3.6 为基线（正常轮 / 最终轮 / 问人 / 错误四条路径）。事件只承载本次事务的动态流：起始历史不广播，且没有全量快照事件。
-- 文案逐字：`工具执行失败: <err>`；`ratom: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`工具调用未执行: 会话在结果返回前中断`；`命令退出码 <code>`（Bash 首行，其后换行附完整输出，再经 `tools::error::command_failed` 追加原因与下一步）；`skill` 的成功回执 `[可用资源：…]` / `[资源基准：…]` / `[可用工具：…]`；失败路径统一走 `tools::error` 三段式柔性异常（原 `加载失败：…` 废弃）。
+- **文案在每套 pack 内逐字固定**（`docs/DESIGN-LANG.md`）：模型面文本有 `Zh` / `En` 两套 pack，`Agent::use_zh()` 切换，不调用即 `En`。任一文案改动 MUST 同时更新两套 pack 与本条。两套清单如下，逐字不得改动。
+  - `Zh` pack：`工具执行失败: <err>`；`ratom: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`工具调用未执行: 会话在结果返回前中断`；`命令退出码 <code>`（Bash 首行，其后换行附完整输出，再经 `tools::error::command_failed` 追加原因与下一步）；`skill` 的成功回执 `[可用资源：…]` / `[资源基准：…]` / `[可用工具：…]`；截断标记 `…已截断 {n} 字符；请缩小范围后重试…`。
+  - `En` pack：`Tool failed: <err>`；`ratom: tool is not registered "<name>"`；`Tool failed: could not parse arguments: <reason>`；`[output exceeded the 262144-byte limit and was truncated; dropped N bytes]`；`tool call not executed: the session was interrupted before the result arrived`；`Command exited with code <code>`；`skill` 回执 `[Available resources: …]` / `[Resource base: …]` / `[Available tools: …]`；截断标记 `…truncated {n} characters; narrow the range and retry…`。
+  - 失败路径统一走 `tools::error` 三段式柔性异常（`Zh` 为「我…。\n原因：…。\n下一步我应该：…」，`En` 为「I ….\nCause: ….\nNext I should: …」；原 `加载失败：…` 废弃）。`tools::error` 的模板与调用点短语 MUST 按 `Lang` 取，NEVER 让中文短语落进 `En` 回执。宿主可见面（CLI 输出、`Error` 的 `Display`、日志）不进模型上下文，固定中文，不做双语。
 - 默认值：`base_url=http://localhost:11434/v1`、`model=minicpm-v4.6:latest`、`api_key=ollama`、`temperature=0.7`、`timeout=600s`、`max_iterations=30`、`thinking=true`、`echo_reasoning=true`；Bash `timeout=120s`、输出上限 `262144` 字节。
 - 硬上限常量：SSE 单行 `MAX_BUFFER = 1 MiB`（超限 `LlmError::Protocol` 并中止解码）、HTTP 错误体 `ERROR_BODY_LIMIT = 4 KiB`（边读边丢）、单轮工具调用 `MAX_TOOL_CALLS_PER_TURN = 64`、单条工具结果 `TOOL_RESULT_MAX_CHARS = 25000` 字符（头尾保留；内置工具字符预算 20000 MUST 低于它）。前三条都不可放宽成「读完整段再截断」。
 - 配置优先级：builder > 环境变量 `RATOM_BASE_URL` / `RATOM_API_KEY` / `RATOM_MODEL`（空串视为未设置）> 默认值。

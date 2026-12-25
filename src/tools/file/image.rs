@@ -6,6 +6,7 @@ use crate::base64::base64_encode;
 use crate::tool::ImageData;
 
 use super::super::limits::{IMAGE_MAX_EDGE, image_jpeg_quality};
+use crate::lang::{Lang, pick};
 
 /// 读图结果：摘要文本 + 图片附件。
 pub(super) struct ImageRead {
@@ -13,14 +14,31 @@ pub(super) struct ImageRead {
     pub image: ImageData,
 }
 
-const AFTER_HINT: &str = "图像本体作为视觉附件放进紧随其后的一条消息；要判断画面内容，请看那条消息里的图，不要因为这里只有元数据而认为没读到图。";
-const AFTER_HINT_SHORT: &str =
+const AFTER_HINT_ZH: &str = "图像本体作为视觉附件放进紧随其后的一条消息；要判断画面内容，请看那条消息里的图，不要因为这里只有元数据而认为没读到图。";
+const AFTER_HINT_SHORT_ZH: &str =
     "图像本体作为视觉附件放进紧随其后的一条消息，请以那条消息里的图为准。";
+const AFTER_HINT_EN: &str = "The image itself is attached as a visual part of the very next message; to judge what is on screen, look at the image in that message, and do not assume it was not read just because only metadata appears here.";
+const AFTER_HINT_SHORT_EN: &str =
+    "The image itself is attached as a visual part of the very next message; rely on the image in that message.";
+
+fn after_hint(lang: Lang) -> &'static str {
+    pick(lang, AFTER_HINT_ZH, AFTER_HINT_EN)
+}
+
+fn after_hint_short(lang: Lang) -> &'static str {
+    pick(lang, AFTER_HINT_SHORT_ZH, AFTER_HINT_SHORT_EN)
+}
 
 /// 读一张图片：`detail` 为 `high`（缺省，压缩到长边 ≤ 512）或 `original`（原样回传）。
 ///
 /// SVG 恒为原始字节、宽高记 0；解码失败时原样回传并注明「未能解码，按原始字节回传」。
-pub(super) fn read_image(name: &str, mime: &str, bytes: &[u8], detail: &str) -> ImageRead {
+pub(super) fn read_image(
+    lang: Lang,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+    detail: &str,
+) -> ImageRead {
     let orig = bytes.len();
     let is_svg = mime == "image/svg+xml";
 
@@ -31,13 +49,39 @@ pub(super) fn read_image(name: &str, mime: &str, bytes: &[u8], detail: &str) -> 
             dimensions(bytes).unwrap_or((0, 0))
         };
         let text = if w == 0 || h == 0 {
-            format!("[图片已读取：{name} (原始 {orig} 字节)] {AFTER_HINT_SHORT}")
+            format!(
+                "{} {after_hint_short}",
+                pick(
+                    lang,
+                    &format!("[图片已读取：{name} (原始 {orig} 字节)]"),
+                    &format!("[image read: {name} (original {orig} bytes)]"),
+                ),
+                after_hint_short = after_hint_short(lang),
+            )
         } else if detail == "original" {
             format!(
-                "[图片已读取（原始分辨率）：{name} ({w}×{h} px, 原始 {orig} 字节)] {AFTER_HINT}"
+                "{} {after_hint}",
+                pick(
+                    lang,
+                    &format!(
+                        "[图片已读取（原始分辨率）：{name} ({w}×{h} px, 原始 {orig} 字节)]"
+                    ),
+                    &format!(
+                        "[image read at original resolution: {name} ({w}×{h} px, original {orig} bytes)]"
+                    ),
+                ),
+                after_hint = after_hint(lang),
             )
         } else {
-            format!("[图片已读取：{name} ({w}×{h} px, 原始 {orig} 字节)] {AFTER_HINT}")
+            format!(
+                "{} {after_hint}",
+                pick(
+                    lang,
+                    &format!("[图片已读取：{name} ({w}×{h} px, 原始 {orig} 字节)]"),
+                    &format!("[image read: {name} ({w}×{h} px, original {orig} bytes)]"),
+                ),
+                after_hint = after_hint(lang),
+            )
         };
         return ImageRead {
             text,
@@ -52,8 +96,19 @@ pub(super) fn read_image(name: &str, mime: &str, bytes: &[u8], detail: &str) -> 
     match compress(bytes, orig as u64) {
         Ok((w, h, jpeg)) => ImageRead {
             text: format!(
-                "[图片已读取并压缩：{name} ({w}×{h} px, 原始 {orig} 字节, 压缩后 {} 字节)] {AFTER_HINT}",
-                jpeg.len()
+                "{} {after_hint}",
+                pick(
+                    lang,
+                    &format!(
+                        "[图片已读取并压缩：{name} ({w}×{h} px, 原始 {orig} 字节, 压缩后 {} 字节)]",
+                        jpeg.len()
+                    ),
+                    &format!(
+                        "[image read and compressed: {name} ({w}×{h} px, original {orig} bytes, {} bytes after compression)]",
+                        jpeg.len()
+                    ),
+                ),
+                after_hint = after_hint(lang),
             ),
             image: ImageData {
                 mime: "image/jpeg".to_string(),
@@ -62,7 +117,18 @@ pub(super) fn read_image(name: &str, mime: &str, bytes: &[u8], detail: &str) -> 
         },
         Err(_) => ImageRead {
             text: format!(
-                "[图片已读取：{name} (原始 {orig} 字节)] {AFTER_HINT_SHORT} 未能解码，按原始字节回传。"
+                "{} {} {}",
+                pick(
+                    lang,
+                    &format!("[图片已读取：{name} (原始 {orig} 字节)]"),
+                    &format!("[image read: {name} (original {orig} bytes)]"),
+                ),
+                after_hint_short(lang),
+                pick(
+                    lang,
+                    "未能解码，按原始字节回传。",
+                    "It could not be decoded, so the original bytes are returned."
+                ),
             ),
             image: ImageData {
                 mime: mime.to_string(),
@@ -71,7 +137,6 @@ pub(super) fn read_image(name: &str, mime: &str, bytes: &[u8], detail: &str) -> 
         },
     }
 }
-
 /// 解码并压缩为 JPEG；返回原始宽高与压缩后的字节。
 fn compress(bytes: &[u8], orig_len: u64) -> Result<(u32, u32, Vec<u8>), image::ImageError> {
     let img = image::load_from_memory(bytes)?;
@@ -122,7 +187,7 @@ mod tests {
     #[test]
     fn high_detail_compresses_large_image_to_jpeg_within_edge() {
         let bytes = png_bytes(1024, 256);
-        let out = read_image("big.png", "image/png", &bytes, "high");
+        let out = read_image(Lang::Zh, "big.png", "image/png", &bytes, "high");
         assert_eq!(out.image.mime, "image/jpeg");
         assert!(
             out.text.contains("图片已读取并压缩：big.png (1024×256 px"),
@@ -160,7 +225,7 @@ mod tests {
     #[test]
     fn small_image_is_not_upscaled() {
         let bytes = png_bytes(64, 48);
-        let out = read_image("small.png", "image/png", &bytes, "high");
+        let out = read_image(Lang::Zh, "small.png", "image/png", &bytes, "high");
         assert!(
             out.text.contains("(64×48 px"),
             "不放大，仍报告原始宽高: {}",
@@ -172,7 +237,7 @@ mod tests {
     #[test]
     fn original_detail_keeps_raw_bytes_and_mime() {
         let bytes = png_bytes(100, 80);
-        let out = read_image("orig.png", "image/png", &bytes, "original");
+        let out = read_image(Lang::Zh, "orig.png", "image/png", &bytes, "original");
         assert_eq!(out.image.mime, "image/png");
         assert!(
             out.text
@@ -191,7 +256,7 @@ mod tests {
     #[test]
     fn svg_is_always_original_with_zero_dims() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#;
-        let out = read_image("pic.svg", "image/svg+xml", svg, "high");
+        let out = read_image(Lang::Zh, "pic.svg", "image/svg+xml", svg, "high");
         assert_eq!(out.image.mime, "image/svg+xml");
         assert!(
             out.text.contains("[图片已读取：pic.svg (原始 "),
@@ -205,7 +270,7 @@ mod tests {
     #[test]
     fn undecodable_image_falls_back_to_raw_bytes() {
         let garbage = b"not an image at all";
-        let out = read_image("bad.png", "image/png", garbage, "high");
+        let out = read_image(Lang::Zh, "bad.png", "image/png", garbage, "high");
         assert_eq!(out.image.mime, "image/png", "回退时用扩展名对应的 mime");
         assert!(
             out.text.contains("未能解码，按原始字节回传"),

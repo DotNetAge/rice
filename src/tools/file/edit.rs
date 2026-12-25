@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
+use crate::lang::{Lang, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -20,7 +21,13 @@ use super::{
     parse_args,
 };
 
-const DESC: &str = "在文件中替换文本（old_string → new_string）。\n\n同一文件的连续编辑无需重复 read；多处替换用 replace_all 或 limit（-1 全部、>0 前 N 次）。old_string 必须与文件内容完全一致（复制时去掉行号与前缀制表符）；匹配按精确 → 弯引号归一 → 末尾换行容错三层降级，多处命中且未设 replace_all/limit 会列出各行行号并拒绝。建文件用 write，删除文件用 bash。";
+const DESC_ZH: &str = "在文件中替换文本（old_string → new_string）。\n\n同一文件的连续编辑无需重复 read；多处替换用 replace_all 或 limit（-1 全部、>0 前 N 次）。old_string 必须与文件内容完全一致（复制时去掉行号与前缀制表符）；匹配按精确 → 弯引号归一 → 末尾换行容错三层降级，多处命中且未设 replace_all/limit 会列出各行行号并拒绝。建文件用 write，删除文件用 bash。";
+
+const DESC_EN: &str = "Replace text in a file (old_string -> new_string).\n\nConsecutive edits to the same file need no extra read; use replace_all or limit for multiple occurrences (-1 for all, >0 for the first N). old_string must match the file content exactly (strip line numbers and the leading tab when copying); matching degrades in three steps: exact, then curly-quote normalization, then trailing-newline tolerance. Multiple hits without replace_all/limit list the line numbers and are rejected. Use write to create a file and bash to delete one.";
+
+fn desc(lang: Lang) -> &'static str {
+    pick(lang, DESC_ZH, DESC_EN)
+}
 
 #[derive(Deserialize)]
 struct EditArgs {
@@ -150,6 +157,7 @@ fn nearest_line(content: &str, needle: &str) -> Option<(usize, String)> {
 
 /// 生成替换处的 hunk（带前后 3 行上下文）与增删行数。
 fn render_diff(
+    lang: Lang,
     content: &str,
     matches: &[(usize, usize)],
     count: usize,
@@ -196,7 +204,11 @@ fn render_diff(
             diff.push_str(&format!(" {line}\n"));
         }
         if diff.chars().count() > 4000 {
-            diff.push_str("…（diff 过长已省略剩余部分）\n");
+            diff.push_str(pick(
+                lang,
+                "…（diff 过长已省略剩余部分）\n",
+                "… (diff too long, remaining part omitted)\n",
+            ));
             break;
         }
     }
@@ -209,19 +221,19 @@ impl Tool for EditTool {
         "edit"
     }
 
-    fn description(&self) -> &str {
-        DESC
+    fn description(&self, lang: Lang) -> &str {
+        desc(lang)
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "file_path": {"type": "string", "description": "要编辑的文件路径（相对工作目录或绝对路径）；别名 filePath / filepath / path"},
-                "old_string": {"type": "string", "description": "要替换的原文（必须非空且与文件内容完全一致）"},
-                "new_string": {"type": "string", "description": "替换后的文本，可为空字符串（删除原文）"},
-                "replace_all": {"type": "boolean", "description": "是否替换全部出现，默认 false"},
-                "limit": {"type": "integer", "description": "只替换前 N 次（-1 表示全部）；设置时覆盖 replace_all；0 或小于 -1 非法"}
+                "file_path": {"type": "string", "description": pick(lang, "要编辑的文件路径（相对工作目录或绝对路径）；别名 filePath / filepath / path", "File to edit (relative to the working directory, or absolute); aliases: filePath / filepath / path")},
+                "old_string": {"type": "string", "description": pick(lang, "要替换的原文（必须非空且与文件内容完全一致）", "Exact text to replace (must be non-empty and match the file content exactly)")},
+                "new_string": {"type": "string", "description": pick(lang, "替换后的文本，可为空字符串（删除原文）", "Replacement text; may be empty (deletes the original)")},
+                "replace_all": {"type": "boolean", "description": pick(lang, "是否替换全部出现，默认 false", "Replace every occurrence; defaults to false")},
+                "limit": {"type": "integer", "description": pick(lang, "只替换前 N 次（-1 表示全部）；设置时覆盖 replace_all；0 或小于 -1 非法", "Replace only the first N occurrences (-1 means all); overrides replace_all when set; 0 or anything below -1 is invalid")}
             },
             "required": ["file_path", "old_string", "new_string"]
         })
@@ -229,27 +241,35 @@ impl Tool for EditTool {
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         let raw_args = args.clone();
-        let args: EditArgs = parse_args("edit", &self.parameters(), &args)?;
+        let args: EditArgs = parse_args(cx.lang(), "edit", &self.parameters(cx.lang()), &args)?;
         if cx.is_cancelled() {
-            return Err(error::cancelled("edit").into());
+            return Err(error::cancelled(cx.lang(), "edit").into());
         }
         if args.old_string.is_empty() {
-            return Err(error::invalid_value(
+            return Err(error::invalid_value(cx.lang(), 
                 "edit",
                 "old_string",
                 "\"\"",
-                "old_string 不能为空；新建文件请用 write，编辑请提供要替换的原文",
+                pick(
+                    cx.lang(),
+                    "old_string 不能为空；新建文件请用 write，编辑请提供要替换的原文",
+                    "old_string must not be empty; use write to create a file, or pass the text to be replaced",
+                ),
             )
             .into());
         }
         if let Some(limit) = args.limit
             && (limit == 0 || limit < -1)
         {
-            return Err(error::invalid_value(
+            return Err(error::invalid_value(cx.lang(), 
                 "edit",
                 "limit",
                 &limit.to_string(),
-                "limit 取值只能是 -1（全部替换）或大于 0 的整数（前 N 次）；不设置时按 replace_all 决定",
+                pick(
+                    cx.lang(),
+                    "limit 取值只能是 -1（全部替换）或大于 0 的整数（前 N 次）；不设置时按 replace_all 决定",
+                    "limit must be -1 (replace all) or a positive integer (replace the first N); when omitted, replace_all decides",
+                ),
             )
             .into());
         }
@@ -268,21 +288,36 @@ impl Tool for EditTool {
         if !path.exists() {
             let not_found =
                 std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory");
-            return Err(error::file_error("编辑", &path, &not_found).into());
+            return Err(error::file_error(cx.lang(), pick(cx.lang(), "编辑", "edit"), &path, &not_found).into());
         }
         if path.is_dir() {
+            let lang = cx.lang();
             return Err(error::guide(
-                &format!("尝试编辑 \"{display}\"，但目标是一个目录"),
-                "目标路径是目录，无法按文件编辑",
-                "用 ls 查看目录内容并指定具体文件后重新调用",
+                lang,
+                &match lang {
+                    Lang::Zh => format!("尝试编辑 \"{display}\"，但目标是一个目录"),
+                    Lang::En => {
+                        format!("tried to edit \"{display}\", but the target is a directory")
+                    }
+                },
+                pick(
+                    lang,
+                    "目标路径是目录，无法按文件编辑",
+                    "the target path is a directory and cannot be edited as a file",
+                ),
+                pick(
+                    lang,
+                    "用 ls 查看目录内容并指定具体文件后重新调用",
+                    "list the directory with ls, pick a specific file, and call again",
+                ),
             )
             .into());
         }
-        check_stale_before_write(cx, &path, &display, "编辑")?;
+        check_stale_before_write(cx, &path, &display, pick(cx.lang(), "编辑", "edit"))?;
 
-        let bytes = std::fs::read(&path).map_err(|e| error::file_error("编辑", &path, &e))?;
+        let bytes = std::fs::read(&path).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "编辑", "edit"), &path, &e))?;
         let content = String::from_utf8(bytes).map_err(|_| {
-            error::guide(
+            error::guide(cx.lang(), 
                 &format!("尝试编辑 \"{display}\"，但文件不是合法 UTF-8 文本"),
                 "文件含非法 UTF-8 字节序列，无法按文本替换",
                 "用 write 覆盖，或告知用户该文件不是 UTF-8 文本",
@@ -312,15 +347,30 @@ impl Tool for EditTool {
         if matches.is_empty() {
             let total = line_count(&content);
             let cause = match nearest_line(&content, &args.old_string) {
-                Some((line_no, text)) => {
-                    format!("文件当前共 {total} 行；最接近的一行是第 {line_no} 行：{text}")
-                }
-                None => format!("文件当前共 {total} 行，没有任何一行与 old_string 接近"),
+                Some((line_no, text)) => match cx.lang() {
+                    Lang::Zh => format!("文件当前共 {total} 行；最接近的一行是第 {line_no} 行：{text}"),
+                    Lang::En => format!(
+                        "the file has {total} lines; the closest line is line {line_no}: {text}"
+                    ),
+                },
+                None => match cx.lang() {
+                    Lang::Zh => format!("文件当前共 {total} 行，没有任何一行与 old_string 接近"),
+                    Lang::En => format!("the file has {total} lines and none is close to old_string"),
+                },
             };
-            return Err(error::guide(
-                &format!("尝试编辑 \"{display}\"，但没有找到要替换的 old_string"),
+            return Err(error::guide(cx.lang(), 
+                &match cx.lang() {
+                    Lang::Zh => format!("尝试编辑 \"{display}\"，但没有找到要替换的 old_string"),
+                    Lang::En => format!(
+                        "tried to edit \"{display}\", but old_string was not found"
+                    ),
+                },
                 &cause,
-                "先用 read 查看文件当前内容（复制时去掉行号与前缀制表符），再用与文件完全一致的 old_string 重新调用",
+                pick(
+                    cx.lang(),
+                    "先用 read 查看文件当前内容（复制时去掉行号与前缀制表符），再用与文件完全一致的 old_string 重新调用",
+                    "read the file first (strip the line numbers and the leading tab when copying), then call again with an old_string that matches the file exactly",
+                ),
             )
             .into());
         }
@@ -330,13 +380,26 @@ impl Tool for EditTool {
                 .iter()
                 .map(|(start, _)| (content[..*start].matches('\n').count() + 1).to_string())
                 .collect();
-            return Err(error::guide(
-                &format!(
-                    "尝试编辑 \"{display}\"，但 old_string 出现了 {} 次（不唯一）",
-                    matches.len()
+            return Err(error::guide(cx.lang(), 
+                &match cx.lang() {
+                    Lang::Zh => format!(
+                        "尝试编辑 \"{display}\"，但 old_string 出现了 {} 次（不唯一）",
+                        matches.len()
+                    ),
+                    Lang::En => format!(
+                        "tried to edit \"{display}\", but old_string occurs {} time(s) and is not unique",
+                        matches.len()
+                    ),
+                },
+                &match cx.lang() {
+                    Lang::Zh => format!("出现位置：第 {} 行", lines.join("、")),
+                    Lang::En => format!("occurrences at line(s) {}", lines.join(", ")),
+                },
+                pick(
+                    cx.lang(),
+                    "扩大 old_string 的上下文使其唯一，或用 replace_all 替换全部，或用 limit 只替换前 N 次",
+                    "widen the old_string context so it is unique, or use replace_all to replace every occurrence, or use limit to replace only the first N",
                 ),
-                &format!("出现位置：第 {} 行", lines.join("、")),
-                "扩大 old_string 的上下文使其唯一，或用 replace_all 替换全部，或用 limit 只替换前 N 次",
             )
             .into());
         }
@@ -352,14 +415,16 @@ impl Tool for EditTool {
                 }
             }
         };
+        let all_label = pick(cx.lang(), "全部", "all");
+        let exact_label = pick(cx.lang(), "精确", "exact");
         let mode_label = match args.limit {
-            Some(-1) => "全部".to_string(),
+            Some(-1) => all_label.to_string(),
             Some(k) => format!("limit={k}"),
             None => {
                 if args.replace_all || matches.len() > 1 {
-                    "全部".to_string()
+                    all_label.to_string()
                 } else {
-                    "精确".to_string()
+                    exact_label.to_string()
                 }
             }
         };
@@ -374,7 +439,7 @@ impl Tool for EditTool {
         new_content.push_str(&content[cursor..]);
 
         atomic_write(&path, new_content.as_bytes())
-            .map_err(|e| error::file_error("编辑", &path, &e))?;
+            .map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "编辑", "edit"), &path, &e))?;
         if let Some(state) = file_state(cx) {
             let mtime = std::fs::metadata(&path)
                 .ok()
@@ -384,11 +449,16 @@ impl Tool for EditTool {
         }
 
         let new_total = line_count(&new_content);
-        let mut out = format!("已替换 {count} 处（模式：{mode_label}），文件共 {new_total} 行");
+        let mut out = match cx.lang() {
+            Lang::Zh => format!("已替换 {count} 处（模式：{mode_label}），文件共 {new_total} 行"),
+            Lang::En => format!(
+                "Replaced {count} occurrence(s) (mode: {mode_label}); the file now has {new_total} lines"
+            ),
+        };
         let inline_ok = content.len() <= self.limits.diff_inline_max
             && new_content.len() <= self.limits.diff_inline_max;
         if inline_ok {
-            let (diff, added, removed) = render_diff(&content, &matches, count, &args.new_string);
+            let (diff, added, removed) = render_diff(cx.lang(), &content, &matches, count, &args.new_string);
             out.push_str(&format!("\n[变更 +{added} -{removed} 行]\n{diff}"));
         } else {
             out.push_str("\n[变更：文件超过内联 diff 上限，diff 已省略；需要确认时用 read 查看]");
@@ -676,10 +746,10 @@ mod tests {
     async fn schema_and_budget() {
         let tool = EditTool::new(std::env::temp_dir());
         assert_eq!(tool.name(), "edit");
-        assert!(tool.description().chars().count() <= 1200);
+        assert!(tool.description(Lang::Zh).chars().count() <= 1200);
         assert!(!tool.supports_parallel(), "写类工具必须串行");
         assert_eq!(
-            tool.parameters()["required"],
+            tool.parameters(Lang::Zh)["required"],
             json!(["file_path", "old_string", "new_string"])
         );
     }

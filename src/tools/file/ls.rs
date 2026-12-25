@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
+use crate::lang::{Lang, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -16,7 +17,13 @@ use super::super::limits::FileLimits;
 use super::super::path::WorkDir;
 use super::{format_time, parse_args};
 
-const DESC: &str = "列出目录内容（类型、大小、修改时间、名称）。\n\n用于了解目录结构；需要按内容查找请用 grep，按文件名模式查找请用 glob。默认不递归、不显示隐藏文件；recursive=true 时递归 2 层。不跟随符号链接目录。";
+const DESC_ZH: &str = "列出目录内容（类型、大小、修改时间、名称）。\n\n用于了解目录结构；需要按内容查找请用 grep，按文件名模式查找请用 glob。默认不递归、不显示隐藏文件；recursive=true 时递归 2 层。不跟随符号链接目录。";
+
+const DESC_EN: &str = "List directory contents (type, size, modified time, name).\n\nUse it to understand the directory layout; use grep to search by content and glob to find by filename pattern. Not recursive and hides dotfiles by default; recursive=true walks 2 levels. Symlinked directories are not followed.";
+
+fn desc(lang: Lang) -> &'static str {
+    pick(lang, DESC_ZH, DESC_EN)
+}
 
 #[derive(Deserialize)]
 struct LsArgs {
@@ -106,17 +113,17 @@ impl Tool for LsTool {
         "ls"
     }
 
-    fn description(&self) -> &str {
-        DESC
+    fn description(&self, lang: Lang) -> &str {
+        desc(lang)
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "要列出的目录，默认工作目录"},
-                "recursive": {"type": "boolean", "description": "是否递归 2 层，默认 false"},
-                "show_hidden": {"type": "boolean", "description": "是否显示隐藏文件，默认 false"}
+                "path": {"type": "string", "description": pick(lang, "要列出的目录，默认工作目录", "Directory to list; defaults to the working directory")},
+                "recursive": {"type": "boolean", "description": pick(lang, "是否递归 2 层，默认 false", "Walk 2 levels recursively; defaults to false")},
+                "show_hidden": {"type": "boolean", "description": pick(lang, "是否显示隐藏文件，默认 false", "Show hidden files; defaults to false")}
             }
         })
     }
@@ -126,13 +133,13 @@ impl Tool for LsTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let args: LsArgs = parse_args("ls", &self.parameters(), &args)?;
+        let args: LsArgs = parse_args(cx.lang(), "ls", &self.parameters(cx.lang()), &args)?;
         if cx.is_cancelled() {
-            return Err(error::cancelled("ls").into());
+            return Err(error::cancelled(cx.lang(), "ls").into());
         }
         let dir = self
             .workdir
-            .resolve_dir(args.path.as_deref(), "列出目录")
+            .resolve_dir(cx.lang(), args.path.as_deref(), pick(cx.lang(), "列出目录", "list the directory"))
             .map_err(BoxError::from)?;
 
         let max_chars = self.limits.max_list_chars;
@@ -145,10 +152,10 @@ impl Tool for LsTool {
         let mut pending: Vec<(std::path::PathBuf, usize)> = vec![(dir.clone(), 0)];
         while let Some((current, depth)) = pending.pop() {
             if cx.is_cancelled() {
-                return Err(error::cancelled("ls").into());
+                return Err(error::cancelled(cx.lang(), "ls").into());
             }
             let entries = collect_entries(&current, args.show_hidden)
-                .map_err(|e| error::file_error("列出目录", &current, &e))?;
+                .map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "列出目录", "list the directory"), &current, &e))?;
             let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
             for entry in entries {
                 let child = current.join(&entry.name);
@@ -193,10 +200,26 @@ impl Tool for LsTool {
         }
         if truncated {
             out.push_str(&format!(
-                "[已截断：输出超过 {max_chars} 字符上限，请缩小范围（指定子目录或关闭 recursive）]\n"
+                "{}",
+                pick(
+                    cx.lang(),
+                    &format!(
+                        "[已截断：输出超过 {max_chars} 字符上限，请缩小范围（指定子目录或关闭 recursive）]\n"
+                    ),
+                    &format!(
+                        "[truncated: output exceeded the {max_chars}-character limit; narrow it (pick a subdirectory or turn off recursive)]\n"
+                    ),
+                )
             ));
         }
-        out.push_str(&format!("[共 {total} 项]"));
+        out.push_str(&format!(
+            "{}",
+            pick(
+                cx.lang(),
+                &format!("[共 {total} 项]"),
+                &format!("[{total} entries]"),
+            )
+        ));
         Ok(ToolResult::text(out))
     }
 }
@@ -290,10 +313,10 @@ mod tests {
         let tool = LsTool::new(std::env::temp_dir());
         assert_eq!(tool.name(), "ls");
         assert!(
-            tool.description().chars().count() <= 1200,
+            tool.description(Lang::Zh).chars().count() <= 1200,
             "description 预算 ≤1200"
         );
-        let schema = tool.parameters();
+        let schema = tool.parameters(Lang::Zh);
         assert_eq!(schema["type"], "object");
         assert!(schema["properties"]["path"].is_object());
         assert!(tool.supports_parallel(), "ls 是只读工具，应可并发");

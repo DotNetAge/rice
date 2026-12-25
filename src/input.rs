@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::lang::Lang;
+
 /// 工具向宿主要求外部输入的请求。
 ///
 /// 只描述「要问什么」，不描述「问到哪一步」——内核不持有任何与它相关的状态。
@@ -87,12 +89,16 @@ impl ExternalReply {
     }
 
     /// 转成回灌给模型的文本。宿主持有 `ExternalReply` 时用它造配对的那条 `role=tool` 消息。
-    pub fn as_tool_text(&self) -> String {
-        match (self.approved, self.answer.as_deref()) {
-            (true, Some(a)) => format!("用户已授权：{a}"),
-            (true, None) => "用户已授权".to_string(),
-            (false, Some(r)) => format!("用户未授权：{r}"),
-            (false, None) => "用户未授权".to_string(),
+    pub fn as_tool_text(&self, lang: Lang) -> String {
+        match (self.approved, self.answer.as_deref(), lang) {
+            (true, Some(a), Lang::Zh) => format!("用户已授权：{a}"),
+            (true, Some(a), Lang::En) => format!("The user approved: {a}"),
+            (true, None, Lang::Zh) => "用户已授权".to_string(),
+            (true, None, Lang::En) => "The user approved.".to_string(),
+            (false, Some(r), Lang::Zh) => format!("用户未授权：{r}"),
+            (false, Some(r), Lang::En) => format!("The user denied: {r}"),
+            (false, None, Lang::Zh) => "用户未授权".to_string(),
+            (false, None, Lang::En) => "The user denied.".to_string(),
         }
     }
 }
@@ -128,14 +134,14 @@ mod tests {
         assert!(ExternalReply::approve().approved);
         assert!(!ExternalReply::cancel().approved);
         assert_eq!(
-            ExternalReply::answer("用 Redis").as_tool_text(),
+            ExternalReply::answer("用 Redis").as_tool_text(Lang::Zh),
             "用户已授权：用 Redis"
         );
         assert_eq!(
-            ExternalReply::deny("不许写系统目录").as_tool_text(),
+            ExternalReply::deny("不许写系统目录").as_tool_text(Lang::Zh),
             "用户未授权：不许写系统目录"
         );
-        assert_eq!(ExternalReply::cancel().as_tool_text(), "用户未授权");
+        assert_eq!(ExternalReply::cancel().as_tool_text(Lang::Zh), "用户未授权");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::stream;
 use ratom::{
-    Agent, BoxError, ChatRequest, Chunk, Event, ExternalInputRequest, Llm, LlmError, LlmStream,
+    Agent, BoxError, ChatRequest, Lang, Chunk, Event, ExternalInputRequest, Llm, LlmError, LlmStream,
     Message, Outcome, RunCx, Tool, ToolCallDelta, ToolResult, Toolbox, Usage,
 };
 use serde_json::{Value, json};
@@ -31,11 +31,11 @@ impl Tool for WordCount {
         "word_count"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self, _lang: Lang) -> &str {
         "统计一段文本的字符数与词数"
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, _lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {
@@ -65,11 +65,11 @@ impl Tool for ReadFile {
         "read_file"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self, _lang: Lang) -> &str {
         "读取允许目录内的文本文件（最多返回 2000 个字符）"
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, _lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {
@@ -118,11 +118,11 @@ impl Tool for DeleteFile {
         "delete_file"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self, _lang: Lang) -> &str {
         "删除指定文件（高风险操作，需要用户授权）"
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, _lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {

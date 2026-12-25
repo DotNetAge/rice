@@ -53,6 +53,7 @@ ratom = { version = "0.1.0", default-features = false }
 | `.registry(Registry)` | 注入控制平面（`control`），运行即登记 |
 | `.run_id(id)` | 指定本次运行 ID，默认自动生成 `rt-<16 hex>` |
 | `.cancel(Cancel)` | 外部取消令牌 |
+| `.use_zh()` | 模型面文案改用中文（不调用即英文，见[模型面文案](#十八模型面文案)） |
 
 ## 四、Outcome 两态
 
@@ -395,7 +396,22 @@ let out = Agent::ask("按技能给出的步骤做事")
 - 上下文压缩：会话历史只追加，不截断、不淘汰、不改写。供应商 KV/前缀缓存以历史不可变为前提；token 控制只发生在进历史之前（预算、上限、重复调用闸门）
 - 多供应商 SDK：内置一种协议（OpenAI 兼容 SSE），其余后端实现 `Llm` trait
 
-## 十八、配套示例
+## 十八、模型面文案
+
+发给模型的文本有英文（`Lang::En`）与中文（`Lang::Zh`）两套：工具描述、参数 schema 的 `description`、错误回执、结果标记（`[共 N 项]`、`[已截断 …]` 一类）。默认英文，一次链式调用切中文：
+
+```rust
+let out = Agent::ask("…").tool(Bash::new()).use_zh().run().await?;
+```
+
+- 语言在构造期决定，之后的每次 `run()` 都用它；不做运行期热切换。
+- 库不推断「哪种模型配哪种语言」：模型命名、网关改写、新模型出现都是应用端知识，库只提供两套文字和一个开关。中文模型调 `use_zh()`，英文模型不调。
+- 自定义 `Tool` 的 `description(&self, lang)` / `parameters(&self, lang)` 收 `Lang`，由实现自己决定是否两套。
+- CLI 输出、`Error` 的 `Display`、日志属宿主可见面，不进模型上下文，不做双语。
+
+设计口径见 [DESIGN-LANG.md](DESIGN-LANG.md)。
+
+## 十九、配套示例
 
 | 示例 | 内容 | 运行 |
 |---|---|---|

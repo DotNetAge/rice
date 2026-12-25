@@ -22,13 +22,14 @@ use crate::input::ExternalInputRequest;
 #[cfg(feature = "openai")]
 use crate::llm::OpenAi;
 use crate::llm::{ChatRequest, Chunk, Llm};
+use crate::lang::{Lang, pick};
 use crate::message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage};
 #[cfg(feature = "control")]
 use crate::runtime::Registry;
 use crate::runtime::{RunId, new_run_id};
 use crate::session::{MemorySession, Session};
 use crate::tool::{
-    ImageData, TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER, Tool, ToolExecutor, ToolResult, Toolbox,
+    ImageData, TOOL_RESULT_MAX_CHARS, truncate_marker, Tool, ToolExecutor, ToolResult, Toolbox,
     truncate_middle,
 };
 
@@ -55,8 +56,11 @@ type EventFn = Arc<dyn Fn(Event) + Send + Sync>;
 /// 不设上界时一个异常 index 就能让累积器按它扩容到任意大小。
 const MAX_TOOL_CALLS_PER_TURN: usize = 64;
 
-/// 孤儿 `tool_call` 的补位文案。模型可见，逐字固定。
+/// 孤儿 `tool_call` 的补位文案（中文 pack）。模型可见，逐字固定。
 const MISSING_TOOL_RESULT: &str = "工具调用未执行: 会话在结果返回前中断";
+
+/// 孤儿 `tool_call` 的补位文案（英文 pack）。
+const MISSING_TOOL_RESULT_EN: &str = "tool call not executed: the session was interrupted before the result arrived";
 
 /// 一次运行的终局结果：拿到答案，或者没拿到但停下了。
 ///
@@ -163,6 +167,7 @@ pub struct Agent {
     max_iterations: usize,
     thinking: bool,
     echo_reasoning: bool,
+    lang: Lang,
 
     llm: Option<Box<dyn Llm>>,
     executor: Option<Box<dyn ToolExecutor>>,
@@ -207,6 +212,7 @@ impl Agent {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             thinking: DEFAULT_THINKING,
             echo_reasoning: DEFAULT_ECHO_REASONING,
+            lang: Lang::default(),
             llm: None,
             executor: None,
             hooks: Vec::new(),
@@ -246,6 +252,15 @@ impl Agent {
         let mut all: Vec<Message> = messages.into_iter().collect();
         all.extend(std::mem::take(&mut self.history));
         self.history = all;
+        self
+    }
+
+    /// 模型面文案改用中文：工具描述、参数 schema、错误回执全部换成中文。
+    ///
+    /// 不调用即英文（默认）。知道自己跑中文模型就调这一次，不用传参数。
+    #[must_use]
+    pub fn use_zh(mut self) -> Self {
+        self.lang = Lang::Zh;
         self
     }
 
@@ -392,6 +407,7 @@ impl Agent {
             max_iterations,
             thinking,
             echo_reasoning,
+            lang,
             llm,
             executor,
             hooks,
@@ -431,7 +447,7 @@ impl Agent {
             }
         };
 
-        let cx = RunCx::new(cancel.clone(), values, run_id.clone());
+        let cx = RunCx::new(cancel.clone(), values, run_id.clone(), lang);
         #[cfg(feature = "control")]
         let entry = match &registry {
             Some(reg) => Some(
@@ -538,7 +554,7 @@ async fn exec_loop(
         .map_err(|e| Failure::new(e, Arc::from(Vec::new())))?;
     // 已提交游标：system 位（有则 1）+ 会话里已提交的部分。
     let mut committed = committed_base;
-    let tools: Vec<ToolSpec> = exec.tools();
+    let tools: Vec<ToolSpec> = exec.tools(cx.lang());
     let mut usage = Usage::default();
     let mut last_abort: Option<String> = None;
     let mut loop_err: Option<Error> = None;
@@ -670,7 +686,13 @@ async fn exec_loop(
                     let batch_start = Instant::now();
                     let futs = calls.iter().map(|call| {
                         let parsed =
-                            parse_args(&call.arguments).map_err(|e| format!("参数解析失败: {e}"));
+                            parse_args(&call.arguments)
+                            .map_err(|e| {
+                            format!(
+                                "{}: {e}",
+                                crate::lang::pick(cx.lang(), "参数解析失败", "could not parse arguments")
+                            )
+                        });
                         async move { exec_one(exec, cx, &call.name, parsed).await }
                     });
                     let outcomes = futures::future::join_all(futs).await;
@@ -682,6 +704,7 @@ async fn exec_loop(
                     for (call, outcome) in calls.iter().zip(outcomes) {
                         let applied = apply_outcome(
                             cfg,
+                            cx.lang(),
                             &mut messages,
                             &mut pending_images,
                             call,
@@ -707,7 +730,12 @@ async fn exec_loop(
                         exec,
                         cx,
                         &call.name,
-                        parsed.map_err(|e| format!("参数解析失败: {e}")),
+                        parsed.map_err(|e| {
+                            format!(
+                                "{}: {e}",
+                                crate::lang::pick(cx.lang(), "参数解析失败", "could not parse arguments")
+                            )
+                        }),
                     )
                     .await;
                     if matches!(outcome, CallOutcome::Cancelled) {
@@ -716,6 +744,7 @@ async fn exec_loop(
                     }
                     let applied = apply_outcome(
                         cfg,
+                        cx.lang(),
                         &mut messages,
                         &mut pending_images,
                         call,
@@ -842,7 +871,7 @@ fn panic_guide(tool: &str, payload: &(dyn std::any::Any + Send)) -> String {
         .map(|s| (*s).to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "未知 panic".to_string());
-    crate::tools::error::guide_short(
+    crate::tools::error::guide_short(Lang::Zh, 
         &format!("执行 {tool} 时发生内部错误（panic: {detail}）"),
         "不要重试同一调用；换一种方式完成，或告知用户该工具异常",
     )
@@ -860,6 +889,7 @@ enum Applied {
 /// 由本轮结束时（或提前退出前）统一追加为一条 user 消息。
 fn apply_outcome(
     cfg: &RunCfg,
+    lang: Lang,
     messages: &mut Vec<Message>,
     pending_images: &mut Vec<ImageData>,
     call: &ToolCall,
@@ -876,7 +906,7 @@ fn apply_outcome(
         }
         CallOutcome::Done(result) => {
             let ToolResult { text, images, .. } = result;
-            let text = truncate_middle(&text, TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER);
+            let text = truncate_middle(&text, TOOL_RESULT_MAX_CHARS, truncate_marker(lang));
             emit_with(&cfg.on_event, || Event::ToolExecEnd {
                 name: call.name.clone(),
                 call_id: call.id.clone(),
@@ -890,7 +920,7 @@ fn apply_outcome(
             Applied::Continue
         }
         CallOutcome::Failed(err_text) => {
-            let event_error = truncate_middle(&err_text, TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER);
+            let event_error = truncate_middle(&err_text, TOOL_RESULT_MAX_CHARS, truncate_marker(lang));
             emit_with(&cfg.on_event, || Event::ToolExecEnd {
                 name: call.name.clone(),
                 call_id: call.id.clone(),
@@ -899,8 +929,11 @@ fn apply_outcome(
                 result: String::new(),
                 error: Some(event_error),
             });
-            let full = format!("工具执行失败: {err_text}");
-            let capped = truncate_middle(&full, TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER);
+            let full = format!(
+                "{}{err_text}",
+                pick(lang, "工具执行失败: ", "Tool failed: ")
+            );
+            let capped = truncate_middle(&full, TOOL_RESULT_MAX_CHARS, truncate_marker(lang));
             append_message(&cfg.on_event, messages, Message::tool(&call.id, capped));
             Applied::Continue
         }
@@ -984,7 +1017,7 @@ fn commit(
 /// 所以这里按"assistant 拥有它的工具结果"重排：每个 assistant 后面紧跟其
 /// `tool_call` 对应的结果（缺的补一条说明性消息），其余消息保持相对顺序，
 /// 无出处的 `tool` 消息丢弃。只作用于请求副本，不改内核 `messages`。
-fn normalize_tool_pairs(messages: &[Message]) -> Vec<Message> {
+fn normalize_tool_pairs(messages: &[Message], lang: crate::lang::Lang) -> Vec<Message> {
     use std::collections::HashMap;
 
     let mut results: HashMap<&str, &Message> = HashMap::new();
@@ -1007,7 +1040,10 @@ fn normalize_tool_pairs(messages: &[Message]) -> Vec<Message> {
             for call in &msg.tool_calls {
                 match results.get(call.id.as_str()) {
                     Some(result) => out.push((*result).clone()),
-                    None => out.push(Message::tool(&call.id, MISSING_TOOL_RESULT)),
+                    None => out.push(Message::tool(
+                        &call.id,
+                        crate::lang::pick(lang, MISSING_TOOL_RESULT, MISSING_TOOL_RESULT_EN),
+                    )),
                 }
             }
         }
@@ -1084,7 +1120,7 @@ async fn round_once(
 ) -> Result<(Message, String, Option<Usage>), Error> {
     let req = ChatRequest {
         model: cfg.model.clone(),
-        messages: normalize_tool_pairs(messages),
+        messages: normalize_tool_pairs(messages, cx.lang()),
         tools: tools.to_vec(),
         temperature: cfg.temperature,
         thinking: cfg.thinking,
@@ -1596,10 +1632,10 @@ mod tests {
         fn name(&self) -> &str {
             "echo"
         }
-        fn description(&self) -> &str {
+        fn description(&self, _lang: Lang) -> &str {
             "回显文本"
         }
-        fn parameters(&self) -> Value {
+        fn parameters(&self, _lang: Lang) -> Value {
             json!({
                 "type": "object",
                 "properties": {"text": {"type": "string"}},
@@ -1624,10 +1660,10 @@ mod tests {
         fn name(&self) -> &str {
             "fail"
         }
-        fn description(&self) -> &str {
+        fn description(&self, _lang: Lang) -> &str {
             "总是失败"
         }
-        fn parameters(&self) -> Value {
+        fn parameters(&self, _lang: Lang) -> Value {
             json!({"type": "object"})
         }
         async fn execute(&self, _cx: &RunCx, _args: Value) -> Result<ToolResult, BoxError> {
@@ -1642,10 +1678,10 @@ mod tests {
         fn name(&self) -> &str {
             "ask_permission"
         }
-        fn description(&self) -> &str {
+        fn description(&self, _lang: Lang) -> &str {
             "请求安全授权（停下来等宿主决定）"
         }
-        fn parameters(&self) -> Value {
+        fn parameters(&self, _lang: Lang) -> Value {
             json!({"type": "object", "properties": {"action": {"type": "string"}}})
         }
         async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
@@ -2098,6 +2134,7 @@ mod tests {
 
         let mock = MockLlm::new(vec![content_chunks("ok")]);
         let out = Agent::ask("看图说话")
+            .use_zh()
             .system("你是测试助手")
             .tool(Bash::new())
             .image(img.clone())
@@ -2302,7 +2339,7 @@ mod tests {
             Message::tool("ghost", "凭空出现"),
             Message::user("继续"),
         ];
-        let out = normalize_tool_pairs(&msgs);
+        let out = normalize_tool_pairs(&msgs, crate::lang::Lang::Zh);
         let roles: Vec<Role> = out.iter().map(|m| m.role).collect();
         assert_eq!(
             roles,
@@ -2328,7 +2365,7 @@ mod tests {
             Message::tool("c1", "输出"),
             Message::user("继续"),
         ];
-        assert_eq!(normalize_tool_pairs(&msgs), msgs);
+        assert_eq!(normalize_tool_pairs(&msgs, crate::lang::Lang::Zh), msgs);
     }
 
     #[tokio::test]
@@ -2397,7 +2434,7 @@ mod tests {
             content_chunks("done"),
         ]);
         let (events, sink) = recorder();
-        let out = Agent::ask("hi")
+        let out = Agent::ask("hi").use_zh()
             .tool(echo)
             .llm(mock.clone())
             .max_iterations(3)
@@ -2450,7 +2487,7 @@ mod tests {
             content_chunks("done"),
         ]);
         let (events, sink) = recorder();
-        let out = Agent::ask("hi")
+        let out = Agent::ask("hi").use_zh()
             .tool(echo)
             .llm(mock.clone())
             .on_event(sink)
@@ -2511,7 +2548,7 @@ mod tests {
             content_chunks("done"),
         ]);
         let (events, sink) = recorder();
-        let out = Agent::ask("hi")
+        let out = Agent::ask("hi").use_zh()
             .tool(FailTool)
             .llm(mock.clone())
             .on_event(sink)
@@ -3437,10 +3474,10 @@ mod tests {
             fn name(&self) -> &str {
                 "cancel_me"
             }
-            fn description(&self) -> &str {
+            fn description(&self, _lang: Lang) -> &str {
                 "取消本次运行"
             }
-            fn parameters(&self) -> Value {
+            fn parameters(&self, _lang: Lang) -> Value {
                 json!({"type": "object"})
             }
             async fn execute(&self, _cx: &RunCx, _args: Value) -> Result<ToolResult, BoxError> {
@@ -3457,10 +3494,10 @@ mod tests {
             fn name(&self) -> &str {
                 "count"
             }
-            fn description(&self) -> &str {
+            fn description(&self, _lang: Lang) -> &str {
                 "记录调用次数"
             }
-            fn parameters(&self) -> Value {
+            fn parameters(&self, _lang: Lang) -> Value {
                 json!({"type": "object"})
             }
             async fn execute(&self, _cx: &RunCx, _args: Value) -> Result<ToolResult, BoxError> {
@@ -3513,10 +3550,10 @@ mod tests {
         fn name(&self) -> &str {
             "pic"
         }
-        fn description(&self) -> &str {
+        fn description(&self, _lang: Lang) -> &str {
             "返回一张图片附件"
         }
-        fn parameters(&self) -> Value {
+        fn parameters(&self, _lang: Lang) -> Value {
             json!({"type": "object"})
         }
         async fn execute(&self, _cx: &RunCx, _args: Value) -> Result<ToolResult, BoxError> {
@@ -3670,10 +3707,10 @@ mod tests {
             fn name(&self) -> &str {
                 "cancel_now"
             }
-            fn description(&self) -> &str {
+            fn description(&self, _lang: Lang) -> &str {
                 "触发取消"
             }
-            fn parameters(&self) -> Value {
+            fn parameters(&self, _lang: Lang) -> Value {
                 json!({"type": "object"})
             }
             async fn execute(&self, _cx: &RunCx, _args: Value) -> Result<ToolResult, BoxError> {
@@ -3713,10 +3750,10 @@ mod tests {
         fn name(&self) -> &str {
             "big"
         }
-        fn description(&self) -> &str {
+        fn description(&self, _lang: Lang) -> &str {
             "返回超长文本"
         }
-        fn parameters(&self) -> Value {
+        fn parameters(&self, _lang: Lang) -> Value {
             json!({"type": "object"})
         }
         async fn execute(&self, _cx: &RunCx, _args: Value) -> Result<ToolResult, BoxError> {
@@ -3763,11 +3800,14 @@ mod tests {
             &text[text.len().saturating_sub(20)..]
         );
         assert!(
-            text.contains("…已截断"),
+            text.contains("…truncated"),
             "应带截断标记: {}",
             &text[..60.min(text.len())]
         );
-        assert!(text.contains("请缩小范围后重试…"), "标记应带下一步指引");
+        assert!(
+            text.contains("narrow the range and retry"),
+            "标记应带下一步指引"
+        );
         // ToolExecEnd.result 同步截断
         let ended: Vec<String> = events
             .lock()
@@ -3796,10 +3836,10 @@ mod tests {
         fn name(&self) -> &str {
             "panic_tool"
         }
-        fn description(&self) -> &str {
+        fn description(&self, _lang: Lang) -> &str {
             "panic 测试"
         }
-        fn parameters(&self) -> Value {
+        fn parameters(&self, _lang: Lang) -> Value {
             json!({"type": "object"})
         }
         async fn execute(&self, _cx: &RunCx, _args: Value) -> Result<ToolResult, BoxError> {
@@ -3814,7 +3854,7 @@ mod tests {
             content_chunks("我恢复了"),
         ]);
         let (events, sink) = recorder();
-        let out = Agent::ask("hi")
+        let out = Agent::ask("hi").use_zh()
             .tool(PanicTool)
             .llm(mock)
             .on_event(sink)
@@ -3863,10 +3903,10 @@ mod tests {
         fn name(&self) -> &str {
             self.name
         }
-        fn description(&self) -> &str {
+        fn description(&self, _lang: Lang) -> &str {
             "并发测试工具"
         }
-        fn parameters(&self) -> Value {
+        fn parameters(&self, _lang: Lang) -> Value {
             json!({"type": "object"})
         }
         fn supports_parallel(&self) -> bool {
@@ -3894,10 +3934,10 @@ mod tests {
         fn name(&self) -> &str {
             "ser"
         }
-        fn description(&self) -> &str {
+        fn description(&self, _lang: Lang) -> &str {
             "串行屏障工具"
         }
-        fn parameters(&self) -> Value {
+        fn parameters(&self, _lang: Lang) -> Value {
             json!({"type": "object"})
         }
         async fn execute(&self, _cx: &RunCx, _args: Value) -> Result<ToolResult, BoxError> {
@@ -4000,7 +4040,7 @@ mod tests {
             }]),
         ];
         assert_eq!(
-            normalize_tool_pairs(&msgs),
+            normalize_tool_pairs(&msgs, crate::lang::Lang::Zh),
             msgs,
             "assistant(tool_calls) → tool → user(images) 重排后顺序不变"
         );

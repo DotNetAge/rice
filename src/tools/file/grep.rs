@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use web_time::Instant;
 
 use crate::context::RunCx;
+use crate::lang::{Lang, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -18,7 +19,13 @@ use super::super::limits::FileLimits;
 use super::super::path::{self, WorkDir};
 use super::parse_args;
 
-const DESC: &str = "按正则搜索文件内容。\n\n支持 include/exclude（glob 过滤文件）、output_mode（content / files_with_matches / count）、ignore_case、context（前后行）、head_limit 与 offset 分页。默认 smart-case（模式不含大写才忽略大小写）；跳过隐藏目录与重目录（.git / node_modules / target 等）以及超过 1 MiB 的单个文件。需要按文件名查找请用 glob；搜索结果不完整时会明确标注 [未搜完] 或 [跳过 N 个超大文件]。";
+const DESC_ZH: &str = "按正则搜索文件内容。\n\n支持 include/exclude（glob 过滤文件）、output_mode（content / files_with_matches / count）、ignore_case、context（前后行）、head_limit 与 offset 分页。默认 smart-case（模式不含大写才忽略大小写）；跳过隐藏目录与重目录（.git / node_modules / target 等）以及超过 1 MiB 的单个文件。需要按文件名查找请用 glob；搜索结果不完整时会明确标注 [未搜完] 或 [跳过 N 个超大文件]。";
+
+const DESC_EN: &str = "Search file contents by regular expression.\n\nSupports include/exclude (glob file filters), output_mode (content / files_with_matches / count), ignore_case, context (surrounding lines), and head_limit with offset for paging. Smart-case by default (case-insensitive unless the pattern has an uppercase letter); hidden and heavy directories (.git / node_modules / target etc.) and single files over 1 MiB are skipped. To find files by name use glob; incomplete results are explicitly marked [not finished] or [skipped N oversized files].";
+
+fn desc(lang: Lang) -> &'static str {
+    pick(lang, DESC_ZH, DESC_EN)
+}
 
 const MAX_LINE_CHARS: usize = 500;
 
@@ -70,31 +77,38 @@ impl GrepTool {
     }
 }
 
-fn compile_glob(tool_arg: &str, pattern: &str) -> Result<GlobMatcher, String> {
+fn compile_glob(lang: Lang, tool_arg: &str, pattern: &str) -> Result<GlobMatcher, String> {
     GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
         .map(|g| g.compile_matcher())
         .map_err(|e| {
             error::invalid_value(
+                lang,
                 "grep",
                 tool_arg,
                 &format!("\"{pattern}\""),
-                &format!(
-                    "{} 必须是合法 glob 模式（如 *.rs、src/**/*.rs）；解析失败：{e}",
-                    tool_arg
-                ),
+                &match lang {
+                    Lang::Zh => format!(
+                        "{} 必须是合法 glob 模式（如 *.rs、src/**/*.rs）；解析失败：{e}",
+                        tool_arg
+                    ),
+                    Lang::En => format!(
+                        "{} must be a valid glob (e.g. *.rs, src/**/*.rs); parse failed: {e}",
+                        tool_arg
+                    ),
+                },
             )
         })
 }
 
 /// 单行裁剪：超过 500 字符截断并标注。
-fn clip_line(line: &str) -> String {
+fn clip_line(lang: Lang, line: &str) -> String {
     if line.chars().count() <= MAX_LINE_CHARS {
         line.to_string()
     } else {
         let mut out: String = line.chars().take(MAX_LINE_CHARS).collect();
-        out.push_str(" [行过长已截断]");
+        out.push_str(pick(lang, " [行过长已截断]", " [line truncated]"));
         out
     }
 }
@@ -109,25 +123,25 @@ impl Tool for GrepTool {
         "grep"
     }
 
-    fn description(&self) -> &str {
-        DESC
+    fn description(&self, lang: Lang) -> &str {
+        desc(lang)
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "正则表达式（rust regex 语法）"},
-                "path": {"type": "string", "description": "搜索目录，默认工作目录"},
-                "include": {"type": "string", "description": "只搜索匹配该 glob 的文件，如 *.rs"},
-                "exclude": {"type": "string", "description": "跳过匹配该 glob 的文件，如 *.min.js"},
-                "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "description": "输出形式，默认 content"},
-                "ignore_case": {"type": "boolean", "description": "是否忽略大小写；缺省为 smart-case（模式不含大写才忽略）"},
-                "context": {"type": "integer", "description": "同时显示前后 N 行上下文"},
-                "context_before": {"type": "integer", "description": "显示前 N 行上下文，覆盖 context"},
-                "context_after": {"type": "integer", "description": "显示后 N 行上下文，覆盖 context"},
-                "head_limit": {"type": "integer", "description": "最多返回多少条命中，默认 100"},
-                "offset": {"type": "integer", "description": "跳过前 N 条命中，与 head_limit 配合分页"}
+                "pattern": {"type": "string", "description": pick(lang, "正则表达式（rust regex 语法）", "Regular expression (Rust regex syntax)")},
+                "path": {"type": "string", "description": pick(lang, "搜索目录，默认工作目录", "Directory to search; defaults to the working directory")},
+                "include": {"type": "string", "description": pick(lang, "只搜索匹配该 glob 的文件，如 *.rs", "Only search files matching this glob, e.g. *.rs")},
+                "exclude": {"type": "string", "description": pick(lang, "跳过匹配该 glob 的文件，如 *.min.js", "Skip files matching this glob, e.g. *.min.js")},
+                "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "description": pick(lang, "输出形式，默认 content", "Output form; defaults to content")},
+                "ignore_case": {"type": "boolean", "description": pick(lang, "是否忽略大小写；缺省为 smart-case（模式不含大写才忽略）", "Ignore case; defaults to smart-case (ignored unless the pattern has an uppercase letter)")},
+                "context": {"type": "integer", "description": pick(lang, "同时显示前后 N 行上下文", "Show N surrounding lines of context")},
+                "context_before": {"type": "integer", "description": pick(lang, "显示前 N 行上下文，覆盖 context", "Show N lines of leading context, overriding context")},
+                "context_after": {"type": "integer", "description": pick(lang, "显示后 N 行上下文，覆盖 context", "Show N lines of trailing context, overriding context")},
+                "head_limit": {"type": "integer", "description": pick(lang, "最多返回多少条命中，默认 100", "Maximum number of matches to return; defaults to 100")},
+                "offset": {"type": "integer", "description": pick(lang, "跳过前 N 条命中，与 head_limit 配合分页", "Skip the first N matches; use with head_limit for paging")}
             },
             "required": ["pattern"]
         })
@@ -138,26 +152,34 @@ impl Tool for GrepTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let args: GrepArgs = parse_args("grep", &self.parameters(), &args)?;
+        let args: GrepArgs = parse_args(cx.lang(), "grep", &self.parameters(cx.lang()), &args)?;
         if cx.is_cancelled() {
-            return Err(error::cancelled("grep").into());
+            return Err(error::cancelled(cx.lang(), "grep").into());
         }
         if args.pattern.is_empty() {
-            return Err(error::invalid_value(
+            return Err(error::invalid_value(cx.lang(), 
                 "grep",
                 "pattern",
                 "\"\"",
-                "pattern 不能为空；填入要搜索的正则或字面量后重新调用",
+                pick(
+                    cx.lang(),
+                    "pattern 不能为空；填入要搜索的正则或字面量后重新调用",
+                    "pattern must not be empty; fill in the regex or literal to search for and call again",
+                ),
             )
             .into());
         }
         let mode = args.output_mode.as_deref().unwrap_or("content");
         if !matches!(mode, "content" | "files_with_matches" | "count") {
-            return Err(error::invalid_value(
+            return Err(error::invalid_value(cx.lang(), 
                 "grep",
                 "output_mode",
                 &format!("\"{mode}\""),
-                "output_mode 只能是 content、files_with_matches 或 count",
+                pick(
+                    cx.lang(),
+                    "output_mode 只能是 content、files_with_matches 或 count",
+                    "output_mode must be content, files_with_matches or count",
+                ),
             )
             .into());
         }
@@ -165,11 +187,15 @@ impl Tool for GrepTool {
             .head_limit
             .unwrap_or(self.limits.grep_default_head_limit);
         if head_limit == 0 {
-            return Err(error::invalid_value(
+            return Err(error::invalid_value(cx.lang(), 
                 "grep",
                 "head_limit",
                 "0",
-                "head_limit 必须大于 0；需要分页请用 offset 配合 head_limit",
+                pick(
+                    cx.lang(),
+                    "head_limit 必须大于 0；需要分页请用 offset 配合 head_limit",
+                    "head_limit must be greater than 0; page with offset together with head_limit",
+                ),
             )
             .into());
         }
@@ -181,23 +207,41 @@ impl Tool for GrepTool {
             .build()
             .map_err(|e| {
                 error::guide(
-                    &format!("调用 grep 时参数 \"pattern\" 不是合法正则（{}）", args.pattern),
-                    &error::with_detail("正则解析失败", e),
-                    "修正 pattern 的正则语法（特殊字符如 . * + ? ( ) [ ] 需要转义，或改用字面量片段）后重新调用",
+                    cx.lang(),
+                    &match cx.lang() {
+                        Lang::Zh => format!(
+                            "调用 grep 时参数 \"pattern\" 不是合法正则（{}）",
+                            args.pattern
+                        ),
+                        Lang::En => format!(
+                            "passed \"pattern\" to grep, but it is not a valid regex ({})",
+                            args.pattern
+                        ),
+                    },
+                    &error::with_detail(
+                        cx.lang(),
+                        pick(cx.lang(), "正则解析失败", "the regex failed to parse"),
+                        e,
+                    ),
+                    pick(
+                        cx.lang(),
+                        "修正 pattern 的正则语法（特殊字符如 . * + ? ( ) [ ] 需要转义，或改用字面量片段）后重新调用",
+                        "fix the regex syntax in pattern (escape special characters such as . * + ? ( ) [ ], or use a literal fragment) and call again",
+                    ),
                 )
             })?;
         let include = match &args.include {
-            Some(p) => Some(compile_glob("include", p)?),
+            Some(p) => Some(compile_glob(cx.lang(), "include", p)?),
             None => None,
         };
         let exclude = match &args.exclude {
-            Some(p) => Some(compile_glob("exclude", p)?),
+            Some(p) => Some(compile_glob(cx.lang(), "exclude", p)?),
             None => None,
         };
 
         let dir = self
             .workdir
-            .resolve_dir(args.path.as_deref(), "搜索")
+            .resolve_dir(cx.lang(), args.path.as_deref(), pick(cx.lang(), "搜索", "search"))
             .map_err(BoxError::from)?;
         let started = Instant::now();
         let timeout = self.limits.search_timeout;
@@ -238,7 +282,7 @@ impl Tool for GrepTool {
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 if cx.is_cancelled() {
-                    return Err(error::cancelled("grep").into());
+                    return Err(error::cancelled(cx.lang(), "grep").into());
                 }
                 if started.elapsed() >= timeout {
                     timed_out = true;
@@ -352,14 +396,14 @@ impl Tool for GrepTool {
                                 if hits.binary_search(&li).is_ok() {
                                     continue;
                                 }
-                                let line = format!("{rel_display}-{}- {}", li + 1, clip_line(raw));
+                                let line = format!("{rel_display}-{}- {}", li + 1, clip_line(cx.lang(), raw));
                                 if !push_line(line, &mut out_lines, &mut used_chars) {
                                     truncated_chars = true;
                                     break 'walk;
                                 }
                             }
                             let line =
-                                format!("{rel_display}:{}: {}", hi + 1, clip_line(lines[hi]));
+                                format!("{rel_display}:{}: {}", hi + 1, clip_line(cx.lang(), lines[hi]));
                             if !push_line(line, &mut out_lines, &mut used_chars) {
                                 truncated_chars = true;
                                 break 'walk;
@@ -371,7 +415,7 @@ impl Tool for GrepTool {
                                 if hits.binary_search(&li).is_ok() {
                                     continue;
                                 }
-                                let line = format!("{rel_display}-{}- {}", li + 1, clip_line(raw));
+                                let line = format!("{rel_display}-{}- {}", li + 1, clip_line(cx.lang(), raw));
                                 if !push_line(line, &mut out_lines, &mut used_chars) {
                                     truncated_chars = true;
                                     break 'walk;
@@ -397,36 +441,93 @@ impl Tool for GrepTool {
             out.push('\n');
         }
         match mode {
-            "files_with_matches" => out.push_str(&format!("[命中 {shown} 个文件]")),
-            "count" => out.push_str(&format!("[命中 {shown} 个文件，共 {total_matches} 处]")),
-            _ => out.push_str(&format!("[命中 {shown} 处，来自 {files_shown} 个文件]")),
+            "files_with_matches" => out.push_str(&format!(
+                "{}",
+                pick(
+                    cx.lang(),
+                    &format!("[命中 {shown} 个文件]"),
+                    &format!("[{shown} files matched]"),
+                )
+            )),
+            "count" => out.push_str(&format!(
+                "{}",
+                pick(
+                    cx.lang(),
+                    &format!("[命中 {shown} 个文件，共 {total_matches} 处]"),
+                    &format!("[{shown} files matched, {total_matches} hits in total]"),
+                )
+            )),
+            _ => out.push_str(&format!(
+                "{}",
+                pick(
+                    cx.lang(),
+                    &format!("[命中 {shown} 处，来自 {files_shown} 个文件]"),
+                    &format!("[{shown} hits from {files_shown} files]"),
+                )
+            )),
         }
         if has_more {
-            let unit = if mode == "content" {
-                "条"
-            } else {
-                "个文件"
+            let unit = match (cx.lang(), mode == "content") {
+                (Lang::Zh, true) => "条",
+                (Lang::Zh, false) => "个文件",
+                (Lang::En, true) => "hits",
+                (Lang::En, false) => "files",
             };
             out.push_str(&format!(
-                "\n[仅显示第 {}-{} {unit}；还有更多，用 offset={} 继续]",
-                offset + 1,
-                offset + shown,
-                offset + shown
+                "{}",
+                pick(
+                    cx.lang(),
+                    &format!(
+                        "\n[仅显示第 {}-{} {unit}；还有更多，用 offset={} 继续]",
+                        offset + 1,
+                        offset + shown,
+                        offset + shown
+                    ),
+                    &format!(
+                        "\n[showing {}-{} of {unit}; more remain, continue with offset={}]",
+                        offset + 1,
+                        offset + shown,
+                        offset + shown
+                    ),
+                )
             ));
         }
         if truncated_chars {
             out.push_str(&format!(
-                "\n[已截断：输出超过 {max_chars} 字符上限，请用 include/exclude 或 head_limit 缩小范围]"
+                "{}",
+                pick(
+                    cx.lang(),
+                    &format!(
+                        "\n[已截断：输出超过 {max_chars} 字符上限，请用 include/exclude 或 head_limit 缩小范围]"
+                    ),
+                    &format!(
+                        "\n[truncated: output exceeded the {max_chars}-character limit; narrow it with include/exclude or head_limit]"
+                    ),
+                )
             ));
         }
         if timed_out {
             out.push_str(&format!(
-                "\n[未搜完：超过 {}s，结果不完整]",
-                timeout.as_secs()
+                "{}",
+                pick(
+                    cx.lang(),
+                    &format!("\n[未搜完：超过 {}s，结果不完整]", timeout.as_secs()),
+                    &format!(
+                        "\n[search incomplete: exceeded {} s, results are partial]",
+                        timeout.as_secs()
+                    ),
+                )
             ));
         }
         if skipped_large > 0 {
-            out.push_str(&format!("\n[跳过 {skipped_large} 个超大文件]"));
+            out.push_str(&format!(
+                "{}",
+                pick(
+                    cx.lang(),
+                    &format!("\n[跳过 {skipped_large} 个超大文件]"),
+                    &format!("\n[skipped {skipped_large} oversized files]"),
+                )
+            ));
         }
         Ok(ToolResult::text(out))
     }
@@ -737,8 +838,8 @@ mod tests {
     async fn schema_and_budget() {
         let tool = GrepTool::new(std::env::temp_dir());
         assert_eq!(tool.name(), "grep");
-        assert!(tool.description().chars().count() <= 1200);
+        assert!(tool.description(Lang::Zh).chars().count() <= 1200);
         assert!(tool.supports_parallel());
-        assert_eq!(tool.parameters()["required"], json!(["pattern"]));
+        assert_eq!(tool.parameters(Lang::Zh)["required"], json!(["pattern"]));
     }
 }

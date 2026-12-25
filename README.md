@@ -40,7 +40,7 @@ $ ratom "which files in src/ mention the TODO marker?"
 
 ```toml
 [dependencies]
-ratom = "0.1.0"
+ratom = "0.2.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -68,6 +68,8 @@ async fn main() -> Result<(), ratom::Error> {
 
 Configuration is three environment variables (`RATOM_BASE_URL` / `RATOM_API_KEY` / `RATOM_MODEL`) against any OpenAI-compatible endpoint; the defaults point at local Ollama. Everything else is optional: model clients, tools, executors, hooks, sessions, and the control plane are all pluggable traits — see the [usage guide](docs/USAGE.md).
 
+Model-facing text ships in two packs. It is English unless you call `Agent::use_zh()`, which switches tool descriptions, parameter docs, error feedback and result markers to Chinese. Match it to the language of the model you run: a Chinese model reasons better in Chinese, an English model in English.
+
 ## WebAssembly
 
 The same crate builds for `wasm32-unknown-unknown`: the agent loop runs in the browser against CORS-enabled endpoints. Filesystem discovery (`skill::fs`, `mcp` config discovery) and `Bash` are native-only; the skill protocol, MCP config parsing and the core loop remain available. Check with `cargo check --target wasm32-unknown-unknown --lib`; the demo in [`examples/browser/`](examples/browser/) streams answers into the DOM.
@@ -85,11 +87,11 @@ cargo run --example session -- /tmp/chat.jsonl "hi"   # persist a conversation
 
 ## Testing
 
-`cargo test` runs 181 library tests with no network access; `--features tools` raises the library count to 268. Live-endpoint tests are opt-in via `RATOM_BASE_URL`.
+`cargo test` runs 186 library tests with no network access; `--features tools` raises the library count to 274. Live-endpoint tests are opt-in via `RATOM_BASE_URL`.
 
 ## Status
 
-Version `0.1.0`, published on [crates.io](https://crates.io/crates/ratom) with API docs at [docs.rs](https://docs.rs/ratom). The API is still changing; breaking changes ship as `feat!` commits.
+Version `0.2.0`, published on [crates.io](https://crates.io/crates/ratom) with API docs at [docs.rs](https://docs.rs/ratom). The API is still changing; breaking changes ship as `feat!` commits.
 
 Contributions are welcome. For anything beyond a small fix, open an issue first.
 

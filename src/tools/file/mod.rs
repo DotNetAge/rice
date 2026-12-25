@@ -11,6 +11,7 @@ use crate::context::RunCx;
 use crate::error::BoxError;
 use crate::input::ExternalInputRequest;
 
+use crate::lang::{Lang, pick};
 use super::error;
 use super::path::{self, WorkDir};
 use super::state::{ApprovalDecision, FileState, PermissionPolicy};
@@ -33,6 +34,7 @@ pub use write::WriteTool;
 /// 解析工具参数：先按 schema 做全层级命名法归一化与未知键引导，再反序列化；
 /// 缺必填字段给 `missing_param`，其余给 `invalid_args`（含截断后的 serde 原因）。
 pub(super) fn parse_args<T: DeserializeOwned>(
+    lang: Lang,
     tool: &str,
     schema: &Value,
     args: &Value,
@@ -41,7 +43,7 @@ pub(super) fn parse_args<T: DeserializeOwned>(
         "read" | "write" | "edit" => &[("path", "file_path")],
         _ => &[],
     };
-    let args = super::args::normalize_args_with_aliases(tool, schema, args, aliases)?;
+    let args = super::args::normalize_args_with_aliases(tool, lang, schema, args, aliases)?;
     match serde_json::from_value::<T>(args) {
         Ok(v) => Ok(v),
         Err(e) => {
@@ -50,9 +52,9 @@ pub(super) fn parse_args<T: DeserializeOwned>(
                 .strip_prefix("missing field `")
                 .and_then(|rest| rest.split('`').next())
             {
-                return Err(error::missing_param(tool, field));
+                return Err(error::missing_param(lang, tool, field));
             }
-            Err(error::invalid_args(tool, msg))
+            Err(error::invalid_args(lang, tool, msg))
         }
     }
 }
@@ -84,12 +86,26 @@ pub(super) fn authorize_write(
     tool: &str,
     args: &Value,
 ) -> Result<WriteTarget, BoxError> {
-    let (path, inside) = workdir.resolve_write_target(input, verb)?;
-    if let Some(reason) = path::protected_reason(workdir.root(), &path) {
+    let (path, inside) = workdir.resolve_write_target(cx.lang(), input, verb)?;
+    if let Some(reason) = path::protected_reason(cx.lang(), workdir.root(), &path) {
+        let lang = cx.lang();
         return Err(error::guide(
-            &format!("尝试写入 \"{input}\"，但目标受保护"),
-            &format!("目标是{reason}，属于硬拒绝范围，批准也无法继续"),
-            "批准也无法继续；请换一个普通文件路径，或告知用户该文件受保护",
+            lang,
+            &match lang {
+                Lang::Zh => format!("尝试写入 \"{input}\"，但目标受保护"),
+                Lang::En => format!("tried to write \"{input}\", but the target is protected"),
+            },
+            &match lang {
+                Lang::Zh => format!("目标是{reason}，属于硬拒绝范围，批准也无法继续"),
+                Lang::En => format!(
+                    "the target is a {reason}, which is hard-denied — approval would not help"
+                ),
+            },
+            pick(
+                lang,
+                "批准也无法继续；请换一个普通文件路径，或告知用户该文件受保护",
+                "approval would not help; pick an ordinary file path, or tell the user this file is protected",
+            ),
         )
         .into());
     }
@@ -97,10 +113,27 @@ pub(super) fn authorize_write(
         return Ok(WriteTarget::Ready(path));
     }
     let Some(policy) = permission_policy(cx) else {
+        let lang = cx.lang();
         return Err(error::guide(
-            &format!("尝试写入工作目录外的 \"{input}\"，但宿主未注入 PermissionPolicy"),
-            "越界写入需要宿主策略放行，当前没有可用的授权策略",
-            "只写工作目录内的路径；或由宿主注入 PermissionPolicy 后重试",
+            lang,
+            &match lang {
+                Lang::Zh => format!(
+                    "尝试写入工作目录外的 \"{input}\"，但宿主未注入 PermissionPolicy"
+                ),
+                Lang::En => format!(
+                    "tried to write \"{input}\" outside the working directory, but the host injected no PermissionPolicy"
+                ),
+            },
+            pick(
+                lang,
+                "越界写入需要宿主策略放行，当前没有可用的授权策略",
+                "writing outside needs a host policy, and none is available",
+            ),
+            pick(
+                lang,
+                "只写工作目录内的路径；或由宿主注入 PermissionPolicy 后重试",
+                "write only inside the working directory, or retry after the host injects a PermissionPolicy",
+            ),
         )
         .into());
     };
@@ -111,16 +144,34 @@ pub(super) fn authorize_write(
             args.clone(),
             json!({
                 "path": path.display().to_string(),
-                "reason": "目标在工作目录之外",
+                "reason": pick(cx.lang(), "目标在工作目录之外", "the target is outside the working directory"),
                 "recoverable": true,
             }),
         ))),
-        ApprovalDecision::Forbid(reason) => Err(error::guide(
-            &format!("尝试写入工作目录外的 \"{input}\"，但宿主策略拒绝"),
-            &format!("宿主策略禁止该操作：{reason}（批准也无法继续）"),
-            "不要重试同一操作；改用工作目录内的路径，或告知用户该路径被策略禁止",
-        )
-        .into()),
+        ApprovalDecision::Forbid(reason) => {
+            let lang = cx.lang();
+            Err(error::guide(
+                lang,
+                &match lang {
+                    Lang::Zh => format!("尝试写入工作目录外的 \"{input}\"，但宿主策略拒绝"),
+                    Lang::En => format!(
+                        "tried to write \"{input}\" outside the working directory, but the host policy refused"
+                    ),
+                },
+                &match lang {
+                    Lang::Zh => format!("宿主策略禁止该操作：{reason}（批准也无法继续）"),
+                    Lang::En => format!(
+                        "the host policy forbids this operation: {reason} (approval would not help)"
+                    ),
+                },
+                pick(
+                    lang,
+                    "不要重试同一操作；改用工作目录内的路径，或告知用户该路径被策略禁止",
+                    "do not retry the same operation; use a path inside the working directory, or tell the user this path is forbidden by policy",
+                ),
+            )
+            .into())
+        }
     }
 }
 
@@ -224,18 +275,52 @@ pub(super) fn check_stale_before_write(
             state.record_stale(path, mtime, hash);
             Ok(())
         }
-        super::state::StaleCheck::NotRead => Err(error::guide(
-            &format!("尝试{tool} \"{display}\"，但当前会话没有它的读取记录"),
-            "读前写校验未通过：注入的 FileState 中没有该路径的 read 记录",
-            "先用 read 读取该文件确认内容后再写入（新建文件请换一个不存在的路径）",
-        )
-        .into()),
-        super::state::StaleCheck::Stale => Err(error::guide(
-            &format!("尝试{tool} \"{display}\"，但文件在读取后已被修改"),
-            "文件当前的 mtime 与内容哈希都和 read 时不同，说明内容已变化",
-            "重新 read 该文件确认最新内容后再写入",
-        )
-        .into()),
+        super::state::StaleCheck::NotRead => {
+            let lang = cx.lang();
+            Err(error::guide(
+                lang,
+                &match lang {
+                    Lang::Zh => format!("尝试{tool} \"{display}\"，但当前会话没有它的读取记录"),
+                    Lang::En => format!(
+                        "tried to {tool} \"{display}\", but this session has no read record for it"
+                    ),
+                },
+                pick(
+                    lang,
+                    "读前写校验未通过：注入的 FileState 中没有该路径的 read 记录",
+                    "the read-before-write check failed: the injected FileState holds no read record for this path",
+                ),
+                pick(
+                    lang,
+                    "先用 read 读取该文件确认内容后再写入（新建文件请换一个不存在的路径）",
+                    "read the file first to confirm its content, then write (for a new file use a path that does not exist)",
+                ),
+            )
+            .into())
+        }
+        super::state::StaleCheck::Stale => {
+            let lang = cx.lang();
+            Err(error::guide(
+                lang,
+                &match lang {
+                    Lang::Zh => format!("尝试{tool} \"{display}\"，但文件在读取后已被修改"),
+                    Lang::En => format!(
+                        "tried to {tool} \"{display}\", but the file changed after it was read"
+                    ),
+                },
+                pick(
+                    lang,
+                    "文件当前的 mtime 与内容哈希都和 read 时不同，说明内容已变化",
+                    "both the mtime and the content hash differ from the read, so the content changed",
+                ),
+                pick(
+                    lang,
+                    "重新 read 该文件确认最新内容后再写入",
+                    "read the file again to confirm the latest content, then write",
+                ),
+            )
+            .into())
+        }
     }
 }
 
@@ -268,7 +353,7 @@ mod tests {
             file_path: String,
         }
         let schema = json!({"type": "object", "properties": {"file_path": {"type": "string"}}});
-        let err = parse_args::<Args>("read", &schema, &json!({})).unwrap_err();
+        let err = parse_args::<Args>(Lang::Zh, "read", &schema, &json!({})).unwrap_err();
         assert!(
             err.starts_with("我调用 read 时缺少参数 \"file_path\"。"),
             "得到 {err}"
@@ -284,7 +369,7 @@ mod tests {
             file_path: String,
         }
         let schema = json!({"type": "object", "properties": {"file_path": {"type": "string"}}});
-        let err = parse_args::<Args>("read", &schema, &json!({"file_path": 42})).unwrap_err();
+        let err = parse_args::<Args>(Lang::Zh, "read", &schema, &json!({"file_path": 42})).unwrap_err();
         assert!(err.contains("我调用 read 时参数无法解析。"), "得到 {err}");
         assert!(err.contains("原因："));
         assert!(err.contains("下一步我应该："));

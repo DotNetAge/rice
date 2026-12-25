@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::context::RunCx;
 use crate::error::BoxError;
 use crate::input::ExternalInputRequest;
+use crate::lang::Lang;
 use crate::message::ToolSpec;
 
 /// 单条工具结果文本的硬上限（字符）。
@@ -17,8 +18,21 @@ use crate::message::ToolSpec;
 /// 内置工具的字符预算（20000）必须低于它，保证工具自己的分页/截断指引先触发。
 pub const TOOL_RESULT_MAX_CHARS: usize = 25000;
 
-/// 头尾截断标记模板；`{n}` 替换为被省略的字符数。
+/// 头尾截断标记模板（中文 pack）；`{n}` 替换为被省略的字符数。
 pub const TRUNCATE_MARKER: &str = "…已截断 {n} 字符；请缩小范围后重试…";
+
+/// 头尾截断标记模板（英文 pack）。
+pub const TRUNCATE_MARKER_EN: &str = "…truncated {n} characters; narrow the range and retry…";
+
+/// 按语言取截断标记模板。
+#[must_use]
+pub fn truncate_marker(lang: Lang) -> &'static str {
+    if lang.is_zh() {
+        TRUNCATE_MARKER
+    } else {
+        TRUNCATE_MARKER_EN
+    }
+}
 
 /// 工具的一次产出：回传模型的文本、可选的图片附件、可选的「要问人」请求。
 ///
@@ -104,10 +118,10 @@ pub fn truncate_middle(s: &str, max_chars: usize, marker: &str) -> String {
 pub trait Tool: Send + Sync {
     /// 工具名称（模型调用时的标识）。
     fn name(&self) -> &str;
-    /// 工具用途说明。
-    fn description(&self) -> &str;
-    /// JSON Schema 形式的参数定义。
-    fn parameters(&self) -> Value;
+    /// 工具用途说明，按 `lang` 取对应语言的文案。
+    fn description(&self, lang: Lang) -> &str;
+    /// JSON Schema 形式的参数定义，其中 `description` 字段按 `lang` 取文案。
+    fn parameters(&self, lang: Lang) -> Value;
     /// 执行工具调用，`args` 为模型生成的参数。
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError>;
 
@@ -126,7 +140,7 @@ pub trait ToolExecutor: Send + Sync {
     async fn execute(&self, cx: &RunCx, name: &str, args: Value) -> Result<ToolResult, BoxError>;
 
     /// 本轮可发给模型的工具定义；默认空（使用 `.tool()` 注册的工具时由内置 `Toolbox` 提供）。
-    fn tools(&self) -> Vec<ToolSpec> {
+    fn tools(&self, _lang: Lang) -> Vec<ToolSpec> {
         Vec::new()
     }
 
@@ -166,14 +180,14 @@ impl Toolbox {
 
     /// 全部工具定义，按名称排序保证稳定。
     #[must_use]
-    pub fn specs(&self) -> Vec<ToolSpec> {
+    pub fn specs(&self, lang: Lang) -> Vec<ToolSpec> {
         let mut specs: Vec<ToolSpec> = self
             .tools
             .values()
             .map(|t| ToolSpec {
                 name: t.name().to_string(),
-                description: t.description().to_string(),
-                parameters: t.parameters(),
+                description: t.description(lang).to_string(),
+                parameters: t.parameters(lang),
             })
             .collect();
         specs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -186,12 +200,20 @@ impl ToolExecutor for Toolbox {
     async fn execute(&self, cx: &RunCx, name: &str, args: Value) -> Result<ToolResult, BoxError> {
         match self.tools.get(name) {
             Some(tool) => tool.execute(cx, args).await,
-            None => Err(format!("ratom: 未注册工具 {name:?}").into()),
+            None => Err(format!(
+                "ratom: {} {name:?}",
+                if cx.lang().is_zh() {
+                    "未注册工具"
+                } else {
+                    "tool is not registered"
+                }
+            )
+            .into()),
         }
     }
 
-    fn tools(&self) -> Vec<ToolSpec> {
-        self.specs()
+    fn tools(&self, lang: Lang) -> Vec<ToolSpec> {
+        self.specs(lang)
     }
 
     fn supports_parallel(&self, name: &str) -> bool {
@@ -207,8 +229,8 @@ impl ToolExecutor for Box<dyn ToolExecutor> {
         (**self).execute(cx, name, args).await
     }
 
-    fn tools(&self) -> Vec<ToolSpec> {
-        (**self).tools()
+    fn tools(&self, lang: Lang) -> Vec<ToolSpec> {
+        (**self).tools(lang)
     }
 
     fn supports_parallel(&self, name: &str) -> bool {

@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
+use crate::lang::{Lang, pick};
 use crate::error::BoxError;
 use crate::tool::{Tool, ToolResult};
 
@@ -20,7 +21,13 @@ use super::{
     line_count, parse_args,
 };
 
-const DESC: &str = "写入文本文件（新建、覆盖或追加）。\n\n覆盖已有文件前必须先用 read 读取（宿主注入 FileState 时启用读前写校验）；追加（append=true）不要求先读。自动创建不存在的父目录，覆盖走原子写入。受保护路径（.git / .ssh / .agents / .codex / .aws / .env 等）硬拒绝；工作目录外的写入需要宿主授权。回执不内联 diff，需要时请用 read 确认。";
+const DESC_ZH: &str = "写入文本文件（新建、覆盖或追加）。\n\n覆盖已有文件前必须先用 read 读取（宿主注入 FileState 时启用读前写校验）；追加（append=true）不要求先读。自动创建不存在的父目录，覆盖走原子写入。受保护路径（.git / .ssh / .agents / .codex / .aws / .env 等）硬拒绝；工作目录外的写入需要宿主授权。回执不内联 diff，需要时请用 read 确认。";
+
+const DESC_EN: &str = "Write a text file (create, overwrite or append).\n\nOverwriting an existing file requires reading it first (the read-before-write check applies when the host injects FileState); appending (append=true) needs no prior read. Missing parent directories are created automatically and overwrites are atomic. Protected paths (.git / .ssh / .agents / .codex / .aws / .env etc.) are rejected outright; writes outside the working directory need host approval. The receipt does not inline a diff; use read when you need to confirm.";
+
+fn desc(lang: Lang) -> &'static str {
+    pick(lang, DESC_ZH, DESC_EN)
+}
 
 #[derive(Deserialize)]
 struct WriteArgs {
@@ -60,17 +67,17 @@ impl Tool for WriteTool {
         "write"
     }
 
-    fn description(&self) -> &str {
-        DESC
+    fn description(&self, lang: Lang) -> &str {
+        desc(lang)
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "file_path": {"type": "string", "description": "目标文件路径（相对工作目录或绝对路径）；别名 filePath / filepath / path"},
-                "content": {"type": "string", "description": "要写入的完整内容"},
-                "append": {"type": "boolean", "description": "是否追加到文件末尾，默认 false（覆盖/新建）"}
+                "file_path": {"type": "string", "description": pick(lang, "目标文件路径（相对工作目录或绝对路径）；别名 filePath / filepath / path", "Target file (relative to the working directory, or absolute); aliases: filePath / filepath / path")},
+                "content": {"type": "string", "description": pick(lang, "要写入的完整内容", "Full content to write")},
+                "append": {"type": "boolean", "description": pick(lang, "是否追加到文件末尾，默认 false（覆盖/新建）", "Append to the end of the file; defaults to false (overwrite or create)")}
             },
             "required": ["file_path", "content"]
         })
@@ -78,9 +85,9 @@ impl Tool for WriteTool {
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         let raw_args = args.clone();
-        let args: WriteArgs = parse_args("write", &self.parameters(), &args)?;
+        let args: WriteArgs = parse_args(cx.lang(), "write", &self.parameters(cx.lang()), &args)?;
         if cx.is_cancelled() {
-            return Err(error::cancelled("write").into());
+            return Err(error::cancelled(cx.lang(), "write").into());
         }
         let display = args.file_path.clone();
         let path = match authorize_write(
@@ -96,20 +103,38 @@ impl Tool for WriteTool {
         };
         let exists = path.exists();
         if exists && path.is_dir() {
+            let lang = cx.lang();
             return Err(error::guide(
-                &format!("尝试写入 \"{display}\"，但目标是一个目录"),
-                "目标路径是目录，无法按文件写入",
-                "换一个文件路径（如 \"{display}/index.md\"），或先用 ls 查看该目录",
+                lang,
+                &match lang {
+                    Lang::Zh => format!("尝试写入 \"{display}\"，但目标是一个目录"),
+                    Lang::En => {
+                        format!("tried to write \"{display}\", but the target is a directory")
+                    }
+                },
+                pick(
+                    lang,
+                    "目标路径是目录，无法按文件写入",
+                    "the target path is a directory and cannot be written as a file",
+                ),
+                &match lang {
+                    Lang::Zh => {
+                        format!("换一个文件路径（如 \"{display}/index.md\"），或先用 ls 查看该目录")
+                    }
+                    Lang::En => format!(
+                        "use another file path (e.g. \"{display}/index.md\"), or list the directory with ls first"
+                    ),
+                },
             )
             .into());
         }
         if exists && !args.append {
-            check_stale_before_write(cx, &path, &display, "写入")?;
+            check_stale_before_write(cx, &path, &display, pick(cx.lang(), "写入", "write"))?;
         }
 
         let (kind_label, final_bytes, old_lines) = if args.append {
             let mut bytes = if exists {
-                std::fs::read(&path).map_err(|e| error::file_error("写入", &path, &e))?
+                std::fs::read(&path).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "写入", "write"), &path, &e))?
             } else {
                 Vec::new()
             };
@@ -117,21 +142,29 @@ impl Tool for WriteTool {
                 bytes.push(b'\n');
             }
             bytes.extend_from_slice(args.content.as_bytes());
-            ("追加", bytes, None)
+            (pick(cx.lang(), "追加", "appended"), bytes, None)
         } else if exists {
             let old = std::fs::read(&path).unwrap_or_default();
             let old_lines = line_count(&String::from_utf8_lossy(&old));
-            ("覆盖", args.content.clone().into_bytes(), Some(old_lines))
+            (
+                pick(cx.lang(), "覆盖", "overwritten"),
+                args.content.clone().into_bytes(),
+                Some(old_lines),
+            )
         } else {
-            ("新建", args.content.clone().into_bytes(), None)
+            (
+                pick(cx.lang(), "新建", "created"),
+                args.content.clone().into_bytes(),
+                None,
+            )
         };
 
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).map_err(|e| error::file_error("写入", parent, &e))?;
+            std::fs::create_dir_all(parent).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "写入", "write"), parent, &e))?;
         }
-        atomic_write(&path, &final_bytes).map_err(|e| error::file_error("写入", &path, &e))?;
+        atomic_write(&path, &final_bytes).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "写入", "write"), &path, &e))?;
 
         if let Some(state) = file_state(cx) {
             let mtime = std::fs::metadata(&path)
@@ -142,10 +175,17 @@ impl Tool for WriteTool {
         }
 
         let shown = display_path(self.workdir.root(), &path);
-        let mut out = format!("已写入 {shown}（{} 字节，{kind_label}）", final_bytes.len());
+        let bytes = final_bytes.len();
+        let mut out = match cx.lang() {
+            Lang::Zh => format!("已写入 {shown}（{bytes} 字节，{kind_label}）"),
+            Lang::En => format!("Wrote {shown} ({bytes} bytes, {kind_label})"),
+        };
         if let Some(old) = old_lines {
             let new = line_count(&String::from_utf8_lossy(&final_bytes));
-            out.push_str(&format!("\n[覆盖前共 {old} 行，现 {new} 行]"));
+            out.push_str(&match cx.lang() {
+                Lang::Zh => format!("\n[覆盖前共 {old} 行，现 {new} 行]"),
+                Lang::En => format!("\n[{old} lines before, {new} lines now]"),
+            });
         }
         Ok(ToolResult::text(out))
     }
@@ -376,7 +416,7 @@ mod tests {
         let dir = temp_dir("write-alias");
         let tool = WriteTool::new(&dir);
         assert_eq!(
-            tool.parameters()["required"],
+            tool.parameters(Lang::Zh)["required"],
             json!(["file_path", "content"])
         );
         for key in ["filePath", "filepath", "path"] {

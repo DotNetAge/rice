@@ -10,7 +10,7 @@ ratom 是一个最小化、可嵌入的 Agent Harness 库：给它一个模型�
 2. **core 里只有协议，没有实现**：六个接口由宿主注入，实现随时可换。
 3. **「问人」不是一个状态**，它是运行结束的一个原因，不需要内核持有任何挂起态。
 
-**事实来源：`src/` 是已落地现状的权威，本文是架构权威。** 实现与本文的差距记在 `TODO.md`，正文不标注进度。文档分三层：本文是 core 总图，`DESIGN-TOOLS.md`（参考工具集）与 `DESIGN-SESSION.md`（宿主侧文件会话实现参考）是挂在它下面的两棵子树。
+**事实来源：`src/` 是已落地现状的权威，本文是架构权威。** 实现与本文的差距记在 `TODO.md`，正文不标注进度。文档分三层：本文是 core 总图，`DESIGN-TOOLS.md`（参考工具集）、`DESIGN-SESSION.md`（宿主侧文件会话实现参考）与 `DESIGN-LANG.md`（模型面文案的语言选择）是挂在它下面的三棵子树。
 
 ## 一、总体
 
@@ -1432,7 +1432,7 @@ impl RunCx {
 ```text
 ratom/
 ├── Cargo.toml
-├── README.md / README.zh-CN.md / CLI.md / AGENTS.md（DESIGN.md / DESIGN-TOOLS.md / DESIGN-SESSION.md / USAGE.md / TOOL_GUIDE.md / HOOK_GUIDE.md 在 docs/ 下）
+├── README.md / README.zh-CN.md / CLI.md / AGENTS.md（DESIGN.md / DESIGN-TOOLS.md / DESIGN-SESSION.md / DESIGN-LANG.md / USAGE.md / TOOL_GUIDE.md / HOOK_GUIDE.md 在 docs/ 下）
 ├── src/
 │   ├── lib.rs          # 平铺重导出全部公共类型；pub use async_trait::async_trait
 │   ├── agent.rs        # Agent builder + run() / run_with() 主循环

@@ -27,6 +27,8 @@
 //!
 //! 要让对话留下来，实现 [`Session`] 并用 `run_with(&mut session)`：内核在
 //! 「这一轮确定成功」之后才 `append`，事件只做事务内的动态流，不兼任存档。
+//!
+//! 模型面文案默认英文；中文模型调一次 [`Agent::use_zh()`] 即整套转中文。
 
 #![warn(missing_docs)]
 
@@ -37,6 +39,7 @@ pub mod error;
 pub mod event;
 pub mod hook;
 pub mod input;
+mod lang;
 pub mod llm;
 pub mod mcp;
 pub mod message;
@@ -59,6 +62,7 @@ pub use error::{BoxError, Error, Failure, LlmError};
 pub use event::{Event, StopReason};
 pub use hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
 pub use input::{ExternalInputRequest, ExternalReply};
+pub use lang::Lang;
 #[cfg(feature = "openai")]
 pub use llm::OpenAi;
 pub use llm::{ChatRequest, Chunk, Llm, LlmStream};
@@ -74,7 +78,7 @@ pub use skill::{
     SKILL_MAX_CHARS, SKILL_TOOL_NAME, SkillDoc, SkillRegistry, SkillSummary, SkillTool,
 };
 pub use tool::{
-    ImageData, TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER, Tool, ToolExecutor, ToolResult, Toolbox,
+    ImageData, TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER, TRUNCATE_MARKER_EN, Tool, ToolExecutor, ToolResult, Toolbox,
     truncate_middle,
 };
 #[cfg(not(target_arch = "wasm32"))]

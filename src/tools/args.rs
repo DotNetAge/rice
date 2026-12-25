@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
+use crate::lang::Lang;
+
 use super::error;
 
 /// 把键归一化为 canonical snake_case。
@@ -59,22 +61,29 @@ pub fn normalize_key(key: &str) -> String {
 /// 归一化参数键并按 schema 校验未知键与重复键。
 ///
 /// 成功时返回键已归一化的 JSON 副本；失败时返回 [`tools::error`](super::error) 三段式引导。
-pub fn normalize_args(tool: &str, schema: &Value, args: &Value) -> Result<Value, String> {
-    normalize_with(tool, schema, args, &[])
+pub fn normalize_args(
+    tool: &str,
+    lang: Lang,
+    schema: &Value,
+    args: &Value,
+) -> Result<Value, String> {
+    normalize_with(tool, lang, schema, args, &[])
 }
 
 /// 同 [`normalize_args`]，额外接受已声明的语义别名（如 `("path", "file_path")`）。
 pub fn normalize_args_with_aliases(
     tool: &str,
+    lang: Lang,
     schema: &Value,
     args: &Value,
     aliases: &[(&str, &str)],
 ) -> Result<Value, String> {
-    normalize_with(tool, schema, args, aliases)
+    normalize_with(tool, lang, schema, args, aliases)
 }
 
 fn normalize_with(
     tool: &str,
+    lang: Lang,
     schema: &Value,
     args: &Value,
     aliases: &[(&str, &str)],
@@ -82,7 +91,7 @@ fn normalize_with(
     if !matches!(args, Value::Object(_)) {
         return Ok(args.clone());
     }
-    normalize_rec(tool, schema, args, aliases)
+    normalize_rec(tool, lang, schema, args, aliases)
 }
 
 struct Allowed<'a> {
@@ -148,6 +157,7 @@ fn compact_key(s: &str) -> String {
 
 fn normalize_rec(
     tool: &str,
+    lang: Lang,
     schema: &Value,
     val: &Value,
     aliases: &[(&str, &str)],
@@ -161,7 +171,7 @@ fn normalize_rec(
                     Some(canon) => matched.push((canon.to_string(), orig.clone(), v)),
                     None => {
                         let suggestions = suggestions(orig, &allowed.props);
-                        return Err(error::unknown_param(tool, orig, &suggestions));
+                        return Err(error::unknown_param(lang, tool, orig, &suggestions));
                     }
                 }
             }
@@ -179,10 +189,10 @@ fn normalize_rec(
                         .find(|o| o.as_str() == canon.as_str())
                         .unwrap_or(&siblings[0]);
                     let ignored = siblings.iter().find(|o| *o != kept).unwrap();
-                    return Err(error::duplicate_param(tool, canon, kept, ignored));
+                    return Err(error::duplicate_param(lang, tool, canon, kept, ignored));
                 }
                 let prop_schema = allowed.prop_schema(canon).unwrap_or(&Value::Null);
-                let normalized = normalize_rec(tool, prop_schema, v, &[])?;
+                let normalized = normalize_rec(tool, lang, prop_schema, v, &[])?;
                 out.insert(canon.clone(), normalized);
             }
             Ok(Value::Object(out))
@@ -191,7 +201,7 @@ fn normalize_rec(
             let item_schema = schema.get("items").unwrap_or(&Value::Null);
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(normalize_rec(tool, item_schema, item, &[])?);
+                out.push(normalize_rec(tool, lang, item_schema, item, &[])?);
             }
             Ok(Value::Array(out))
         }
@@ -261,7 +271,7 @@ mod tests {
             "FILE_PATH",
         ] {
             assert_eq!(
-                normalize_args("read", &schema(), &json!({key: "a.txt"})).unwrap(),
+                normalize_args("read", Lang::Zh, &schema(), &json!({key: "a.txt"})).unwrap(),
                 json!({"file_path": "a.txt"}),
                 "key={key}"
             );
@@ -279,16 +289,14 @@ mod tests {
                 "Content": "step 1"
             }]
         });
-        let out = normalize_args("task_write", &schema(), &input).unwrap();
+        let out = normalize_args("task_write", Lang::Zh, &schema(), &input).unwrap();
         assert_eq!(out["tasks"][0]["active_form"], "doing");
         assert_eq!(out["tasks"][0]["content"], "step 1");
     }
 
     #[test]
     fn nested_unknown_key_is_guided() {
-        let err = normalize_args(
-            "task_write",
-            &schema(),
+        let err = normalize_args("task_write", Lang::Zh, &schema(),
             &json!({"tasks": [{"Content": "x", "ActiveFormm": "y"}]}),
         )
         .unwrap_err();
@@ -298,19 +306,17 @@ mod tests {
 
     #[test]
     fn unknown_key_suggests_closest_and_lists_all_when_far() {
-        let err = normalize_args("read", &schema(), &json!({"file_pat": "a.txt"})).unwrap_err();
+        let err = normalize_args("read", Lang::Zh, &schema(), &json!({"file_pat": "a.txt"})).unwrap_err();
         assert!(err.contains("file_path"), "{err}");
         assert!(err.contains("下一步我应该"), "{err}");
-        let far = normalize_args("read", &schema(), &json!({"zzzz": 1})).unwrap_err();
+        let far = normalize_args("read", Lang::Zh, &schema(), &json!({"zzzz": 1})).unwrap_err();
         assert!(far.contains("file_path"), "{far}");
         assert!(far.contains("下一步我应该"), "{far}");
     }
 
     #[test]
     fn exact_match_wins_over_normalized_and_duplicate_is_guided() {
-        let err = normalize_args(
-            "read",
-            &schema(),
+        let err = normalize_args("read", Lang::Zh, &schema(),
             &json!({"filePath": "alias.txt", "file_path": "exact.txt"}),
         )
         .unwrap_err();
@@ -321,7 +327,7 @@ mod tests {
     #[test]
     fn aliases_are_accepted_when_declared() {
         let out = normalize_args_with_aliases(
-            "read",
+            "read", Lang::Zh,
             &schema(),
             &json!({"path": "a.txt"}),
             &[("path", "file_path")],
@@ -347,7 +353,8 @@ mod tests {
             }
         });
         let out =
-            normalize_args("ask_user", &s, &json!({"Options": [{"Label": "A"}, "B"]})).unwrap();
+            normalize_args("ask_user", Lang::Zh,
+&s, &json!({"Options": [{"Label": "A"}, "B"]})).unwrap();
         assert_eq!(out, json!({"options": [{"label": "A"}, "B"]}));
     }
 }

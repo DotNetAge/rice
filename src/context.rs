@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
+use crate::lang::Lang;
 use crate::runtime::RunId;
 
 /// 类型安全的运行时值槽：类型本身就是键。
@@ -148,15 +149,22 @@ pub struct RunCx {
     cancel: Cancel,
     values: Extensions,
     run_id: RunId,
+    lang: Lang,
 }
 
 impl RunCx {
-    pub(crate) fn new(cancel: Cancel, values: Extensions, run_id: RunId) -> Self {
+    pub(crate) fn new(cancel: Cancel, values: Extensions, run_id: RunId, lang: Lang) -> Self {
         Self {
             cancel,
             values,
             run_id,
+            lang,
         }
+    }
+
+    /// 本次运行的模型面文案语言；工具据此生成错误回执与结果标记。
+    pub fn lang(&self) -> Lang {
+        self.lang
     }
 
     /// 是否已取消。
@@ -232,7 +240,7 @@ mod tests {
         let mut values = Extensions::new();
         values.insert(Tenant(7));
         let cancel = Cancel::new();
-        let cx = RunCx::new(cancel.clone(), values, RunId::from("rt-1"));
+        let cx = RunCx::new(cancel.clone(), values, RunId::from("rt-1"), Lang::Zh);
         assert_eq!(cx.get::<Tenant>().map(|t| t.0), Some(7));
         assert!(cx.get::<Session>().is_none());
         assert_eq!(cx.run_id().as_str(), "rt-1");

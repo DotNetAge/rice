@@ -4,7 +4,7 @@
 //! 宿主补一条 `role=tool` 的裁决消息，再以 `Agent::resume` 续跑。
 
 use async_trait::async_trait;
-use ratom::{Agent, BoxError, ExternalInputRequest, Message, Outcome, RunCx, Tool, ToolResult};
+use ratom::{Agent, BoxError, Lang, ExternalInputRequest, Message, Outcome, RunCx, Tool, ToolResult};
 use serde_json::{Value, json};
 
 /// 需要人工授权的工具：每次调用都返回授权请求，本轮到此结束，等宿主补答复重起。
@@ -16,11 +16,11 @@ impl Tool for TransferMoney {
         "transfer_money"
     }
 
-    fn description(&self) -> &str {
+    fn description(&self, _lang: Lang) -> &str {
         "向指定账户转账（高风险操作，需要人工授权）"
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, _lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {

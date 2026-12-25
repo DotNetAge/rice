@@ -40,7 +40,7 @@ $ ratom "src/ 里哪些文件提到了 TODO？"
 
 ```toml
 [dependencies]
-ratom = "0.1.0"
+ratom = "0.2.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # 仅宿主自己的 main 需要
 ```
 
@@ -68,6 +68,8 @@ async fn main() -> Result<(), ratom::Error> {
 
 配置只需三个环境变量（`RATOM_BASE_URL` / `RATOM_API_KEY` / `RATOM_MODEL`），对接任意 OpenAI 兼容端点；默认指向本机 Ollama。其余全部可选：模型客户端、工具、执行器、钩子、会话、控制平面都是可插拔的 trait，见[使用指南](docs/USAGE.md)。
 
+模型面文案有两套：默认英文，调用 `Agent::use_zh()` 后工具描述、参数说明、错误回执与结果标记全部转中文，与主模型的语言保持一致——中文模型用中文推理更准，英文模型用英文。
+
 ## WASM
 
 同一个 crate 可编译到 `wasm32-unknown-unknown`：Agent 循环直接跑在浏览器里，对接允许跨域的端点。验证命令 `cargo check --target wasm32-unknown-unknown --lib`；`examples/browser/` 演示把回答流式写进 DOM。
@@ -85,11 +87,11 @@ cargo run --example session -- /tmp/chat.jsonl "你好"   # 会话落盘
 
 ## 测试
 
-`cargo test` 库测试 181 个，默认不触网；`--features tools` 下库测试达 268 个。真实端点联调通过 `RATOM_BASE_URL` 显式开启。
+`cargo test` 库测试 186 个，默认不触网；`--features tools` 下库测试达 274 个。真实端点联调通过 `RATOM_BASE_URL` 显式开启。
 
 ## 状态
 
-当前版本 `0.1.0`，已发布至 [crates.io](https://crates.io/crates/ratom)，API 文档见 [docs.rs](https://docs.rs/ratom)。API 仍在收敛，破坏性变更以 `feat!` 提交标注。
+当前版本 `0.2.0`，已发布至 [crates.io](https://crates.io/crates/ratom)，API 文档见 [docs.rs](https://docs.rs/ratom)。API 仍在收敛，破坏性变更以 `feat!` 提交标注。
 
 欢迎贡献；小修之外的改动请先开 issue 讨论。
 

@@ -152,7 +152,7 @@ async fn live_ask_user_then_resume() {
     let mut history: Vec<Message> = messages.to_vec();
     history.push(Message::tool(
         &req.tool_call_id,
-        ExternalReply::answer("西瓜").as_tool_text(),
+        ExternalReply::answer("西瓜").as_tool_text(ratom::Lang::Zh),
     ));
 
     let out = Agent::resume(history)

@@ -4,6 +4,7 @@
 //! 再校验，防 `..` 与链接双重逃逸。根与目标都 `canonicalize` 后再比较（macOS 的
 //! `/var` → `/private/var`、`/tmp` → `/private/tmp` 否则会误判逃逸）。
 
+use crate::lang::{Lang, pick};
 use std::path::{Component, Path, PathBuf};
 
 use super::error;
@@ -74,29 +75,51 @@ impl WorkDir {
 
     /// 解析一个必须已存在的路径：词法越界先拒（不做任何 I/O），
     /// 再 `canonicalize` 后校验仍在基准目录内（防符号链接逃逸）。
-    pub fn resolve_existing(&self, input: &str, verb: &str) -> Result<PathBuf, String> {
+    pub fn resolve_existing(
+        &self,
+        lang: Lang,
+        input: &str,
+        verb: &str,
+    ) -> Result<PathBuf, String> {
         let candidate = self.absolute(input);
         if !candidate.starts_with(&self.root) {
-            self.ensure_inside(&candidate, input)?;
+            self.ensure_inside(lang, &candidate, input)?;
         }
         let canonical = std::fs::canonicalize(&candidate)
-            .map_err(|e| error::file_error(verb, &candidate, &e))?;
-        self.ensure_inside(&canonical, input)?;
+            .map_err(|e| error::file_error(lang, verb, &candidate, &e))?;
+        self.ensure_inside(lang, &canonical, input)?;
         Ok(canonical)
     }
 
     /// 解析一个目录路径（`None` / 空串表示基准目录本身）。
-    pub fn resolve_dir(&self, input: Option<&str>, verb: &str) -> Result<PathBuf, String> {
+    pub fn resolve_dir(
+        &self,
+        lang: Lang,
+        input: Option<&str>,
+        verb: &str,
+    ) -> Result<PathBuf, String> {
         let raw = input
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(".");
-        let path = self.resolve_existing(raw, verb)?;
+        let path = self.resolve_existing(lang, raw, verb)?;
         if !path.is_dir() {
             return Err(error::guide(
-                &format!("访问 \"{raw}\" 时发现它不是目录"),
-                "该路径存在但不是目录，无法按目录处理",
-                "确认要访问的目录路径（或用 ls 查看父目录）后重新调用",
+                lang,
+                &match lang {
+                    Lang::Zh => format!("访问 \"{raw}\" 时发现它不是目录"),
+                    Lang::En => format!("tried to use \"{raw}\" as a directory, but it is not one"),
+                },
+                pick(
+                    lang,
+                    "该路径存在但不是目录，无法按目录处理",
+                    "the path exists but is not a directory, so it cannot be used as one",
+                ),
+                pick(
+                    lang,
+                    "确认要访问的目录路径（或用 ls 查看父目录）后重新调用",
+                    "confirm the directory path (or list the parent with ls) and call again",
+                ),
             ));
         }
         Ok(path)
@@ -107,7 +130,12 @@ impl WorkDir {
     ///
     /// 返回 `(规范路径, 是否在基准目录内)`：越界不在这里拒绝，由写类工具按
     /// 授权策略处理（Allow / Prompt 发请求 / Forbid 硬拒绝，§2.5）。
-    pub fn resolve_write_target(&self, input: &str, verb: &str) -> Result<(PathBuf, bool), String> {
+    pub fn resolve_write_target(
+        &self,
+        lang: Lang,
+        input: &str,
+        verb: &str,
+    ) -> Result<(PathBuf, bool), String> {
         let candidate = self.absolute(input);
         if let Ok(canonical) = std::fs::canonicalize(&candidate) {
             let inside = canonical.starts_with(&self.root);
@@ -118,7 +146,7 @@ impl WorkDir {
         loop {
             if cur.exists() {
                 let base =
-                    std::fs::canonicalize(cur).map_err(|e| error::file_error(verb, cur, &e))?;
+                    std::fs::canonicalize(cur).map_err(|e| error::file_error(lang, verb, cur, &e))?;
                 let mut full = base;
                 for name in tail.iter().rev() {
                     full.push(name);
@@ -136,25 +164,52 @@ impl WorkDir {
             }
         }
         Err(error::guide(
-            &format!("解析写入路径 \"{input}\" 时失败"),
-            "找不到任何已存在的祖先目录",
-            "确认基准工作目录存在且路径拼写正确后重新调用",
+            lang,
+            &match lang {
+                Lang::Zh => format!("解析写入路径 \"{input}\" 时失败"),
+                Lang::En => format!("could not resolve the write path \"{input}\""),
+            },
+            pick(
+                lang,
+                "找不到任何已存在的祖先目录",
+                "no existing ancestor directory could be found",
+            ),
+            pick(
+                lang,
+                "确认基准工作目录存在且路径拼写正确后重新调用",
+                "confirm the base working directory exists and the path is spelled correctly, then call again",
+            ),
         ))
     }
 
     /// 校验规范路径仍在基准目录内。
-    fn ensure_inside(&self, path: &Path, raw: &str) -> Result<(), String> {
+    fn ensure_inside(&self, lang: Lang, path: &Path, raw: &str) -> Result<(), String> {
         if path.starts_with(&self.root) {
             return Ok(());
         }
         Err(error::guide(
-            &format!("访问路径 \"{raw}\" 时被拒绝"),
-            &format!(
-                "解析后的路径 {} 不在工作目录 {} 内",
-                path.display(),
-                self.root.display()
+            lang,
+            &match lang {
+                Lang::Zh => format!("访问路径 \"{raw}\" 时被拒绝"),
+                Lang::En => format!("was denied access to path \"{raw}\""),
+            },
+            &match lang {
+                Lang::Zh => format!(
+                    "解析后的路径 {} 不在工作目录 {} 内",
+                    path.display(),
+                    self.root.display()
+                ),
+                Lang::En => format!(
+                    "the resolved path {} is outside the working directory {}",
+                    path.display(),
+                    self.root.display()
+                ),
+            },
+            pick(
+                lang,
+                "只访问工作目录内的路径；如果确实需要访问外部路径，请告知用户调整工作目录或由宿主处理",
+                "only access paths inside the working directory; if an outside path is really needed, ask the user to change the working directory or let the host handle it",
             ),
-            "只访问工作目录内的路径；如果确实需要访问外部路径，请告知用户调整工作目录或由宿主处理",
         ))
     }
 }
@@ -229,12 +284,12 @@ pub fn image_mime(path: &Path) -> Option<&'static str> {
 /// 覆盖：设备文件、二进制目标、`.git/` 内部（含 `.git` 指针文件指向的真实 gitdir）、
 /// `.agents/`、`.codex/`、`.aws/`、`.ssh/`、`.env` 类凭据文件。路径比对按小写做，
 /// 避免 macOS 大小写不敏感文件系统绕过。
-pub fn protected_reason(root: &Path, path: &Path) -> Option<&'static str> {
+pub fn protected_reason(lang: Lang, root: &Path, path: &Path) -> Option<&'static str> {
     if is_device_path(path) {
-        return Some("设备文件");
+        return Some(pick(lang, "设备文件", "device file"));
     }
     if is_binary_ext(path) {
-        return Some("二进制目标");
+        return Some(pick(lang, "二进制目标", "binary artifact"));
     }
     let lower = path.to_string_lossy().to_ascii_lowercase();
     let components: Vec<String> = path
@@ -245,19 +300,27 @@ pub fn protected_reason(root: &Path, path: &Path) -> Option<&'static str> {
         .iter()
         .any(|c| PROTECTED_DIRS.contains(&c.as_str()))
     {
-        return Some("受保护目录（.git / .agents / .codex / .aws / .ssh）");
+        return Some(pick(
+            lang,
+            "受保护目录（.git / .agents / .codex / .aws / .ssh）",
+            "protected directory (.git / .agents / .codex / .aws / .ssh)",
+        ));
     }
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let name = name.to_ascii_lowercase();
         if name == ".env" || name.starts_with(".env.") {
-            return Some("凭据文件（.env）");
+            return Some(pick(lang, "凭据文件（.env）", "credential file (.env)"));
         }
     }
     // `.git` 是指针文件时，其 `gitdir:` 指向的真实目录同样受保护。
     if let Some(gitdir) = git_dir_target(root) {
         let gitdir_lower = gitdir.to_string_lossy().to_ascii_lowercase();
         if lower == gitdir_lower || lower.starts_with(&format!("{gitdir_lower}/")) {
-            return Some(".git 元数据目录（gitdir）");
+            return Some(pick(
+                lang,
+                ".git 元数据目录（gitdir）",
+                ".git metadata directory (gitdir)",
+            ));
         }
     }
     None
@@ -328,17 +391,17 @@ mod tests {
     fn resolve_existing_accepts_inside_and_rejects_outside() {
         let (wd, root) = temp_workdir("resolve");
         std::fs::write(root.join("a.txt"), "x").unwrap();
-        let p = wd.resolve_existing("a.txt", "读取").unwrap();
+        let p = wd.resolve_existing(Lang::Zh, "a.txt", "读取").unwrap();
         assert_eq!(p, root.join("a.txt"));
 
-        let err = wd.resolve_existing("../escape.txt", "读取").unwrap_err();
+        let err = wd.resolve_existing(Lang::Zh, "../escape.txt", "读取").unwrap_err();
         assert!(err.contains("下一步我应该"), "越界应是引导错误: {err}");
         assert!(err.contains("不在工作目录"), "应说明越界: {err}");
 
-        let err = wd.resolve_existing("/etc/hosts", "读取").unwrap_err();
+        let err = wd.resolve_existing(Lang::Zh, "/etc/hosts", "读取").unwrap_err();
         assert!(err.contains("不在工作目录"), "绝对路径越界: {err}");
 
-        let err = wd.resolve_existing("missing.txt", "读取").unwrap_err();
+        let err = wd.resolve_existing(Lang::Zh, "missing.txt", "读取").unwrap_err();
         assert!(err.contains("下一步我应该"), "不存在应是引导错误: {err}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -346,10 +409,10 @@ mod tests {
     #[test]
     fn resolve_write_target_handles_new_nested_path_and_flags_outside() {
         let (wd, root) = temp_workdir("write");
-        let (p, inside) = wd.resolve_write_target("sub/dir/new.txt", "写入").unwrap();
+        let (p, inside) = wd.resolve_write_target(Lang::Zh, "sub/dir/new.txt", "写入").unwrap();
         assert_eq!(p, root.join("sub/dir/new.txt"));
         assert!(inside, "工作目录内应为 inside");
-        let (p, inside) = wd.resolve_write_target("../out.txt", "写入").unwrap();
+        let (p, inside) = wd.resolve_write_target(Lang::Zh, "../out.txt", "写入").unwrap();
         assert_eq!(p, root.parent().unwrap().join("out.txt"));
         assert!(!inside, "越界写入应标记为 outside，由授权策略处理");
         let _ = std::fs::remove_dir_all(&root);
@@ -359,9 +422,9 @@ mod tests {
     fn resolve_dir_defaults_to_root_and_checks_is_dir() {
         let (wd, root) = temp_workdir("dir");
         std::fs::write(root.join("f.txt"), "x").unwrap();
-        assert_eq!(wd.resolve_dir(None, "列出目录").unwrap(), root);
-        assert_eq!(wd.resolve_dir(Some(""), "列出目录").unwrap(), root);
-        let err = wd.resolve_dir(Some("f.txt"), "列出目录").unwrap_err();
+        assert_eq!(wd.resolve_dir(Lang::Zh, None, "列出目录").unwrap(), root);
+        assert_eq!(wd.resolve_dir(Lang::Zh, Some(""), "列出目录").unwrap(), root);
+        let err = wd.resolve_dir(Lang::Zh, Some("f.txt"), "列出目录").unwrap_err();
         assert!(err.contains("不是目录"), "得到 {err}");
         assert!(err.contains("下一步我应该"));
         let _ = std::fs::remove_dir_all(&root);
@@ -376,7 +439,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), "x").unwrap();
         symlink(&outside, root.join("link")).unwrap();
-        let err = wd.resolve_existing("link/secret.txt", "读取").unwrap_err();
+        let err = wd.resolve_existing(Lang::Zh, "link/secret.txt", "读取").unwrap_err();
         assert!(err.contains("不在工作目录"), "符号链接逃逸应被拒: {err}");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
@@ -427,17 +490,17 @@ mod tests {
             ("/work/proj/sub/.ENV", "凭据文件（.env）"),
         ] {
             assert_eq!(
-                protected_reason(root, Path::new(p)),
+                protected_reason(Lang::Zh, root, Path::new(p)),
                 Some(reason),
                 "路径 {p} 应被保护"
             );
         }
         assert_eq!(
-            protected_reason(root, Path::new("/work/proj/src/main.rs")),
+            protected_reason(Lang::Zh, root, Path::new("/work/proj/src/main.rs")),
             None
         );
         assert_eq!(
-            protected_reason(root, Path::new("/work/proj/environment.txt")),
+            protected_reason(Lang::Zh, root, Path::new("/work/proj/environment.txt")),
             None
         );
     }

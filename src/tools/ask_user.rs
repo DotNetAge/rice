@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
+use crate::lang::{Lang, pick};
 use crate::error::BoxError;
 use crate::input::ExternalInputRequest;
 use crate::tool::{Tool, ToolResult};
@@ -24,7 +25,13 @@ const MAX_OPTIONS: usize = 3;
 /// `header` 按字符截断的上限。
 const HEADER_MAX_CHARS: usize = 12;
 
-const DESC: &str = "向用户提问，用界面选项收集偏好或决策（本轮到此结束，用户在界面上回答后，宿主带答复重起一次）。\n\n优先只问 1 题，一次调用不超过 3 题；一次运行只调用一次。每题必须给 2–3 个互斥选项，推荐选项放在第一并在 label 末尾加 (Recommended)，不要自带「其他」选项（界面会自动附加自由输入）。同时问多件事用一次调用的多题形式。header 是界面短标签（≤12 字符），description 写清每个选项的影响与取舍。没有选项的开放式问题不允许。";
+const DESC_ZH: &str = "向用户提问，用界面选项收集偏好或决策（本轮到此结束，用户在界面上回答后，宿主带答复重起一次）。\n\n优先只问 1 题，一次调用不超过 3 题；一次运行只调用一次。每题必须给 2–3 个互斥选项，推荐选项放在第一并在 label 末尾加（推荐），不要自带「其他」选项（界面会自动附加自由输入）。同时问多件事用一次调用的多题形式。header 是界面短标签（≤12 字符），description 写清每个选项的影响与取舍。没有选项的开放式问题不允许。";
+
+const DESC_EN: &str = "Ask the user, collecting preferences or decisions through UI options (this turn ends here; the host restarts afterwards with the answer).\n\nPrefer a single question; never more than 3 per call; call at most once per run. Every question needs 2-3 mutually exclusive options: put the recommended one first and append (Recommended) to its label, and do not add your own \"Other\" option (the UI appends free-form input). Ask several things at once by passing multiple questions in one call. header is a short UI label (<=12 chars); description explains the impact and trade-offs of each option. Open-ended questions without options are not allowed.";
+
+fn desc(lang: Lang) -> &'static str {
+    pick(lang, DESC_ZH, DESC_EN)
+}
 
 /// `ask_user` 工具。
 pub struct AskUserTool;
@@ -59,27 +66,43 @@ struct AskQuestion {
 }
 
 /// 归一化并校验原始 `questions` 值。
-fn normalize_questions(raw: &Value) -> Result<Vec<AskQuestion>, String> {
+fn normalize_questions(lang: Lang, raw: &Value) -> Result<Vec<AskQuestion>, String> {
     let Some(arr) = raw.as_array() else {
         return Err(error::invalid_args(
+            lang,
             "ask_user",
-            "questions 必须是数组，每项形如 {id?, header, question, options}",
+            pick(
+                lang,
+                "questions 必须是数组，每项形如 {id?, header, question, options}",
+                "questions must be an array of {id?, header, question, options}",
+            ),
         ));
     };
     if arr.is_empty() {
         return Err(error::invalid_value(
+            lang,
             "ask_user",
             "questions",
             "[]",
-            "至少提供 1 题（一次最多 3 题）",
+            pick(
+                lang,
+                "至少提供 1 题（一次最多 3 题）",
+                "provide at least 1 question (at most 3 per call)",
+            ),
         ));
     }
     if arr.len() > MAX_QUESTIONS {
         return Err(error::invalid_value(
+            lang,
             "ask_user",
             "questions",
-            &format!("{} 项", arr.len()),
-            &format!("一次最多问 {MAX_QUESTIONS} 题；把问题合并或拆到后续调用"),
+            &got_items(lang, arr.len()),
+            &match lang {
+                Lang::Zh => format!("一次最多问 {MAX_QUESTIONS} 题；把问题合并或拆到后续调用"),
+                Lang::En => format!(
+                    "ask at most {MAX_QUESTIONS} questions per call; merge them or split across calls"
+                ),
+            },
         ));
     }
 
@@ -88,10 +111,15 @@ fn normalize_questions(raw: &Value) -> Result<Vec<AskQuestion>, String> {
     for (idx, item) in arr.iter().enumerate() {
         let Some(obj) = item.as_object() else {
             return Err(error::invalid_value(
+                lang,
                 "ask_user",
                 &format!("questions[{idx}]"),
                 &format!("{item}"),
-                "每题必须是对象，形如 {id?, header, question, options}",
+                pick(
+                    lang,
+                    "每题必须是对象，形如 {id?, header, question, options}",
+                    "each question must be an object shaped {id?, header, question, options}",
+                ),
             ));
         };
 
@@ -110,43 +138,69 @@ fn normalize_questions(raw: &Value) -> Result<Vec<AskQuestion>, String> {
             .to_string();
         if question.is_empty() {
             return Err(error::invalid_value(
+                lang,
                 "ask_user",
                 &format!("questions[{idx}].question"),
                 "\"\"",
-                "题面不能为空；用一句清楚的问题描述要确认什么",
+                pick(
+                    lang,
+                    "题面不能为空；用一句清楚的问题描述要确认什么",
+                    "the question text must not be empty; state in one clear sentence what needs confirming",
+                ),
             ));
         }
         if header.is_empty() {
             return Err(error::invalid_value(
+                lang,
                 "ask_user",
                 &format!("questions[{idx}].header"),
                 "\"\"",
-                "每题必须给一个非空的 UI 短标签 header（≤12 字符）",
+                pick(
+                    lang,
+                    "每题必须给一个非空的 UI 短标签 header（≤12 字符）",
+                    "each question needs a non-empty short UI label `header` (≤12 characters)",
+                ),
             ));
         }
 
         let Some(options_raw) = obj.get("options").and_then(Value::as_array) else {
             return Err(error::invalid_value(
+                lang,
                 "ask_user",
                 &format!("questions[{idx}].options"),
-                "缺失或不是数组",
-                "每题至少给 2 个互斥选项，每项为 {label, description} 或纯字符串",
+                pick(lang, "缺失或不是数组", "missing or not an array"),
+                pick(
+                    lang,
+                    "每题至少给 2 个互斥选项，每项为 {label, description} 或纯字符串",
+                    "give at least 2 mutually exclusive options, each {label, description} or a plain string",
+                ),
             ));
         };
         if options_raw.len() < MIN_OPTIONS {
             return Err(error::invalid_value(
+                lang,
                 "ask_user",
                 &format!("questions[{idx}].options"),
-                &format!("{} 项", options_raw.len()),
-                "不允许开放式提问，每题至少给 2 个互斥选项（界面选项下方自带其他补充）",
+                &got_items(lang, options_raw.len()),
+                pick(
+                    lang,
+                    "不允许开放式提问，每题至少给 2 个互斥选项（界面选项下方自带其他补充）",
+                    "open-ended questions are not allowed; give at least 2 mutually exclusive options (the UI offers a free-form field below)",
+                ),
             ));
         }
         if options_raw.len() > MAX_OPTIONS {
             return Err(error::invalid_value(
+                lang,
                 "ask_user",
                 &format!("questions[{idx}].options"),
-                &format!("{} 项", options_raw.len()),
-                &format!("每题最多 {MAX_OPTIONS} 个互斥选项；把相近选项合并"),
+                &got_items(lang, options_raw.len()),
+                &match lang {
+                    Lang::Zh => format!("每题最多 {MAX_OPTIONS} 个互斥选项；把相近选项合并"),
+                    Lang::En => format!(
+                        "at most {MAX_OPTIONS} mutually exclusive options per question; merge similar ones"
+                    ),
+                },
             ));
         }
         let mut options = Vec::with_capacity(options_raw.len());
@@ -155,10 +209,15 @@ fn normalize_questions(raw: &Value) -> Result<Vec<AskQuestion>, String> {
                 Value::String(s) => {
                     if s.trim().is_empty() {
                         return Err(error::invalid_value(
+                            lang,
                             "ask_user",
                             &format!("questions[{idx}].options[{oi}]"),
                             &format!("{opt}"),
-                            "选项不能为空；给出明确可选的 label",
+                            pick(
+                                lang,
+                                "选项不能为空；给出明确可选的 label",
+                                "an option must not be empty; give a clear selectable label",
+                            ),
                         ));
                     }
                     AskOption {
@@ -175,10 +234,15 @@ fn normalize_questions(raw: &Value) -> Result<Vec<AskQuestion>, String> {
                         .to_string();
                     if label.is_empty() {
                         return Err(error::invalid_value(
+                            lang,
                             "ask_user",
                             &format!("questions[{idx}].options[{oi}].label"),
                             "\"\"",
-                            "每个选项必须有非空的 label",
+                            pick(
+                                lang,
+                                "每个选项必须有非空的 label",
+                                "every option needs a non-empty label",
+                            ),
                         ));
                     }
                     AskOption {
@@ -193,10 +257,15 @@ fn normalize_questions(raw: &Value) -> Result<Vec<AskQuestion>, String> {
                 }
                 other => {
                     return Err(error::invalid_value(
+                        lang,
                         "ask_user",
                         &format!("questions[{idx}].options[{oi}]"),
                         &format!("{other}"),
-                        "选项必须是字符串或 {label, description} 对象",
+                        pick(
+                            lang,
+                            "选项必须是字符串或 {label, description} 对象",
+                            "an option must be a string or a {label, description} object",
+                        ),
                     ));
                 }
             };
@@ -227,6 +296,14 @@ fn normalize_questions(raw: &Value) -> Result<Vec<AskQuestion>, String> {
         });
     }
     Ok(out)
+}
+
+/// 「N 项」计数短语。
+fn got_items(lang: Lang, n: usize) -> String {
+    match lang {
+        Lang::Zh => format!("{n} 项"),
+        Lang::En => format!("{n} items"),
+    }
 }
 
 /// 按字符（非字节）截断，UTF-8 边界安全；超长不报错。
@@ -263,28 +340,28 @@ impl Tool for AskUserTool {
         "ask_user"
     }
 
-    fn description(&self) -> &str {
-        DESC
+    fn description(&self, lang: Lang) -> &str {
+        desc(lang)
     }
 
-    fn parameters(&self) -> Value {
+    fn parameters(&self, lang: Lang) -> Value {
         json!({
             "type": "object",
             "properties": {
                 "questions": {
                     "type": "array",
-                    "description": "要问用户的问题列表（1–3 题）",
+                    "description": pick(lang, "要问用户的问题列表（1–3 题）", "Questions to ask the user (1-3)"),
                     "minItems": 1,
                     "maxItems": MAX_QUESTIONS,
                     "items": {
                         "type": "object",
                         "properties": {
-                            "id": {"type": "string", "description": "snake_case 稳定标识（可选，缺省自动补 q1…）"},
-                            "header": {"type": "string", "description": "界面短标签（≤12 字符）"},
-                            "question": {"type": "string", "description": "单句问题"},
+                            "id": {"type": "string", "description": pick(lang, "snake_case 稳定标识（可选，缺省自动补 q1…）", "Stable snake_case id (optional; defaults to q1, q2, ...)"),},
+                            "header": {"type": "string", "description": pick(lang, "界面短标签（≤12 字符）", "Short UI label (<=12 chars)"),},
+                            "question": {"type": "string", "description": pick(lang, "单句问题", "The question, one sentence"),},
                             "options": {
                                 "type": "array",
-                                "description": "2–3 个互斥选项；每项为 {label, description} 或字符串",
+                                "description": pick(lang, "2–3 个互斥选项；每项为 {label, description} 或字符串", "2-3 mutually exclusive options; each is {label, description} or a string"),
                                 "minItems": MIN_OPTIONS,
                                 "maxItems": MAX_OPTIONS,
                                 "items": {
@@ -312,14 +389,14 @@ impl Tool for AskUserTool {
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
         if cx.is_cancelled() {
-            return Err(error::cancelled("ask_user").into());
+            return Err(error::cancelled(cx.lang(), "ask_user").into());
         }
-        let args = super::args::normalize_args("ask_user", &self.parameters(), &args)?;
+        let args = super::args::normalize_args("ask_user", cx.lang(), &self.parameters(cx.lang()), &args)?;
         let raw_questions = match args.get("questions") {
             Some(v) => v,
-            None => return Err(error::missing_param("ask_user", "questions").into()),
+            None => return Err(error::missing_param(cx.lang(), "ask_user", "questions").into()),
         };
-        let questions = normalize_questions(raw_questions)?;
+        let questions = normalize_questions(cx.lang(), raw_questions)?;
         let details = json!({
             "questions": questions_to_json(&questions),
         });
@@ -346,8 +423,8 @@ mod tests {
     fn schema_limits_share_constants() {
         let tool = AskUserTool::new();
         assert_eq!(tool.name(), "ask_user");
-        assert!(tool.description().chars().count() <= 1200);
-        let schema = tool.parameters();
+        assert!(tool.description(Lang::Zh).chars().count() <= 1200);
+        let schema = tool.parameters(Lang::Zh);
         assert_eq!(schema["required"][0], "questions");
         assert_eq!(schema["properties"]["questions"]["maxItems"], MAX_QUESTIONS);
         let opt = &schema["properties"]["questions"]["items"]["properties"]["options"];

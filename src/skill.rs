@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
+use crate::lang::{Lang, pick};
 use crate::error::BoxError;
-use crate::tool::{TRUNCATE_MARKER, Tool, ToolResult, truncate_middle};
+use crate::tool::{Tool, ToolResult, truncate_marker, truncate_middle};
 use crate::tools::{args, error};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -72,11 +73,11 @@ impl SkillTool {
     }
 }
 
-fn schema() -> Value {
+fn schema(lang: Lang) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "name": {"type": "string", "description": "技能名（与目录名一致）"}
+            "name": {"type": "string", "description": pick(lang, "技能名（与目录名一致）", "Skill name (matches the directory name)")}
         },
         "required": ["name"]
     })
@@ -88,38 +89,53 @@ impl Tool for SkillTool {
         SKILL_TOOL_NAME
     }
 
-    fn description(&self) -> &str {
-        "按名称加载一份技能的完整指令。目录里出现的技能名都可以加载；想知道某个任务该怎么做、要用哪些工具与资源时调用。每次调用都返回全文，加载过的内容不会留在工具里，需要就再取一次。"
+    fn description(&self, lang: Lang) -> &str {
+        pick(
+            lang,
+            "按名称加载一份技能的完整指令。目录里出现的技能名都可以加载；想知道某个任务该怎么做、要用哪些工具与资源时调用。每次调用都返回全文，加载过的内容不会留在工具里，需要就再取一次。",
+            "Load the full instructions of a skill by name. Any skill listed in the directory can be loaded; call it when you want to know how a task should be done and which tools and resources to use. Every call returns the full text and nothing is kept inside the tool, so load it again when you need it.",
+        )
     }
 
-    fn parameters(&self) -> Value {
-        schema()
+    fn parameters(&self, lang: Lang) -> Value {
+        schema(lang)
     }
 
     fn supports_parallel(&self) -> bool {
         true
     }
 
-    async fn execute(&self, _cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let args = args::normalize_args(SKILL_TOOL_NAME, &schema(), &args)?;
+    async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
+        let args = args::normalize_args(SKILL_TOOL_NAME, cx.lang(), &schema(cx.lang()), &args)?;
+        let lang = cx.lang();
         let Some(name_val) = args.get("name") else {
-            return Err(error::missing_param(SKILL_TOOL_NAME, "name").into());
+            return Err(error::missing_param(lang, SKILL_TOOL_NAME, "name").into());
         };
         let Some(name) = name_val.as_str() else {
             return Err(error::invalid_value(
+                lang,
                 SKILL_TOOL_NAME,
                 "name",
                 &name_val.to_string(),
-                "name 必须是技能目录中的字符串名字",
+                pick(
+                    lang,
+                    "name 必须是技能目录中的字符串名字",
+                    "name must be the string name from the skill catalog",
+                ),
             )
             .into());
         };
         if name.trim().is_empty() {
             return Err(error::invalid_value(
+                lang,
                 SKILL_TOOL_NAME,
                 "name",
                 "\"\"",
-                "name 不能为空，按技能目录中的名字填写",
+                pick(
+                    lang,
+                    "name 不能为空，按技能目录中的名字填写",
+                    "name must not be empty; use a name from the skill catalog",
+                ),
             )
             .into());
         }
@@ -132,32 +148,68 @@ impl Tool for SkillTool {
                     .into_iter()
                     .map(|s| s.name)
                     .collect();
-                let hint = if available.is_empty() {
-                    "当前没有可用技能；先告知用户或检查宿主装配".to_string()
-                } else {
-                    format!("改用已注册的技能：{}", available.join(", "))
+                let hint = match (lang, available.is_empty()) {
+                    (Lang::Zh, true) => "当前没有可用技能；先告知用户或检查宿主装配".to_string(),
+                    (Lang::En, true) => {
+                        "no skill is available right now; tell the user or check the host wiring"
+                            .to_string()
+                    }
+                    (Lang::Zh, false) => format!("改用已注册的技能：{}", available.join(", ")),
+                    (Lang::En, false) => {
+                        format!("use one of the registered skills: {}", available.join(", "))
+                    }
                 };
-                return Err(error::not_found("技能", name, &hint).into());
+                let kind = pick(lang, "技能", "skill");
+                return Err(error::not_found(lang, kind, name, &hint).into());
             }
             Err(e) => {
                 return Err(error::guide(
-                    "调用 skill 时技能注册表读取失败",
-                    &error::with_detail("宿主注入的技能注册表返回错误", e),
-                    "检查技能注册表的实现，或把错误信息告知用户",
+                    lang,
+                    pick(
+                        lang,
+                        "调用 skill 时技能注册表读取失败",
+                        "could not read the skill registry while handling skill",
+                    ),
+                    &error::with_detail(
+                        lang,
+                        pick(
+                            lang,
+                            "宿主注入的技能注册表返回错误",
+                            "the host-injected skill registry returned an error",
+                        ),
+                        e,
+                    ),
+                    pick(
+                        lang,
+                        "检查技能注册表的实现，或把错误信息告知用户",
+                        "check the skill registry implementation, or show the error to the user",
+                    ),
                 )
                 .into());
             }
         };
 
-        let mut text = truncate_middle(&doc.instructions, SKILL_MAX_CHARS, TRUNCATE_MARKER);
+        let mut text = truncate_middle(&doc.instructions, SKILL_MAX_CHARS, truncate_marker(lang));
         if !doc.resources.is_empty() {
-            text.push_str(&format!("\n\n[可用资源：{}]", doc.resources.join(", ")));
+            text.push_str(&pick(
+                lang,
+                &format!("\n\n[可用资源：{}]", doc.resources.join(", ")),
+                &format!("\n\n[Available resources: {}]", doc.resources.join(", ")),
+            ));
             if let Some(dir) = &doc.location {
-                text.push_str(&format!("\n[资源基准：{dir}]"));
+                text.push_str(&pick(
+                    lang,
+                    &format!("\n[资源基准：{dir}]"),
+                    &format!("\n[Resource base: {dir}]"),
+                ));
             }
         }
         if !doc.allowed_tools.is_empty() {
-            text.push_str(&format!("\n\n[可用工具：{}]", doc.allowed_tools.join(", ")));
+            text.push_str(&pick(
+                lang,
+                &format!("\n\n[可用工具：{}]", doc.allowed_tools.join(", ")),
+                &format!("\n\n[Available tools: {}]", doc.allowed_tools.join(", ")),
+            ));
         }
         Ok(ToolResult::text(text))
     }
@@ -188,7 +240,7 @@ mod tests {
     }
 
     fn cx() -> RunCx {
-        RunCx::new(Cancel::new(), Extensions::new(), RunId::from("rt-skill"))
+        RunCx::new(Cancel::new(), Extensions::new(), RunId::from("rt-skill"), Lang::Zh)
     }
 
     fn tool(doc: Option<SkillDoc>) -> SkillTool {
@@ -282,7 +334,7 @@ mod tests {
 
     #[test]
     fn schema_is_valid_and_requires_name() {
-        let s = schema();
+        let s = schema(Lang::Zh);
         assert_eq!(s["required"], json!(["name"]));
         assert_eq!(s["properties"]["name"]["type"], "string");
     }
