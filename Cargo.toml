@@ -22,6 +22,7 @@ include = [
     "docs/DESIGN.md",
     "docs/DESIGN-TOOLS.md",
     "docs/DESIGN-SESSION.md",
+    "docs/DESIGN-LANG.md",
     "docs/USAGE.md",
     "docs/TOOL_GUIDE.md",
     "docs/HOOK_GUIDE.md",
