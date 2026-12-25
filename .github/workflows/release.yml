@@ -116,6 +116,9 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     steps:
+      # 读 Cargo.toml 的版本号；顺带给 gh 提供 git 上下文（否则 gh release download 会报 "failed to run git"）
+      - uses: actions/checkout@v5
+
       - name: 准备 gh-pages 工作区
         env:
           GH_TOKEN: ${{ github.token }}
@@ -140,7 +143,8 @@ jobs:
         run: |
           set -eu
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          gh release download "v${version}" --pattern "*.deb" --dir pages/pool --clobber
+          gh release download "v${version}" --repo "${GITHUB_REPOSITORY}" \
+            --pattern "*.deb" --dir pages/pool --clobber
 
       - name: 生成 Packages 索引
         run: |
