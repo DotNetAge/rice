@@ -128,7 +128,8 @@ jobs:
             --pattern SHA256SUMS --dir /tmp/old --clobber 2>/dev/null || true
           cd dist
           sha256sum *.tar.gz *.deb > /tmp/new.sums
-          cat /tmp/old/SHA256SUMS /tmp/new.sums 2>/dev/null \
+          # 新条目在前：去重是"先到先得"，旧值不能盖掉刚算出来的
+          cat /tmp/new.sums /tmp/old/SHA256SUMS 2>/dev/null \
             | awk 'NF{print $2" "$1}' | awk '!seen[$1]++{print $1" "$2}' \
             | awk '{print $2"  "$1}' | sort -k2 > SHA256SUMS
           cat SHA256SUMS
