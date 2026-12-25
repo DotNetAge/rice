@@ -4,6 +4,10 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      targets:
+        description: "只构建这些 triple（逗号分隔，留空=全部）"
+        required: false
 
 permissions:
   contents: write
@@ -16,6 +20,8 @@ jobs:
   build:
     name: 构建 ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    # 允许只重建一部分平台（macOS runner 排队时先补 Linux）
+    if: inputs.targets == '' || contains(format(',{0},', inputs.targets), format(',{0},', matrix.target))
     strategy:
       fail-fast: false
       matrix:
@@ -82,6 +88,8 @@ jobs:
   release:
     name: 发布 GitHub Release
     needs: build
+    # 部分平台被取消时，仍把已构建成功的产物发出去
+    if: always() && needs.build.result != 'cancelled'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -91,11 +99,21 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: 生成校验和
+      - name: 生成校验和（与已有 Release 合并）
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          # 部分重建时不能把没重建平台的条目冲掉，先把旧的取回来
+          mkdir -p /tmp/old
+          gh release download "v${version}" --repo "${GITHUB_REPOSITORY}" \
+            --pattern SHA256SUMS --dir /tmp/old --clobber 2>/dev/null || true
           cd dist
-          sha256sum *.tar.gz *.deb > SHA256SUMS
+          sha256sum *.tar.gz *.deb > /tmp/new.sums
+          cat /tmp/old/SHA256SUMS /tmp/new.sums 2>/dev/null \
+            | awk 'NF{print $2" "$1}' | awk '!seen[$1]++{print $1" "$2}' \
+            | awk '{print $2"  "$1}' | sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
       - name: 创建或更新 Release
