@@ -83,12 +83,18 @@ jobs:
           tar -czf "dist/${name}.tar.gz" -C dist "${name}"
           rm -rf "dist/${name}"
 
+      # 不用 cargo-deb：它得在目标 glibc 上编译安装，ubuntu-22.04 runner
+      # 会捡到缓存里 2.39 编译的二进制而直接崩。这里用纯标准库脚本打包。
       - name: 生成 deb
+        if: matrix.platform == 'linux'
+        run: python3 scripts/pack_deb.py ${{ matrix.target }} dist
+
+      - name: 校验 deb 可被 dpkg 读取
         if: matrix.platform == 'linux'
         run: |
           set -eu
-          cargo install cargo-deb --locked
-          cargo deb --no-build --target ${{ matrix.target }} -o dist
+          dpkg-deb -c dist/*.deb
+          dpkg-deb -f dist/*.deb Package Version Architecture Depends
 
       - uses: actions/upload-artifact@v4
         with:
