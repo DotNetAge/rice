@@ -18,7 +18,7 @@ metadata:
 
 完整调用面、事件表、协议细节与示例输出见 [references/usage-guide.md](references/usage-guide.md)；本文覆盖常规任务所需的决策与模板。
 
-参考工具集阶段 A（内核三处扩展、六个文件工具、`bash` 能力补齐）、阶段 B（`task_write`/`task_list`/`ask_user`）与阶段 C（内核 `skill`）已落地，本文按当前源码描述。派发与多 Agent 编排不在本库，见 `DESIGN.md` §九。
+参考工具集与技能机制已落地：native 下 `Preset::Full` 自动按 `.agents/skills` → `~/.agents/skills` 发现技能（宿主可注入覆盖），`mcp` 只解析 `.agents/mcp.json` → `~/.agents/mcp.json` 清单，客户端运行时归生态包。派发与多 Agent 编排不在本库，见 `DESIGN.md` §九。
 
 ## 何时使用
 
@@ -125,7 +125,7 @@ impl Llm for FixedLlm {
 - `.tool(tool)` 可重复调用，进入内置 `Toolbox`；重名后注册覆盖先注册；`specs()` 按名称排序。
 - `.executor(custom)` 完全替代内置 `Toolbox`，此时 `.tool()` 注册的工具被忽略；自定义执行器必须自己返回 `tools()` 定义并分发 `execute()`。
 - 内置 `Bash`：名称 `bash`，参数 `command`（必填；可选 `timeout` / `working_dir` / `justification` / `prefix_rule`），工作目录继承当前进程，单条命令超时 `120s`（可由 per-call `timeout` 覆盖，上限 `300s`），输出上限 `262144` 字节，Unix 下超时/取消杀进程组，非零退出码返回首行 `命令退出码 <code>` 并附完整输出，再追加原因与下一步；WASM 不提供 `Bash`（`tools` 模块仍存在，`tools::error` 跨平台）。
-- 参考工具集（`features = ["tools"]`）：`rice::tools::Toolkit` 一次装配预设（`Minimal` = `bash`+`read`/`write`/`edit`；`Standard` = 加 `ls`/`grep`/`glob`；`Full` = 加 `task_write`/`task_list`/`ask_user`），依赖经 `.file_state(...)` / `.policy(...)` / `.tasks(...)` 以 `Arc<dyn Trait>` 键注入；`task_write`/`task_list` 共享注入的 `TaskStore`（未注入返回 `missing_context` 引导错误），`ask_user` 返回 `ToolResult::needs_input` 并在 `details.questions` 带归一化问题列表；`read` 读图需 `.with_image_reading(true)`；`skill`（内核 `src/skill.rs`，`SkillRegistry` + `SkillTool`）由宿主实现 trait 后注册，`Toolkit` 用 `.skills(...)` 注入，`Preset::Full` 见注入才加。
+- 参考工具集（`features = ["tools"]`）：`rice::tools::Toolkit` 一次装配预设（`Minimal` = `bash`+`read`/`write`/`edit`；`Standard` = 加 `ls`/`grep`/`glob`；`Full` = 加 `task_write`/`task_list`/`ask_user`），依赖经 `.file_state(...)` / `.policy(...)` / `.tasks(...)` 以 `Arc<dyn Trait>` 键注入；`task_write`/`task_list` 共享注入的 `TaskStore`（未注入返回 `missing_context` 引导错误），`ask_user` 返回 `ToolResult::needs_input` 并在 `details.questions` 带归一化问题列表；`read` 读图需 `.with_image_reading(true)`；`skill`（内核 `src/skill.rs`，`SkillRegistry` + `SkillTool`）在 native 下默认由 `FsSkillRegistry` 按 `.agents/skills` → `~/.agents/skills` 发现（项目覆盖用户），`Toolkit` 用 `.skills(...)` 注入自定义实现即覆盖，`Preset::Full` 自动启用；`rice::mcp::discover` 只读 `.agents/mcp.json` → `~/.agents/mcp.json` 清单，`McpToolProvider` 供生态包产出 `ToolExecutor`。
 - 未注册工具回传 `rice: 未注册工具 "<name>"`；非法 JSON 参数不调用工具，回传 `工具执行失败: 参数解析失败: <原因>`；空参数按 `{}`。
 
 ### 6. 事件

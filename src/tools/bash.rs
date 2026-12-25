@@ -316,7 +316,7 @@ impl Tool for Bash {
 
         let selected = tokio::select! {
             _ = cx.cancelled() => {
-                kill_group(pid);
+                kill_group(pid).await;
                 return Err(error::cancelled("bash").into());
             }
             r = &mut fut => Some(r),
@@ -337,7 +337,7 @@ impl Tool for Bash {
             None => {
                 // 超时：置位标志并击杀进程组，再给读取侧一个宽限窗口取回已产生输出。
                 stop.store(true, Ordering::Relaxed);
-                kill_group(pid);
+                kill_group(pid).await;
                 match tokio::time::timeout(Duration::from_millis(500), &mut fut).await {
                     Ok((out, err, _)) => (out, err, None),
                     Err(_) => ((Vec::new(), 0), (Vec::new(), 0), None),
@@ -477,12 +477,26 @@ fn render_output(buf: &[u8], dropped: u64) -> String {
     }
 }
 
-fn kill_group(pid: Option<u32>) {
+/// 击杀整个进程组，直到组内不再有存活进程或达到重试上限。
+///
+/// `spawn()` 返回时子进程的 `setpgid(0, 0)` 可能尚未完成，单次 `kill(-pid, SIGKILL)`
+/// 会撞上 ESRCH 竞态并漏掉之后派生的孙进程；这里用有限次补杀消除该窗口。
+async fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
-        // 负 PID 表示向整个进程组发信号，击杀命令派生的孙进程。
+        let pgid = -(pid as i32);
+        for _ in 0..5 {
+            unsafe {
+                libc::kill(pgid, libc::SIGKILL);
+            }
+            // kill(pgid, 0) 为 0 表示进程组仍存在；ESRCH 表示已清空。
+            if unsafe { libc::kill(pgid, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(pgid, libc::SIGKILL);
         }
     }
     #[cfg(not(unix))]
@@ -819,26 +833,34 @@ mod tests {
         assert!(err.contains("下一步我应该"), "超时应给引导，得到 {err}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn timeout_kills_process_group() {
         let start = Instant::now();
+        let pid_file =
+            std::env::temp_dir().join(format!("rice-bash-kill-group-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let cmd = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
         let bash = Bash::new().timeout(Duration::from_millis(500));
-        let err = run(&bash, "sleep 60 & wait").await.unwrap_err();
+        let err = run(&bash, &cmd).await.unwrap_err();
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "超时应约 500ms 内返回，实际 {:?}",
             start.elapsed()
         );
         assert!(err.contains("超时"), "超时命令应返回超时错误，得到 {err}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        // 若只杀 bash 不杀进程组，后台 sleep 60 会驻留
-        let out = run(&Bash::new(), "pgrep -f '[s]leep 60' | head -1")
-            .await
-            .unwrap();
-        assert!(
-            out.trim().is_empty(),
-            "子进程树应被整组击杀，仍发现存活进程: {out:?}"
-        );
+
+        // 只检查本次调用派生的具体后台进程，不依赖全局 pgrep（避免其它进程的同名命令误判）。
+        let raw = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        let _ = std::fs::remove_file(&pid_file);
+        let pid: i32 = raw.trim().parse().expect("应记录后台子进程 PID");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if alive {
+            // 断言失败前先清理，避免残留进程污染后续测试。
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(!alive, "子进程树应被整组击杀，后台进程 {pid} 仍存活");
     }
 
     #[tokio::test]

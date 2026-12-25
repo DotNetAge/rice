@@ -28,8 +28,9 @@ pub enum Preset {
     Minimal,
     /// Minimal + `ls` `grep` `glob`：通用编码 Agent（默认）。
     Standard,
-    /// Standard + `task_write` `task_list` `ask_user`；宿主提供了 skills registry
-    /// 时再加 `skill`，没提供就跳过（不报错）。
+    /// Standard + `task_write` `task_list` `ask_user` + `skill`；
+    /// native 下未注入 registry 时自动按社区约定发现 `.agents/skills` → `~/.agents/skills`，
+    /// 宿主注入的 registry 优先；wasm 下仅在注入 registry 时注册 `skill`。
     Full,
 }
 
@@ -83,7 +84,7 @@ impl Toolkit {
         self
     }
 
-    /// 注入技能注册表（构造期绑定，`Preset::Full` 据此注册 `skill`）。
+    /// 注入技能注册表（构造期绑定，覆盖 `Preset::Full` 的默认文件系统发现）。
     #[must_use]
     pub fn skills(mut self, registry: Arc<dyn crate::skill::SkillRegistry>) -> Self {
         self.skills = Some(registry);
@@ -154,6 +155,22 @@ impl Toolkit {
         agent.tool(TaskWriteTool::new()).tool(TaskListTool::new())
     }
 
+    /// 技能注册表：宿主注入优先，否则 native 下使用默认文件系统发现。
+    fn resolve_skills(&self, root: &Path) -> Option<Arc<dyn crate::skill::SkillRegistry>> {
+        if let Some(registry) = &self.skills {
+            return Some(Arc::clone(registry));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Some(Arc::new(crate::skill::fs::FsSkillRegistry::new(root)))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = root;
+            None
+        }
+    }
+
     /// 把工具注册到 `Agent` 并注入依赖，返回装配好的 `Agent`。
     pub fn install(self, mut agent: Agent) -> Agent {
         let root = self.workdir.root().to_path_buf();
@@ -200,8 +217,8 @@ impl Toolkit {
         }
         if self.preset == Preset::Full {
             agent = self.task_tools(agent).tool(AskUserTool::new());
-            if let Some(registry) = &self.skills {
-                agent = agent.tool(crate::skill::SkillTool::new(Arc::clone(registry)));
+            if let Some(registry) = self.resolve_skills(&root) {
+                agent = agent.tool(crate::skill::SkillTool::new(registry));
             }
         }
         agent
@@ -299,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_preset_adds_task_and_ask_user_tools() {
+    async fn full_preset_registers_eleven_tools_including_skill() {
         let mut names: Vec<String> = specs_for(Preset::Full)
             .await
             .into_iter()
@@ -316,11 +333,12 @@ mod tests {
                 "grep",
                 "ls",
                 "read",
+                "skill",
                 "task_list",
                 "task_write",
                 "write"
             ],
-            "Full 注册 Standard + task_write/task_list/ask_user（未注入 skills registry 时不加 skill）"
+            "Full 注册 Standard + task_write/task_list/ask_user + skill"
         );
         let standard = specs_for(Preset::Standard).await;
         assert_eq!(
@@ -470,10 +488,52 @@ mod tests {
             total += spec.description.chars().count() + spec.parameters.to_string().chars().count();
             names.push(spec.name.clone());
         }
-        assert_eq!(names.len(), 10, "Full 应注册 10 个工具");
+        assert_eq!(names.len(), 11, "Full 应注册 11 个工具");
         assert!(
             total < 15000,
-            "Full 全量 specs 序列化体积过大: {total} 字符（10 个工具）"
+            "Full 全量 specs 序列化体积过大: {total} 字符（11 个工具）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_preset_auto_discovers_skills_and_host_registry_overrides() {
+        use crate::skill::{SkillDoc, SkillRegistry, SkillSummary};
+
+        struct Custom;
+        impl SkillRegistry for Custom {
+            fn get(&self, name: &str) -> Result<Option<SkillDoc>, crate::error::BoxError> {
+                Ok((name == "custom").then(|| SkillDoc {
+                    name: "custom".into(),
+                    instructions: "# 宿主自定义".into(),
+                    ..Default::default()
+                }))
+            }
+            fn catalog(&self) -> Vec<SkillSummary> {
+                vec![SkillSummary {
+                    name: "custom".into(),
+                    description: "宿主提供".into(),
+                }]
+            }
+        }
+
+        let dir = temp_dir("toolkit-skill-discovery");
+        let skill_dir = dir.join(".agents/skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "---\n---\n# 默认发现").unwrap();
+
+        let auto = Toolkit::new(&dir).preset(Preset::Full);
+        let reg = auto.resolve_skills(&dir).unwrap();
+        assert_eq!(reg.get("demo").unwrap().unwrap().instructions, "# 默认发现");
+
+        let overridden = Toolkit::new(&dir)
+            .preset(Preset::Full)
+            .skills(Arc::new(Custom));
+        let reg = overridden.resolve_skills(&dir).unwrap();
+        assert!(reg.get("demo").unwrap().is_none());
+        assert_eq!(
+            reg.get("custom").unwrap().unwrap().instructions,
+            "# 宿主自定义"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -16,7 +16,7 @@ metadata:
 
 工具通过 `Tool` trait 声明名称、描述、JSON Schema 与异步执行逻辑，返回 `ToolResult`（文本 / 图片 / 问人请求）或 `Err`（回传模型失败信息）。完整说明与示例见 [references/tool-guide.md](references/tool-guide.md)。
 
-本文与源码同步：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、**所有工具统一 `tools::error` 三段式柔性异常**、`tools::args` 参数名全层级归一化（兼容大驼峰 / 小驼峰 / 下划线 / 连字符 / 全小写 / 全大写，未知键柔性引导）；`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write`/`task_list`/`ask_user`；`skill`（内核 `src/skill.rs`）由宿主实现 `SkillRegistry` 后经 `Toolkit` 或 `.tool(...)` 注册；派发与多 Agent 编排不在本库（`DESIGN.md` §九）。
+本文与源码同步：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、**所有工具统一 `tools::error` 三段式柔性异常**、`tools::args` 参数名全层级归一化（兼容大驼峰 / 小驼峰 / 下划线 / 连字符 / 全小写 / 全大写，未知键柔性引导）；`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write`/`task_list`/`ask_user`；`skill`（内核 `src/skill.rs`）在 native 下默认按 `.agents/skills` → `~/.agents/skills` 发现，宿主注入 `SkillRegistry` 即覆盖；`mcp` 只解析 `.agents/mcp.json` → `~/.agents/mcp.json` 清单并提供 `McpToolProvider` 扩展点，客户端运行时归生态包；派发与多 Agent 编排不在本库（`DESIGN.md` §九）。
 
 ## 何时使用
 

@@ -32,6 +32,7 @@ $ rice "which files in src/ mention the TODO marker?"
 6. Rich, practical APIs for arbitrary application-level extension — build your own Agent Harness.
 7. Event-driven plus a hook mechanism, making the LLM's thinking loop transparent and extensible.
 8. Ships with a CLI, ready to use out of the box.
+9. Community-ready by default: discovers skills from `.agents/skills` → `~/.agents/skills` and reads MCP server manifests from `.agents/mcp.json` → `~/.agents/mcp.json`, with every discovery step replaceable by the host.
 
 ## Example
 
@@ -67,7 +68,7 @@ Configuration is three environment variables (`RICE_BASE_URL` / `RICE_API_KEY` /
 
 ## WebAssembly
 
-The same crate builds for `wasm32-unknown-unknown`: the agent loop runs in the browser against CORS-enabled endpoints. Check with `cargo check --target wasm32-unknown-unknown --lib`; the demo in [`examples/browser/`](examples/browser/) streams answers into the DOM.
+The same crate builds for `wasm32-unknown-unknown`: the agent loop runs in the browser against CORS-enabled endpoints. Filesystem discovery (`skill::fs`, `mcp` config discovery) and `Bash` are native-only; the skill protocol, MCP config parsing and the core loop remain available. Check with `cargo check --target wasm32-unknown-unknown --lib`; the demo in [`examples/browser/`](examples/browser/) streams answers into the DOM.
 
 ## Examples
 
@@ -82,7 +83,7 @@ cargo run --example session -- /tmp/chat.jsonl "hi"   # persist a conversation
 
 ## Testing
 
-`cargo test` runs 173 tests with no network access; `--features tools` raises the library count to 259. Live-endpoint tests are opt-in via `RICE_BASE_URL`.
+`cargo test` runs 181 library tests with no network access; `--features tools` raises the library count to 268. Live-endpoint tests are opt-in via `RICE_BASE_URL`.
 
 ## Status
 

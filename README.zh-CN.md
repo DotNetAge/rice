@@ -32,6 +32,7 @@ $ rice "src/ 里哪些文件提到了 TODO？"
 6. 丰富实用的 API 可进行任意的应用级扩展，开发你的专属 Agent Harness
 7. 事件驱动 + 钩子机制，将 LLM 的思维循环变得透明而可扩展
 8. 自带 CLI，开箱即用
+9. 默认兼容社区约定：按 `.agents/skills` → `~/.agents/skills` 发现技能，按 `.agents/mcp.json` → `~/.agents/mcp.json` 读取 MCP 清单，每一步都可由宿主覆盖
 
 ## 示例
 
@@ -82,7 +83,7 @@ cargo run --example session -- /tmp/chat.jsonl "你好"   # 会话落盘
 
 ## 测试
 
-`cargo test` 共 173 个测试，默认不触网；`--features tools` 下库测试达 259 个。真实端点联调通过 `RICE_BASE_URL` 显式开启。
+`cargo test` 库测试 181 个，默认不触网；`--features tools` 下库测试达 268 个。真实端点联调通过 `RICE_BASE_URL` 显式开启。
 
 ## 状态
 

@@ -201,6 +201,21 @@ impl ToolExecutor for Toolbox {
     }
 }
 
+#[async_trait]
+impl ToolExecutor for Box<dyn ToolExecutor> {
+    async fn execute(&self, cx: &RunCx, name: &str, args: Value) -> Result<ToolResult, BoxError> {
+        (**self).execute(cx, name, args).await
+    }
+
+    fn tools(&self) -> Vec<ToolSpec> {
+        (**self).tools()
+    }
+
+    fn supports_parallel(&self, name: &str) -> bool {
+        (**self).supports_parallel(name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

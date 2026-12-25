@@ -2,7 +2,7 @@
 
 说明如何为 `rice` 编写自定义工具：`Tool` 协议、返回值的三种配料、参数校验、上下文读取、取消、授权请求、`Toolbox` 与自定义 `ToolExecutor`。配套可运行示例为 `examples/tool_guide.rs`。
 
-> 本文与源码同步描述：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、`tools::error` 三段式回执。`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write` / `task_list` / `ask_user`；`skill`（内核 `src/skill.rs`）由宿主实现 `SkillRegistry` 后经 `Toolkit` 或 `.tool(...)` 注册。派发与多 Agent 编排不在本库（`DESIGN.md` §九）。
+> 本文与源码同步描述：`Tool::execute -> Result<ToolResult, BoxError>`、内核图片通道 / 结果兜底 / 只读并发、`bash` 的 `justification` 与 `prefix_rule`、`tools::error` 三段式回执与 `tools::args` 全层级参数归一化。`tools` feature 提供六个文件工具、`Toolkit` 与 `task_write` / `task_list` / `ask_user`；`skill`（内核 `src/skill.rs`）在 native 下默认按 `.agents/skills` → `~/.agents/skills` 发现，宿主注入 `SkillRegistry` 即覆盖；`mcp` 只解析 `.agents/mcp.json` → `~/.agents/mcp.json` 清单，客户端运行时归生态包。派发与多 Agent 编排不在本库（`DESIGN.md` §九）。
 
 相关文档：[USAGE.md](USAGE.md)（库使用）、[HOOK_GUIDE.md](HOOK_GUIDE.md)（钩子）、[DESIGN.md](DESIGN.md)（设计）、[DESIGN-TOOLS.md](DESIGN-TOOLS.md)（参考工具集）。
 
@@ -396,11 +396,12 @@ let agent = Toolkit::new(workdir)
 |---|---|
 | `Preset::Minimal` | `bash` `read` `write` `edit` |
 | `Preset::Standard`（默认） | Minimal + `ls` `grep` `glob` |
-| `Preset::Full` | Standard + `task_write` `task_list` `ask_user`；注入 `skills(registry)` 时再加 `skill`，未注入则跳过 |
+| `Preset::Full` | Standard + `task_write` `task_list` `ask_user` + `skill`（11 个）；native 下未注入 `skills(registry)` 时自动按社区约定发现，注入即覆盖，wasm 下未注入则跳过 |
 
 - **文件类**：`ls` `read`（支持读图，需 `with_image_reading(true)`）`grep` `glob` 只读，声明 `supports_parallel() = true`；`write` `edit` 写前校验（注入 `FileState` 时）、受保护路径硬拒绝、工作目录外写走 `PermissionPolicy` 三态。上限集中在 `FileLimits`（各字符预算 20000，低于内核 `TOOL_RESULT_MAX_CHARS = 25000`）。
 - **任务类**（`task_write` / `task_list`）：全量替换清单（无 id、无状态机），回执只给摘要；`TaskStore` 未注入时返回 `missing_context` 引导错误。`Toolkit::task_tools(agent)` 可单独追加这两个工具。
 - **提问类**（`ask_user`）：只负责发出请求，不做 UI；一次 1–3 题、每题 2–3 个互斥选项、`header` ≤12 字符，`details.questions` 为归一化后的问题列表。约束：同轮只会有第一个请求生效，其余被丢弃（`DESIGN-TOOLS.md` §9.2）。
+- **技能与 MCP 清单**：native 下 `FsSkillRegistry::new(workdir)` 按 `.agents/skills` → `~/.agents/skills` 动态发现 `SKILL.md`（兼容 `skill.md`，项目覆盖用户），`with_roots` 可扩展目录；`SkillDoc.location` 在回执中给出资源基准，但读取权限仍由宿主 `FileState` 决定。`rice::mcp::discover(workdir)` 按 `.agents/mcp.json` → `~/.agents/mcp.json` 读 `mcpServers`，`McpToolProvider` 供生态包产出 `ToolExecutor`；内核不启动 MCP 服务。
 - **模板库**：所有工具（含 `Bash`、文件/任务/提问类及内核 `skill`）的错误统一经 `rice::tools::error` 构造（`guide` 三段式、`missing_param`、`invalid_value`、`unknown_param`、`missing_context`、`cancelled`、`command_failed` 等）；参数名解析统一经 `rice::tools::args` 全层级归一化，兼容六种命名法，自定义工具可直接复用。
 
 ## 十、编写建议

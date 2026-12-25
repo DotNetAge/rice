@@ -28,6 +28,8 @@ rice 是一个最小化、可嵌入的 Agent Harness 库：给它一个模型和
 | 事务 | 一次运行是一个事务，成功才提交到会话，失败不留脏数据 |
 | 瞬时故障重发 | 限流、抖动、超时、网关错误在事务内自动重发，不需要宿主介入 |
 | 会话协议 | 定义 `Session` 接口并给一个内存实现；落盘实现由下游按同一接口做 |
+| 技能通道 | `SkillRegistry` + `SkillTool`；native 下默认按 `.agents/skills` → `~/.agents/skills` 发现，宿主可覆盖 |
+| MCP 配置清单 | `McpConfig` 解析 `.agents/mcp.json` → `~/.agents/mcp.json`，只给清单与扩展点，不启动服务 |
 | 停下来问人 | 工具需要授权或选择时，把请求放进结果里，运行正常收尾，宿主补答复再起一次 |
 
 它明确不做（宿主需要时自行实现或注入）：
@@ -44,7 +46,7 @@ rice 是一个最小化、可嵌入的 Agent Harness 库：给它一个模型和
 按优先级排列，冲突时上位覆盖下位：
 
 1. **简洁至上** — 调用面必须极简。常见用法三行以内；一切可选项有默认值、用消费式 builder 链式表达；不要求下游先学一套概念。
-2. **单一职责** — 内核只做 ReAct 循环编排，含事务内的瞬时故障重发。其余全部留给宿主。唯一的三处例外是会话协议（`Session` trait + 内存实现）、技能通道（`SkillRegistry` + `SkillTool`，§5.6）与单轮连续只读工具的批处理（§5.2），都已拍板。
+2. **单一职责** — 内核只做 ReAct 循环编排，含事务内的瞬时故障重发。其余全部留给宿主。唯一的例外是会话协议（`Session` trait + 内存实现）、技能通道（`SkillRegistry` + `SkillTool` + native 默认发现，§5.6）、单轮连续只读工具的批处理（§5.2）与 MCP 配置清单解析（`McpConfig` + `McpToolProvider`，只解析不执行），都已拍板。
 3. **最少可用、最简可用、最快可用** — 不为假设的未来需求加抽象；能用标准库 + 少量小依赖解决就不引入大框架；能静态排除的错误不放进运行时。
 
 几条不可让的约束：
@@ -1136,14 +1138,16 @@ tools::Bash::new().work_dir(p).timeout(d).with_env([("K", "v")])
 
 除此之外不改变本节任何语义。
 
-### 5.6 技能归内核，编排不归内核
+### 5.6 技能与 MCP 清单归内核，编排与连接不归内核
 
 | 能力 | 归属 | 判据 |
 |---|---|---|
-| `skill` | `src/skill.rs`，始终编译 | 它只把一段正文按名字放进上下文，不碰文件、不碰进程、不碰会话。宿主扫目录、解析 frontmatter、拼目录进 system prompt；内核只提供 `SkillRegistry` 通道与 `SkillTool` 薄壳。 |
+| `skill` 协议与工具 | `src/skill.rs`，始终编译 | 它只把一段正文按名字放进上下文，不碰进程、不碰会话。`SkillRegistry` 是按名字取正文的通道，`SkillTool` 是把它变成一次工具调用的薄壳。 |
+| 技能默认发现 | `src/skill/fs.rs`，native-only | 按社区约定 `.agents/skills` → `~/.agents/skills` 动态发现 `SKILL.md`（兼容 `skill.md`），同名项目覆盖用户；只解析 `name` / `description` / `allowed-tools` 等简单 frontmatter 字段，不引入 YAML 依赖。宿主注入自己的 `SkillRegistry` 即覆盖，`FsSkillRegistry::with_roots(...)` 可扩展其它目录。 |
+| MCP 清单与扩展点 | `src/mcp.rs`，协议始终编译、文件发现 native-only | `McpConfig::parse` / `discover` 只读 `mcpServers` 清单（`.agents/mcp.json` → `~/.agents/mcp.json`，项目覆盖用户）；`McpToolProvider` 由生态包实现，产出 `ToolExecutor` 经 `Agent::executor(...)` 注入。内核不启动子进程、不发起网络请求、不保存凭据。 |
 | 派发 / 收集 / 编排 | 不入内核 | 「谁把任务给谁跑、跑完怎么收」是应用层的编排策略，不是 Harness 的执行语义。内核只提供 `Registry` 这张登记表与 `Session` 这条会话线（§九）。 |
 
-工具集只把 `skill` 注册进 `Toolkit`（`Preset::Full` 在宿主注入 registry 时才加它），不实现任何编排。
+`Toolkit::Preset::Full` 在 native 下未注入 registry 时自动使用 `FsSkillRegistry`（宿主注入即覆盖）；wasm 下仅在宿主注入 registry 时注册 `skill`。`SkillDoc.location` 给资源基准目录，但内核不放宽 `read` 的路径策略——宿主需要模型读技能资源时，自行把技能目录加入 `FileState` 允许范围。
 
 ## 六、会话层：上下文从哪来、提交到哪去
 
@@ -1415,6 +1419,8 @@ impl RunCx {
 | `ExternalInputRequest` / `ExternalReply` | `input.rs` | 问人与回答的单据 | §5.3 |
 | `Session` / `SessionId` / `Identity` / `MemorySession` | `session.rs` | 会话协议与默认实现 | §6 |
 | `SkillDoc` / `SkillSummary` / `SkillRegistry` / `SkillTool` | `skill.rs` | 技能的取用通道与工具（始终编译） | §5.6 |
+| `FsSkillRegistry` / `default_roots` | `skill/fs.rs` | native 技能目录默认发现 | §5.6 |
+| `McpConfig` / `McpServerConfig` / `McpToolProvider` | `mcp.rs` | MCP 配置清单与生态包扩展点 | §5.6 |
 | `LoopHook` / `HookResult` / `BeforeLlm` / `AfterLlm` / `AbortReason` | `hook.rs` | 循环钩子 | §7 |
 | `Registry` / `RunHandle` / `Status` | `runtime.rs` | 控制平面（`control`） | §8 |
 | `RunId` / `new_run_id` | `runtime.rs` | 运行标识（始终存在） | §8 |
@@ -1432,6 +1438,8 @@ rice/
 │   ├── agent.rs        # Agent builder + run() / run_with() 主循环
 │   ├── message.rs      # Message / Role / Part / ToolCall / ToolSpec / Usage
 │   ├── skill.rs        # SkillRegistry / SkillDoc / SkillSummary / SkillTool
+│   │   └── fs.rs       # FsSkillRegistry（native-only，.agents/skills → ~/.agents/skills）
+│   ├── mcp.rs          # McpConfig / McpServerConfig / McpToolProvider（发现 native-only）
 │   ├── session.rs      # Session trait / SessionId / Identity / MemorySession
 │   ├── event.rs        # Event / StopReason
 │   ├── error.rs        # Error / Failure / LlmError / BoxError
@@ -1494,7 +1502,7 @@ tool / hook / input / context
 
 - `session` 只依赖 `message` 与 `error`，不依赖 `agent`、不依赖任何传输或运行时类型——所以 `MemorySession` 能和内核一起在 wasm 下编译。
 - `runtime` 仅被 `agent` 与宿主使用（登记与查询）；内核其它模块不依赖它，`skill` 也不依赖它。
-- `skill` 只依赖 `tool`、`context`、`error`；技能正文与目录的解析全在宿主，内核不读 Markdown。
+- `skill` 协议层只依赖 `tool`、`context`、`error`；`skill::fs` 仅在 native 下做社区目录发现与少量 frontmatter 解析，wasm 下不编译。`mcp` 只依赖 `serde` 与 `tool::ToolExecutor`，不依赖 `agent`。
 - `tools::bash` 只依赖 `tool` 与 `tools::error`；`tools::error` 无内部依赖。
 - 参考工具集只依赖 `tool`、`tools::error`、`tools::state` / `limits` / `path` 与注入 trait，不引用 `agent` 内部。
 
@@ -1507,6 +1515,8 @@ tool / hook / input / context
 | 换个模型端点 / 加退避 / 加缓存 | 实现或包装 `Llm` | 不改 |
 | 加一个工具 | 实现 `Tool`，`.tool(...)` | 不改 |
 | 换工具查找方式（动态注册、远程代理） | 实现 `ToolExecutor` | 不改 |
+| 接入 MCP 服务器 | 用 `mcp::discover` 读清单，实现 `McpToolProvider` 产出 `ToolExecutor` 注入 `Agent::executor(...)` | 不改 |
+| 换技能来源 / 追加技能目录 | 注入 `SkillRegistry`，或用 `FsSkillRegistry::with_roots(...)` 扩展目录 | 不改 |
 | 每轮插一手（预算、检索注入、审计） | 实现 `LoopHook` | 不改 |
 | 观测（打印、转发 WebSocket、写日志） | `.on_event(...)` | 不改 |
 | 换存储（文件、数据库、远程、加密） | 实现 `Session` | 不改 |
@@ -1543,7 +1553,9 @@ tool / hook / input / context
 ### 11.2 已知边界
 
 - **单轮工具调度**：连续只读工具（`supports_parallel=true`）批处理并发，写类与需要人回答的串行；结果始终按调用顺序回填。通用并发调度不做，需要并发的工具或宿主自行承担。
-- **默认工具仅 `Bash` 且仅 native**：默认构建只内置 `Bash`（native）；参考工具集由 `tools` feature 开启。`tools` 模块在 wasm 下仍存在（`tools::error`/`hash`/`state`/`path` 与 `task` 跨平台），`file`/`ask_user`/`toolkit` 与 `Bash` 仅 native（`skill` 是纯协议加内存对象，wasm 下可用）；wasm 目标下宿主自行提供文件类工具。
+- **默认工具仅 `Bash` 且仅 native**：默认构建只内置 `Bash`（native）；参考工具集由 `tools` feature 开启。`tools` 模块在 wasm 下仍存在（`tools::error`/`hash`/`state`/`path` 与 `task` 跨平台），`file`/`ask_user`/`toolkit` 与 `Bash` 仅 native（`skill` 协议与内存对象、MCP 配置解析跨平台，wasm 下可用）；wasm 目标下宿主自行提供文件类工具。
+- **技能发现与 MCP 清单的信任边界**：`FsSkillRegistry` 默认读取 `~/.agents/skills`（用户目录），`mcp::discover` 默认读取 `~/.agents/mcp.json`；两者都是只读、不执行任何脚本，但技能正文会进入模型上下文、MCP 配置中的命令与凭据由生态包消费。宿主在不可信环境下应显式注入自己的 `SkillRegistry` / `McpConfig`，不要用默认发现。
+- **MCP 客户端不在内核**：`mcp` 只解析 `mcpServers` 清单并提供 `McpToolProvider` 扩展点；stdio / HTTP 传输、鉴权、生命周期与远端工具映射由 `rice-mcp` 等生态包实现。
 - **wasm 构建产物生成**：`examples/browser` 需 `cargo build --target wasm32-unknown-unknown --release --lib` + `wasm-bindgen --target web --out-dir pkg --out-name rice_browser_demo`（或等价的 `wasm-pack build --target web --out-dir pkg`）生成 `pkg/`，再由静态服务器托管 `index.html`。
 - **wasm 验收项**（浏览器内用真实 Chrome 加载 `index.html` 逐项过）：流式增量逐字追加（思考 / 内容）、`[完成]` 与用量输出；`fetch` 失败（连接拒绝 / 中断）、HTTP 非 2xx、SSE `error` 帧、流中 `AbortController` 取消，四种异常都以 `[错误]` 收尾；超时文案 `模型请求超时`、取消文案 `模型请求传输失败: 请求已取消`。
 - **CORS**：浏览器直连模型端点需端点允许跨域（Ollama 设 `OLLAMA_ORIGINS`），否则宿主经同源代理转发。
@@ -1561,11 +1573,12 @@ tool / hook / input / context
 7. **feature 分层而非拆包**：`openai` / `control` / `tools` 用 `cfg` 裁剪同一 crate 的公开面，不拆子 crate——依赖方向保持单向、调用面保持平铺；下游要更小的体积只需 `default-features = false` 后按需打开。
 8. **失败即上下文**：`Failure` 同时给出 `Error` 与中断时的快照，宿主不会因为一次失败丢掉整段会话；`From<Failure> for Error` 保留 `?` 的人体工学。
 9. **项目内技能与指南同源**：`.agents/skills/rice-usage`、`rice-tool-dev`、`rice-hook-dev` 的 `references/` 分别对应 `docs/USAGE.md`、`TOOL_GUIDE.md`、`HOOK_GUIDE.md` 的裁剪版，随指南同步维护。
-10. **参考工具集以单个 `tools` feature 门控**（默认关闭）：9 个工具（文件 6、任务 2、提问 1）与 `Toolkit` 归 `tools`；技能工具在内核（§5.6）；`tools::error` 与 `Bash` 能力补齐不依赖第三方库、始终编译，避免冻结文案随 feature 变化。
+10. **参考工具集以单个 `tools` feature 门控**（默认关闭）：9 个工具（文件 6、任务 2、提问 1）与 `Toolkit` 归 `tools`；技能工具与默认目录发现、MCP 清单解析归内核（§5.6）；`tools::error` 与 `Bash` 能力补齐不依赖第三方库、始终编译，避免冻结文案随 feature 变化。
 11. **重试在核内，按错误语义分档**（§3.4）：`Transient`（408/425/429/5xx/传输中断/超时）立刻重发，最多 2 次；`NeedsUser`（400/401/402/403/404/413/422 及其它未列 4xx）直接 `Failure` 交宿主弹窗；`Fatal` 终结。
 12. **文本载荷一律 `Arc<str>`**（§4.1）。
 13. **事件只做事务内的动态流**（§3.3、§3.6）：起始历史不广播、不设全量快照事件；事件共 13 种。
 14. **「问人」不是一个状态，是运行结束的一个原因**（§3.2、§5.3）：工具把 `ExternalInputRequest` 放进 `ToolResult.request` 返回，内核就收尾；`Outcome::Stopped { reason: NeedsInput, request }` 把"要问什么"带走，宿主补答复再起一次运行。内核里没有挂起队列、没有恢复游标、没有 pending 状态机。
+15. **社区约定只进「发现」，不进「执行」**（§5.6）：技能按 `.agents/skills` → `~/.agents/skills` 动态发现，MCP 按 `.agents/mcp.json` → `~/.agents/mcp.json` 读清单，同名项目覆盖用户并可扩展目录；技能资源基准路径给在回执里，读取权限仍由宿主 `FileState` 决定，MCP 客户端运行时留给生态包。
 
 ## 十二、怎么验证
 

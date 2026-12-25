@@ -1,7 +1,7 @@
 # rice AGENTS
 
 适用对象：在本仓库读写代码、文档、技能的 LLM。每条规则每次改动都生效，无例外。
-事实来源优先级：`src/` > `DESIGN.md` > 指南 / 技能。引用默认值、文案、事件顺序前先读 `src/`；无据推断必须标注「猜测」。`skill` 机制在内核（`src/skill.rs`），宿主实现 `SkillRegistry` 后注入；**内核没有「子代理」**，派发/收集/编排归应用层（`DESIGN.md` §九）。
+事实来源优先级：`src/` > `DESIGN.md` > 指南 / 技能。引用默认值、文案、事件顺序前先读 `src/`；无据推断必须标注「猜测」。`skill` 机制在内核（`src/skill.rs`），native 下默认按 `.agents/skills` → `~/.agents/skills` 发现，宿主注入 `SkillRegistry` 即覆盖；`mcp` 只解析社区配置清单并提供扩展点，不启动服务；**内核没有「子代理」**，派发/收集/编排归应用层（`DESIGN.md` §九）。
 
 ## 1. 上下文不可变（最高优先级）
 
@@ -16,15 +16,15 @@
 - 单一 `Message` 贯穿全链路；只内置 OpenAI 兼容 HTTP SSE 一种协议；流式是唯一 LLM 路径，自定义 `Llm` MUST 产出 `Chunk::Done`。
 - NEVER 引入可变全局状态、哨兵错误、`any` 载荷、tokio 公开类型。允许的例外只有两类，且 MUST 就地注释说明为何不构成可变全局状态：不可变的进程级缓存（`transport::native` 的 `OnceLock<Client>`）、无副作用的原子计数（`runtime` 的 run id 兜底序号）。
 - 核心依赖仅 `futures` / `serde` / `serde_json` / `async-trait` / `web-time` / `getrandom`；新增依赖 MUST 同步 `DESIGN.md` 7.3。
-- 三个 feature 及其边界（`default = ["openai", "control"]`，`tools` 默认关闭）：`openai` 只覆盖 `reqwest` 与 wasm 绑定；`control` 只覆盖 `Registry` / `RunHandle` / `Status` / `Agent::registry()`；`tools` 覆盖参考工具集（9 个：六个文件工具、`task_write`/`task_list`、`ask_user`）、`Toolkit`、`tools::limits`/`memory`/`task`/`ask_user`/`toolkit`/`file` 与 native 可选依赖 `regex`/`globset`/`image`（`tools::error`/`hash`/`state`/`path` 与 `Bash` 能力补齐不随 feature 门控）。`tokio` NEVER 进任何 feature（Bash 与图片读取必需）。任何 feature 组合（`""` / `control` / `openai` / `tools` / 全开含 `tools`）MUST 编译零 error 零 warning，关闭 `openai` 时 `run()` 未注入 `Llm` MUST 返回 `Error::Config`（不得静默降级）。
+- 三个 feature 及其边界（`default = ["openai", "control"]`，`tools` 默认关闭）：`openai` 只覆盖 `reqwest` 与 wasm 绑定；`control` 只覆盖 `Registry` / `RunHandle` / `Status` / `Agent::registry()`；`tools` 覆盖参考工具集（9 个：六个文件工具、`task_write`/`task_list`、`ask_user`）、`Toolkit`、`tools::limits`/`memory`/`task`/`ask_user`/`toolkit`/`file` 与 native 可选依赖 `regex`/`globset`/`image`（`tools::error`/`hash`/`state`/`path` 与 `Bash` 能力补齐不随 feature 门控；`skill` 默认发现与 `mcp` 清单解析随内核无条件编译，文件发现仅 native）。`tokio` NEVER 进任何 feature（Bash 与图片读取必需）。任何 feature 组合（`""` / `control` / `openai` / `tools` / 全开含 `tools`）MUST 编译零 error 零 warning，关闭 `openai` 时 `run()` 未注入 `Llm` MUST 返回 `Error::Config`（不得静默降级）。
 - 事件 MUST 经 `emit_with` 按需构造：没有 `on_event` 观察者时闭包不执行、事件不构造。NEVER 先把事件与 payload 克隆好再判断有没有观察者。
-- native 专属 MUST `cfg` 隔离（`tools::Bash` 仅 native）；改动后 wasm 目标 MUST 可编译。
+- native 专属 MUST `cfg` 隔离（`tools::Bash`、`skill::fs`、`mcp` 文件发现仅 native）；改动后 wasm 目标 MUST 可编译。
 - 参考工具集（文件/任务/提问三类）规格以 `DESIGN-TOOLS.md` 为准，模型可见工具名 9 个新增 + 既有 `bash`，另有内核 `skill`，且 MUST 零内核感知：不新增事件、不改 ReAct 状态机、不引入全局状态；除 `DESIGN-TOOLS.md` §2.7（读图 user 消息）、§10.3（结果兜底）、§10.4（只读并发）三处已拍板内核扩展外，不改内核语义。工具状态 MUST 由宿主注入（`FileState` / `PermissionPolicy` / `TaskStore` / `SkillRegistry`），NEVER 引入包级可变全局表（Go 侧 `sync.Map` 那类写法在 rice 里禁止）。**所有工具**（含内核 `skill`、内置工具与自定义工具）的 `Err` 与不完整成功回执 MUST 自带下一步指引，只陈述失败事实视为缺陷；`Err` MUST 经 `tools::error` 模板构造；参数名解析 MUST 经 `tools::args::normalize_args`，全层级（顶层与嵌套对象、数组内对象）兼容大驼峰 / 小驼峰 / 下划线 / 连字符 / 全小写 / 全大写，精确匹配优先，未知键 MUST 走 `tools::error::unknown_param` 柔性引导，不得静默忽略。
 
 ## 3. 行为契约（逐字固定，禁止擅改）
 
 - 事件：13 种变体、`StopReason`（六值）、事件顺序以 `DESIGN.md` §3.6 为基线（正常轮 / 最终轮 / 问人 / 错误四条路径）。事件只承载本次事务的动态流：起始历史不广播，且没有全量快照事件。
-- 文案逐字：`工具执行失败: <err>`；`rice: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`工具调用未执行: 会话在结果返回前中断`；`命令退出码 <code>`（Bash 首行，其后换行附完整输出，再经 `tools::error::command_failed` 追加原因与下一步）；`skill` 的成功回执 `[可用资源：…]` / `[可用工具：…]`；失败路径统一走 `tools::error` 三段式柔性异常（原 `加载失败：…` 废弃）。
+- 文案逐字：`工具执行失败: <err>`；`rice: 未注册工具 "<name>"`；`工具执行失败: 参数解析失败: <原因>`；`[输出超过 262144 字节上限，已截断，丢弃 N 字节]`；`工具调用未执行: 会话在结果返回前中断`；`命令退出码 <code>`（Bash 首行，其后换行附完整输出，再经 `tools::error::command_failed` 追加原因与下一步）；`skill` 的成功回执 `[可用资源：…]` / `[资源基准：…]` / `[可用工具：…]`；失败路径统一走 `tools::error` 三段式柔性异常（原 `加载失败：…` 废弃）。
 - 默认值：`base_url=http://localhost:11434/v1`、`model=minicpm-v4.6:latest`、`api_key=ollama`、`temperature=0.7`、`timeout=600s`、`max_iterations=30`、`thinking=true`、`echo_reasoning=true`；Bash `timeout=120s`、输出上限 `262144` 字节。
 - 硬上限常量：SSE 单行 `MAX_BUFFER = 1 MiB`（超限 `LlmError::Protocol` 并中止解码）、HTTP 错误体 `ERROR_BODY_LIMIT = 4 KiB`（边读边丢）、单轮工具调用 `MAX_TOOL_CALLS_PER_TURN = 64`、单条工具结果 `TOOL_RESULT_MAX_CHARS = 25000` 字符（头尾保留；内置工具字符预算 20000 MUST 低于它）。前三条都不可放宽成「读完整段再截断」。
 - 配置优先级：builder > 环境变量 `RICE_BASE_URL` / `RICE_API_KEY` / `RICE_MODEL`（空串视为未设置）> 默认值。

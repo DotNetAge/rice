@@ -1,9 +1,11 @@
 //! 技能：把一段指令文本按名字放进上下文。
 //!
-//! 技能不是执行器。它没有运行时、没有状态机、不解析 Markdown：宿主扫目录、读
-//! frontmatter、拼目录，rice 只提供一个按名字取正文的通道，和把它变成一次工具调用
-//! 的薄壳。三级渐进披露由这三层各自负责——目录归宿主的 system prompt，正文归本工具，
-//! 资源文件由模型自己用 `read` 取。
+//! 技能不是执行器。它没有运行时与状态机：`SkillRegistry` 是按名字取正文的通道，
+//! `SkillTool` 是把它变成一次工具调用的薄壳。默认发现实现 [`fs::FsSkillRegistry`]
+//! 在 native 下按社区约定扫描 `.agents/skills` → `~/.agents/skills`（仅解析 `SKILL.md`
+//! 的少量 frontmatter 字段，不引入 YAML 依赖）；宿主可注入自己的 registry 覆盖。
+//! 三级渐进披露由这三层各自负责——目录归宿主的 system prompt，正文归本工具，
+//! 资源文件由模型自己用 `read` 取（读取权限由宿主的 `FileState` 决定）。
 
 use std::sync::Arc;
 
@@ -16,6 +18,9 @@ use crate::error::BoxError;
 use crate::tool::{TRUNCATE_MARKER, Tool, ToolResult, truncate_middle};
 use crate::tools::{args, error};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fs;
+
 /// 技能工具名（模型可见，snake_case）。
 pub const SKILL_TOOL_NAME: &str = "skill";
 
@@ -23,20 +28,22 @@ pub const SKILL_TOOL_NAME: &str = "skill";
 pub const SKILL_MAX_CHARS: usize = 20000;
 
 /// 一份技能的正文。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillDoc {
     /// 技能名（与目录名一致）。
     pub name: String,
     /// 技能正文（Markdown），原样进上下文。
     pub instructions: String,
-    /// 可用资源相对路径（`scripts/…`、`references/…`）。
+    /// 可用资源相对路径（相对 [`Self::location`]，如 `scripts/…`、`references/…`）。
     pub resources: Vec<String>,
     /// 允许使用的工具名；空表示不限制。
     pub allowed_tools: Vec<String>,
+    /// 技能所在目录（绝对路径）；用于按基准解析 `resources`，读取权限由宿主决定。
+    pub location: Option<String>,
 }
 
 /// 目录项：宿主拼 system prompt 用，不进工具。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillSummary {
     /// 技能名。
     pub name: String,
@@ -145,6 +152,9 @@ impl Tool for SkillTool {
         let mut text = truncate_middle(&doc.instructions, SKILL_MAX_CHARS, TRUNCATE_MARKER);
         if !doc.resources.is_empty() {
             text.push_str(&format!("\n\n[可用资源：{}]", doc.resources.join(", ")));
+            if let Some(dir) = &doc.location {
+                text.push_str(&format!("\n[资源基准：{dir}]"));
+            }
         }
         if !doc.allowed_tools.is_empty() {
             text.push_str(&format!("\n\n[可用工具：{}]", doc.allowed_tools.join(", ")));
@@ -191,6 +201,7 @@ mod tests {
             instructions: "# 正文".to_string(),
             resources: vec!["references/a.md".to_string()],
             allowed_tools: vec!["read".to_string()],
+            location: Some("/skills/demo".to_string()),
         }
     }
 
@@ -202,6 +213,7 @@ mod tests {
             .unwrap();
         assert!(out.text.starts_with("# 正文"));
         assert!(out.text.contains("[可用资源：references/a.md]"));
+        assert!(out.text.contains("[资源基准：/skills/demo]"));
         assert!(out.text.contains("[可用工具：read]"));
         assert!(out.request.is_none());
     }

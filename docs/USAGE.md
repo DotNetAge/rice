@@ -205,7 +205,7 @@ let agent = Toolkit::new(".")
     .install(Agent::ask("找出所有 TODO 并汇总"));
 ```
 
-`Preset::Full` 再加 `task_write` / `task_list` / `ask_user`，注入 `skills(registry)` 时再加 `skill`。写自己的工具见 [TOOL_GUIDE.md](TOOL_GUIDE.md)。
+`Preset::Full` 再加 `task_write` / `task_list` / `ask_user` 与 `skill`（11 个）；native 下未注入 `skills(registry)` 时自动按社区约定发现技能，宿主注入即覆盖，wasm 下未注入则跳过。写自己的工具见 [TOOL_GUIDE.md](TOOL_GUIDE.md)。
 
 ## 九、事件
 
@@ -316,13 +316,29 @@ reg.unregister("rt-0001");   // 摘除由宿主做
 
 状态机：`Pending` → `Running` → `Completed` / `Failed` / `Cancelled`。内核在 `run()` 开始时预登记并进入 `Running`，收尾按「取消优先 → 错误 → 完成」结算；终态条目保留、ID 不可复用。`RunHandle` 提供 `id()` / `status()` / `started_at()` / `ended_at()` / `done()` / `reason()` / `result()` / `cancel()`。不注入 `registry` 也能运行，只是不登记。
 
-## 十四、技能
+## 十四、技能与 MCP 清单
 
-技能机制在内核，目录扫描与 frontmatter 解析归宿主。宿主实现 `SkillRegistry`，既可自己拼目录进 system prompt，也可让模型用 `skill` 工具按名字取正文：
+### 默认发现（native）
+
+`Preset::Full` 与 `FsSkillRegistry::new(workdir)` 按社区约定扫描 `.agents/skills` → `~/.agents/skills` 下的 `SKILL.md`（兼容 `skill.md`），同名项目覆盖用户，运行期间新增或删除即时生效。只解析 `name` / `description` / `allowed-tools` 等简单 frontmatter 字段，不引入 YAML 依赖。宿主追加其它目录时用 `FsSkillRegistry::with_roots([...])`。
 
 ```rust
 use std::sync::Arc;
+use rice::tools::{Preset, Toolkit};
 
+// 显式指定默认发现器；Preset::Full 在 native 下未注入时会自动使用它
+let agent = Toolkit::new(".")
+    .skills(Arc::new(rice::FsSkillRegistry::new(".")))
+    .preset(Preset::Full)
+    .install(Agent::ask("按技能给出的步骤做事"));
+```
+
+### 自定义来源
+
+宿主注入自己的 `SkillRegistry` 即覆盖默认发现；`catalog()` 可用来拼 system prompt 目录：
+
+```rust
+use std::sync::Arc;
 use rice::{BoxError, SkillDoc, SkillRegistry, SkillSummary, SkillTool};
 
 struct MySkills;
@@ -334,6 +350,7 @@ impl SkillRegistry for MySkills {
             instructions: "# 步骤\n1. ...".to_string(),
             resources: vec!["references/api.md".to_string()],
             allowed_tools: vec!["read".to_string()],
+            location: Some("/path/to/skill".to_string()),
         }))
     }
     fn catalog(&self) -> Vec<SkillSummary> { Vec::new() }
@@ -346,8 +363,12 @@ let out = Agent::ask("按技能给出的步骤做事")
 ```
 
 - 每次调用都返回全文（不去重）；超 20000 字符按头尾保留截断。
-- 回执末尾附 `[可用资源：…]` 与 `[可用工具：…]`，资源文件让模型自己用 `read` 取。
-- 取不到时回 `加载失败：…`，不当作错误抛出。
+- 回执末尾附 `[可用资源：…]`、`[资源基准：…]` 与 `[可用工具：…]`。资源相对 `location` 解析，但内核不放宽 `read` 的路径策略——需要模型读技能资源时，宿主自行把技能目录加入 `FileState` 允许范围。
+- 找不到技能或参数非法时按柔性异常返回错误事实、原因与「下一步我应该」（`tools::error` 模板）。
+
+### MCP 清单
+
+`rice::mcp::discover(workdir)` 按 `.agents/mcp.json` → `~/.agents/mcp.json` 读取 `mcpServers`（项目覆盖用户），只返回清单，不启动子进程、不发起网络请求。生态包实现 `McpToolProvider::build(&config)` 产出 `ToolExecutor`，经 `Agent::executor(...)` 注入即可把远端工具接入内核；只应接入 `enabled_servers()`。
 
 ## 十五、常见坑
 
@@ -362,7 +383,7 @@ let out = Agent::ask("按技能给出的步骤做事")
 ## 十六、WASM
 
 - `cargo check --target wasm32-unknown-unknown --lib` 可编译；传输层在 wasm 下用浏览器 `fetch` + `ReadableStream`，`AbortController` 处理超时与取消。
-- `Bash` 在 wasm 目标下不存在（浏览器无 shell），`file` / `ask_user` / `toolkit` 同样仅 native；内核、SSE 传输层与跨平台工具组件（`tools::error` / `hash` / `state` / `path`，`tools` feature 下还有 `task`）可编译到 `wasm32`。
+- `Bash` 在 wasm 目标下不存在（浏览器无 shell），`file` / `ask_user` / `toolkit`、`skill::fs` 与 `mcp` 文件发现同样仅 native；内核、SSE 传输层与跨平台工具组件（`tools::error` / `hash` / `state` / `path`，`tools` feature 下还有 `task`，以及 `skill` 协议与 `mcp` 配置解析）可编译到 `wasm32`。
 - `getrandom` 的 wasm 后端需要 `--cfg getrandom_backend="wasm_js"`；仓库 `.cargo/config.toml` 已配置，宿主自行引入时也要配置。
 - 浏览器直连模型端点需端点允许跨域（Ollama：`OLLAMA_ORIGINS='*'`），或宿主经同源代理。
 - 浏览器示例：`../examples/browser/`，把回答流式写进 DOM；已在真实 Chrome（headless）验证：流式追加、连接失败/HTTP 错误/SSE error 帧/流中 abort 均正常收尾。

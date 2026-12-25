@@ -38,6 +38,7 @@ pub mod event;
 pub mod hook;
 pub mod input;
 pub mod llm;
+pub mod mcp;
 pub mod message;
 pub mod runtime;
 pub mod session;
@@ -61,11 +62,14 @@ pub use input::{ExternalInputRequest, ExternalReply};
 #[cfg(feature = "openai")]
 pub use llm::OpenAi;
 pub use llm::{ChatRequest, Chunk, Llm, LlmStream};
+pub use mcp::{McpConfig, McpServerConfig, McpToolProvider};
 pub use message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage};
 #[cfg(feature = "control")]
 pub use runtime::{Registry, RunHandle, Status};
 pub use runtime::{RunId, new_run_id};
 pub use session::{Identity, MemorySession, Session, SessionId};
+#[cfg(not(target_arch = "wasm32"))]
+pub use skill::fs::FsSkillRegistry;
 pub use skill::{
     SKILL_MAX_CHARS, SKILL_TOOL_NAME, SkillDoc, SkillRegistry, SkillSummary, SkillTool,
 };

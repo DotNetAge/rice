@@ -150,7 +150,7 @@ direction TB
 | 类 | 工具 | 状态 | 回执语义 | 关键差异 |
 |---|---|---|---|---|
 | 文件 | `ls` `read` `grep` `glob` `write` `edit` | 无（读前写校验靠注入 `FileState`） | 直接给内容（`read` 读图带图片附件） | 唯一有「读前写校验 + 读图」价值的一类 |
-| 技能 | `skill` | 无（检索靠注入 `SkillRegistry`） | 返回技能正文 | 只读，一次性加载进上下文 |
+| 技能 | `skill` | 无状态（native 下默认发现 `.agents/skills`，可注入 `SkillRegistry` 覆盖） | 返回技能正文 | 只读，一次性加载进上下文 |
 | 任务 | `task_write` `task_list` | 有（注入 `TaskStore`） | 返回清单快照 | 唯一有「模型自维护清单」的一类 |
 | 提问 | `ask_user` | 无 | 停下来问人 | 唯一以「运行结束」收尾的一类 |
 
@@ -185,9 +185,9 @@ direction TB
 |---|---|---|
 | `Minimal` | `bash` `read` `write` `edit` | 小模型、只做代码编辑 |
 | `Standard` | Minimal + `ls` `grep` `glob` | 通用编码 Agent（默认） |
-| `Full` | Standard + `task_write` `task_list` `skill` `ask_user` | 需要待办清单、技能与提问的宿主 |
+| `Full` | Standard + `task_write` `task_list` `ask_user` + `skill`（11 个） | 需要待办清单、技能与提问的宿主 |
 
-预设只是注册便利，不是运行时约束；宿主仍可逐类增删。`skill` 需要宿主提供 `SkillRegistry`，未提供时 `Full` 预设跳过它。
+预设只是注册便利，不是运行时约束；宿主仍可逐类增删。`Preset::Full` 在 native 下未注入 `SkillRegistry` 时自动使用 `FsSkillRegistry`（`.agents/skills` → `~/.agents/skills`），宿主注入即覆盖；wasm 下仅在注入 registry 时注册 `skill`。
 
 ---
 
@@ -552,7 +552,7 @@ let agent = toolkit.install(Agent::ask("...")); // 注册工具 + 以 Arc<dyn Tr
 ```
 
 - `Toolkit` 内部固定用 `Arc<dyn Trait>` 键注入，键与工具读取时的类型永远一致；未提供的依赖按 §4.3 降级（不报错、不 panic）。
-- `preset(Preset)` 决定注册集合（§1.2）；也可在 `install` 后按需追加 `.task_tools(agent)` 或 `.skill_tool(agent, registry)`（两者均为 `&self` 方法，不重复注册）。`skill` 需要宿主提供 registry，未提供时不注册（不报错）。
+- `preset(Preset)` 决定注册集合（§1.2）；也可在 `install` 后按需追加 `.task_tools(agent)` 或 `.skill_tool(agent, registry)`（两者均为 `&self` 方法，不重复注册）。`Preset::Full` 的 `skill` 在 native 下默认自动发现，宿主 `.skills(registry)` 注入即覆盖；wasm 下未注入则不注册（不报错）。
 - `Toolkit` 是便利层不是强制层：不用它，手写 `.tool()` + `.value()` 一样工作。
 
 ---
@@ -682,7 +682,7 @@ let agent = toolkit.install(Agent::ask("...")); // 注册工具 + 以 Arc<dyn Tr
 | 项 | 规格 |
 |---|---|
 | 参数 | `name`（必填） |
-| 回执 | 技能正文（`SkillDoc.instructions`）；末尾附 `[可用资源：scripts/…, references/…]` 与 `[可用工具：...]`（`allowed_tools` 非空时） |
+| 回执 | 技能正文（`SkillDoc.instructions`）；末尾附 `[可用资源：scripts/…, references/…]`、`[资源基准：<location>]`（`resources` 与 `location` 非空时）与 `[可用工具：...]`（`allowed_tools` 非空时）；资源读取权限由宿主 `FileState` 决定 |
 | 上限 | `max_grep_chars`（20000 字符），超限截断并标注 |
 | 只读 | 是 |
 | 不去重 | **每次调用都返回全文**。技能正文的价值在于持续在场；回一句「已加载，请直接引用」等于要求模型凭记忆执行长指令，省一次正文换来指令遵循率下降（§十三 第 8 条） |
@@ -694,8 +694,9 @@ let agent = toolkit.install(Agent::ask("...")); // 注册工具 + 以 Arc<dyn Tr
 pub struct SkillDoc {
     pub name: String,
     pub instructions: String,       // 技能正文（Markdown），原样进上下文
-    pub resources: Vec<String>,     // 可用资源相对路径（scripts/…、references/…）
+    pub resources: Vec<String>,     // 可用资源相对路径（相对 location）
     pub allowed_tools: Vec<String>, // 为空表示不限制
+    pub location: Option<String>,   // 技能目录绝对路径，回执给出资源基准
 }
 
 pub struct SkillSummary {
@@ -704,7 +705,9 @@ pub struct SkillSummary {
 }
 ```
 
-`SkillRegistry` 只做 `get` / `catalog`；目录扫描、frontmatter 解析、`agentskills.io` 规范细节全部归宿主。rice 不解析 Markdown。`catalog()` 只给宿主拼 system prompt 用，`skill` 工具只调 `get`。
+`SkillRegistry` 只做 `get` / `catalog`；native 默认实现 `FsSkillRegistry`（`src/skill/fs.rs`）按 `.agents/skills` → `~/.agents/skills` 动态发现 `SKILL.md`（兼容 `skill.md`），同名项目覆盖用户，只解析 `name` / `description` / `allowed-tools` 等简单 frontmatter 字段，不引入 YAML 依赖，`with_roots` 可扩展其它目录。宿主注入自己的 `SkillRegistry` 即覆盖默认发现。`catalog()` 只给宿主拼 system prompt 用，`skill` 工具只调 `get`。
+
+MCP 清单同理：`src/mcp.rs` 的 `McpConfig::parse` / `discover` 只读 `.agents/mcp.json` → `~/.agents/mcp.json` 的 `mcpServers`，`McpToolProvider` 供生态包产出 `ToolExecutor`；内核不启动 MCP 服务、不解析密钥占位符。
 
 ---
 
@@ -947,12 +950,12 @@ pub trait ToolExecutor: Send + Sync {
 
 - `TaskWriteTool` / `TaskListTool`（`src/tools/task.rs`，随 `tools` feature、跨平台可编译）：全量替换、无 id、摘要回执、空清单合法；`TaskStore` 未注入走 `missing_context`；`Toolkit::tasks(store)` 注入已就绪，`Toolkit::task_tools()` 提供逐类注册；测试覆盖替换语义、摘要回执、多 `in_progress` 提示、非法字段引导、`task_list` 快照与未注入降级。
 - `AskUserTool`（`src/tools/ask_user.rs`，native-only，工具名 `ask_user`）：只负责发出请求，不做 UI；`details` 携带归一化问题列表（id 缺省补 `q1`… 重复依次加 `_2`/`_3`、`header` 按字符截断到 12、纯字符串选项归一化为 `{label, description: ""}`、1–3 题与 2–3 选项校验、禁止开放式提问）；schema 的 `minItems`/`maxItems` 与实际校验共用常量；测试覆盖上述归一化与越界引导。
-- `Toolkit` 的 `Preset::Full` 注册 `Standard` + `task_write`/`task_list`/`ask_user`；宿主再注入 `skills(registry)` 时追加 `skill`，没注入就跳过（不报错）。
+- `Toolkit` 的 `Preset::Full` 注册 `Standard` + `task_write`/`task_list`/`ask_user` + `skill`（11 个）；native 下未注入 `skills(registry)` 时自动用 `FsSkillRegistry` 发现，宿主注入即覆盖；wasm 下未注入则跳过（不报错）。
 - 破坏性：无（新增模块与常量，不改既有公开 API）。
 
 ### 阶段 C（0.4.0）：技能类（已落地）
 
-- `SkillRegistry` / `SkillDoc` / `SkillSummary` / `SkillTool` 在 `src/skill.rs`，始终编译：技能机制归内核，目录扫描与 frontmatter 解析归宿主（§6.1）。
+- `SkillRegistry` / `SkillDoc` / `SkillSummary` / `SkillTool` 在 `src/skill.rs`，始终编译；`src/skill/fs.rs` 提供 native 默认发现（`.agents/skills` → `~/.agents/skills`，项目覆盖用户，§6.1）。`src/mcp.rs` 提供 `McpConfig` 清单解析与 `McpToolProvider` 扩展点，MCP 客户端运行时归生态包。
 - 派发 / 收集协议（`SubAgent`、`SubAgentDispatcher`、`SubAgentCollector`、`CollectResultsTool`）不属本库，已删除；多 Agent 编排归应用层（§8、`DESIGN.md` §九）。
 - 破坏性：删除 `subagent` feature 与相关公开类型；下游若曾用它们，改为在自己的应用层实现。
 
