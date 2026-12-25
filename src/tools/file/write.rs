@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
+use crate::lang::{Lang, en_plural, pick};
 use crate::tool::{Tool, ToolResult};
 
 use super::super::error;
@@ -134,7 +134,9 @@ impl Tool for WriteTool {
 
         let (kind_label, final_bytes, old_lines) = if args.append {
             let mut bytes = if exists {
-                std::fs::read(&path).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "写入", "write"), &path, &e))?
+                std::fs::read(&path).map_err(|e| {
+                    error::file_error(cx.lang(), pick(cx.lang(), "写入", "write"), &path, &e)
+                })?
             } else {
                 Vec::new()
             };
@@ -162,9 +164,13 @@ impl Tool for WriteTool {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "写入", "write"), parent, &e))?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                error::file_error(cx.lang(), pick(cx.lang(), "写入", "write"), parent, &e)
+            })?;
         }
-        atomic_write(&path, &final_bytes).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "写入", "write"), &path, &e))?;
+        atomic_write(&path, &final_bytes).map_err(|e| {
+            error::file_error(cx.lang(), pick(cx.lang(), "写入", "write"), &path, &e)
+        })?;
 
         if let Some(state) = file_state(cx) {
             let mtime = std::fs::metadata(&path)

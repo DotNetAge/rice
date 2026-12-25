@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
+use crate::lang::{Lang, en_plural, pick};
 use crate::tool::{Tool, ToolResult};
 
 use super::super::error;
@@ -246,7 +246,7 @@ impl Tool for EditTool {
             return Err(error::cancelled(cx.lang(), "edit").into());
         }
         if args.old_string.is_empty() {
-            return Err(error::invalid_value(cx.lang(), 
+            return Err(error::invalid_value(cx.lang(),
                 "edit",
                 "old_string",
                 "\"\"",
@@ -261,7 +261,7 @@ impl Tool for EditTool {
         if let Some(limit) = args.limit
             && (limit == 0 || limit < -1)
         {
-            return Err(error::invalid_value(cx.lang(), 
+            return Err(error::invalid_value(cx.lang(),
                 "edit",
                 "limit",
                 &limit.to_string(),
@@ -288,7 +288,13 @@ impl Tool for EditTool {
         if !path.exists() {
             let not_found =
                 std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory");
-            return Err(error::file_error(cx.lang(), pick(cx.lang(), "编辑", "edit"), &path, &not_found).into());
+            return Err(error::file_error(
+                cx.lang(),
+                pick(cx.lang(), "编辑", "edit"),
+                &path,
+                &not_found,
+            )
+            .into());
         }
         if path.is_dir() {
             let lang = cx.lang();
@@ -315,9 +321,12 @@ impl Tool for EditTool {
         }
         check_stale_before_write(cx, &path, &display, pick(cx.lang(), "编辑", "edit"))?;
 
-        let bytes = std::fs::read(&path).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "编辑", "edit"), &path, &e))?;
+        let bytes = std::fs::read(&path).map_err(|e| {
+            error::file_error(cx.lang(), pick(cx.lang(), "编辑", "edit"), &path, &e)
+        })?;
         let content = String::from_utf8(bytes).map_err(|_| {
-            error::guide(cx.lang(), 
+            error::guide(
+                cx.lang(),
                 &format!("尝试编辑 \"{display}\"，但文件不是合法 UTF-8 文本"),
                 "文件含非法 UTF-8 字节序列，无法按文本替换",
                 "用 write 覆盖，或告知用户该文件不是 UTF-8 文本",
@@ -348,17 +357,21 @@ impl Tool for EditTool {
             let total = line_count(&content);
             let cause = match nearest_line(&content, &args.old_string) {
                 Some((line_no, text)) => match cx.lang() {
-                    Lang::Zh => format!("文件当前共 {total} 行；最接近的一行是第 {line_no} 行：{text}"),
+                    Lang::Zh => {
+                        format!("文件当前共 {total} 行；最接近的一行是第 {line_no} 行：{text}")
+                    }
                     Lang::En => format!(
                         "the file has {total} lines; the closest line is line {line_no}: {text}"
                     ),
                 },
                 None => match cx.lang() {
                     Lang::Zh => format!("文件当前共 {total} 行，没有任何一行与 old_string 接近"),
-                    Lang::En => format!("the file has {total} lines and none is close to old_string"),
+                    Lang::En => {
+                        format!("the file has {total} lines and none is close to old_string")
+                    }
                 },
             };
-            return Err(error::guide(cx.lang(), 
+            return Err(error::guide(cx.lang(),
                 &match cx.lang() {
                     Lang::Zh => format!("尝试编辑 \"{display}\"，但没有找到要替换的 old_string"),
                     Lang::En => format!(
@@ -380,7 +393,7 @@ impl Tool for EditTool {
                 .iter()
                 .map(|(start, _)| (content[..*start].matches('\n').count() + 1).to_string())
                 .collect();
-            return Err(error::guide(cx.lang(), 
+            return Err(error::guide(cx.lang(),
                 &match cx.lang() {
                     Lang::Zh => format!(
                         "尝试编辑 \"{display}\"，但 old_string 出现了 {} 次（不唯一）",
@@ -438,8 +451,9 @@ impl Tool for EditTool {
         }
         new_content.push_str(&content[cursor..]);
 
-        atomic_write(&path, new_content.as_bytes())
-            .map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "编辑", "edit"), &path, &e))?;
+        atomic_write(&path, new_content.as_bytes()).map_err(|e| {
+            error::file_error(cx.lang(), pick(cx.lang(), "编辑", "edit"), &path, &e)
+        })?;
         if let Some(state) = file_state(cx) {
             let mtime = std::fs::metadata(&path)
                 .ok()
@@ -460,7 +474,8 @@ impl Tool for EditTool {
         let inline_ok = content.len() <= self.limits.diff_inline_max
             && new_content.len() <= self.limits.diff_inline_max;
         if inline_ok {
-            let (diff, added, removed) = render_diff(cx.lang(), &content, &matches, count, &args.new_string);
+            let (diff, added, removed) =
+                render_diff(cx.lang(), &content, &matches, count, &args.new_string);
             out.push_str(&match cx.lang() {
                 Lang::Zh => format!("\n[变更 +{added} -{removed} 行]\n{diff}"),
                 Lang::En => format!("\n[changed: +{added} -{removed} lines]\n{diff}"),

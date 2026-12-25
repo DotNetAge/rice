@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
+use crate::lang::{Lang, en_plural, pick};
 use crate::tool::{Tool, ToolResult};
 
 use super::super::error;
@@ -109,7 +109,9 @@ impl Tool for ReadTool {
             .workdir
             .resolve_existing(cx.lang(), &args.file_path, pick(cx.lang(), "读取", "read"))
             .map_err(BoxError::from)?;
-        let meta = std::fs::metadata(&path).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "读取", "read"), &path, &e))?;
+        let meta = std::fs::metadata(&path).map_err(|e| {
+            error::file_error(cx.lang(), pick(cx.lang(), "读取", "read"), &path, &e)
+        })?;
         if meta.is_dir() {
             let lang = cx.lang();
             return Err(error::guide(
@@ -186,11 +188,13 @@ impl Tool for ReadTool {
             }
             let size = meta.len();
             if size > self.limits.max_image_bytes as u64 {
-                return Err(error::too_large(cx.lang(), &path, size, self.limits.max_image_bytes).into());
+                return Err(
+                    error::too_large(cx.lang(), &path, size, self.limits.max_image_bytes).into(),
+                );
             }
             let detail = args.detail.as_deref().unwrap_or("high");
             if detail != "high" && detail != "original" {
-                return Err(error::invalid_value(cx.lang(), 
+                return Err(error::invalid_value(cx.lang(),
                     "read",
                     "detail",
                     &format!("\"{detail}\""),
@@ -202,10 +206,14 @@ impl Tool for ReadTool {
                 )
                 .into());
             }
-            let bytes =
-                std::fs::read(&path).map_err(|e| {
-                    error::file_error(cx.lang(), pick(cx.lang(), "读取图片", "read the image"), &path, &e)
-                })?;
+            let bytes = std::fs::read(&path).map_err(|e| {
+                error::file_error(
+                    cx.lang(),
+                    pick(cx.lang(), "读取图片", "read the image"),
+                    &path,
+                    &e,
+                )
+            })?;
             let mime = path::image_mime(&path).unwrap_or("application/octet-stream");
             let name = path
                 .file_name()
@@ -221,7 +229,7 @@ impl Tool for ReadTool {
 
         // ── 文本分支 ──
         if path::is_binary_ext(&path) {
-            return Err(error::guide(cx.lang(), 
+            return Err(error::guide(cx.lang(),
                 &match cx.lang() {
                     Lang::Zh => format!("尝试读取 \"{display}\"，但它是二进制文件"),
                     Lang::En => format!("tried to read \"{display}\", but it is a binary file"),
@@ -240,7 +248,8 @@ impl Tool for ReadTool {
             .into());
         }
         if path::is_rich_doc_ext(&path) {
-            return Err(error::guide(cx.lang(), 
+            return Err(error::guide(
+                cx.lang(),
                 &format!("尝试读取 \"{display}\"，但富文档不在本工具支持范围"),
                 "本工具只读文本与图片；富文档（PDF/DOCX/XLSX/EPUB）需要专用解析器",
                 "由宿主注册专用工具解析，或告知用户该文件是富文档",
@@ -249,17 +258,22 @@ impl Tool for ReadTool {
         }
         let size = meta.len();
         if size > self.limits.max_read_bytes as u64 {
-            return Err(error::too_large(cx.lang(), &path, size, self.limits.max_read_bytes).into());
+            return Err(
+                error::too_large(cx.lang(), &path, size, self.limits.max_read_bytes).into(),
+            );
         }
-        let bytes = std::fs::read(&path).map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "读取", "read"), &path, &e))?;
+        let bytes = std::fs::read(&path).map_err(|e| {
+            error::file_error(cx.lang(), pick(cx.lang(), "读取", "read"), &path, &e)
+        })?;
         let probe = &bytes[..bytes.len().min(8192)];
         if probe.contains(&0) {
-            return Err(error::guide(cx.lang(), 
+            return Err(error::guide(
+                cx.lang(),
                 &match cx.lang() {
                     Lang::Zh => format!("尝试读取 \"{display}\"，但文件含二进制内容"),
-                    Lang::En => format!(
-                        "tried to read \"{display}\", but the file contains binary content"
-                    ),
+                    Lang::En => {
+                        format!("tried to read \"{display}\", but the file contains binary content")
+                    }
                 },
                 pick(
                     cx.lang(),
@@ -281,7 +295,9 @@ impl Tool for ReadTool {
         if total == 0 {
             record_read(cx, &path, mtime, &bytes);
             return Ok(ToolResult::text(match cx.lang() {
-                Lang::Zh => format!("[文件为空] 文件 \"{display}\" 为空（0 字节）；请确认路径是否正确。"),
+                Lang::Zh => {
+                    format!("[文件为空] 文件 \"{display}\" 为空（0 字节）；请确认路径是否正确。")
+                }
                 Lang::En => format!(
                     "[empty file] \"{display}\" is empty (0 bytes); check that the path is correct."
                 ),
@@ -289,7 +305,8 @@ impl Tool for ReadTool {
         }
         let offset = args.offset.unwrap_or(1);
         if offset == 0 {
-            return Err(error::invalid_value(cx.lang(), 
+            return Err(error::invalid_value(
+                cx.lang(),
                 "read",
                 "offset",
                 "0",
@@ -302,7 +319,8 @@ impl Tool for ReadTool {
             .into());
         }
         if args.limit == Some(0) {
-            return Err(error::invalid_value(cx.lang(), 
+            return Err(error::invalid_value(
+                cx.lang(),
                 "read",
                 "limit",
                 "0",
@@ -340,7 +358,8 @@ impl Tool for ReadTool {
         let chars = out.chars().count();
         if chars > self.limits.max_read_chars {
             let range = format!("{offset}-{end}");
-            return Err(error::output_budget(cx.lang(), 
+            return Err(error::output_budget(
+                cx.lang(),
                 &range,
                 chars,
                 self.limits.max_read_chars,

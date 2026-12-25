@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
+use crate::lang::{Lang, en_plural, pick};
 use crate::tool::{Tool, ToolResult};
 
 use super::error;
@@ -137,7 +137,12 @@ impl Tool for TaskWriteTool {
     }
 
     async fn execute(&self, cx: &RunCx, args: Value) -> Result<ToolResult, BoxError> {
-        let args = super::args::normalize_args("task_write", cx.lang(), &self.parameters(cx.lang()), &args)?;
+        let args = super::args::normalize_args(
+            "task_write",
+            cx.lang(),
+            &self.parameters(cx.lang()),
+            &args,
+        )?;
         let store = task_store(cx, "task_write").map_err(BoxError::from)?;
         let tasks_value = match args.get("tasks") {
             Some(v) => v,
@@ -324,10 +329,10 @@ impl Tool for TaskListTool {
                     && item.status == TaskStatus::InProgress
                 {
                     out.push_str(&pick(
-                    cx.lang(),
-                    &format!("（{active}）"),
-                    &format!(" ({active})"),
-                ));
+                        cx.lang(),
+                        &format!("（{active}）"),
+                        &format!(" ({active})"),
+                    ));
                 }
             }
             out.push('\n');
@@ -363,7 +368,11 @@ mod tests {
         assert!(write.description(Lang::Zh).chars().count() <= 1200);
         assert!(write.description(Lang::Zh).contains("全量替换"));
         assert!(write.description(Lang::Zh).contains("不要只传改动项"));
-        assert!(write.description(Lang::Zh).contains("只保留一个 in_progress"));
+        assert!(
+            write
+                .description(Lang::Zh)
+                .contains("只保留一个 in_progress")
+        );
         assert!(write.description(Lang::Zh).contains("没有 id"));
 
         let list = TaskListTool::new();

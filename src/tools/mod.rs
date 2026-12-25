@@ -52,12 +52,22 @@ pub(crate) mod test_support {
     use crate::runtime::RunId;
 
     pub(crate) fn cx() -> RunCx {
-        RunCx::new(Cancel::new(), Extensions::new(), RunId::from("rt-test"), Lang::Zh)
+        RunCx::new(
+            Cancel::new(),
+            Extensions::new(),
+            RunId::from("rt-test"),
+            Lang::Zh,
+        )
     }
 
     /// 英文 pack 的上下文：用于断言英文侧文案（含单复数）。
     pub(crate) fn cx_en() -> RunCx {
-        RunCx::new(Cancel::new(), Extensions::new(), RunId::from("rt-test"), Lang::En)
+        RunCx::new(
+            Cancel::new(),
+            Extensions::new(),
+            RunId::from("rt-test"),
+            Lang::En,
+        )
     }
 
     pub(crate) fn cx_cancel(cancel: Cancel) -> RunCx {

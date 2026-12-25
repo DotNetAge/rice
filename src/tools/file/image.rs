@@ -18,8 +18,7 @@ const AFTER_HINT_ZH: &str = "图像本体作为视觉附件放进紧随其后的
 const AFTER_HINT_SHORT_ZH: &str =
     "图像本体作为视觉附件放进紧随其后的一条消息，请以那条消息里的图为准。";
 const AFTER_HINT_EN: &str = "The image itself is attached as a visual part of the very next message; to judge what is on screen, look at the image in that message, and do not assume it was not read just because only metadata appears here.";
-const AFTER_HINT_SHORT_EN: &str =
-    "The image itself is attached as a visual part of the very next message; rely on the image in that message.";
+const AFTER_HINT_SHORT_EN: &str = "The image itself is attached as a visual part of the very next message; rely on the image in that message.";
 
 fn after_hint(lang: Lang) -> &'static str {
     pick(lang, AFTER_HINT_ZH, AFTER_HINT_EN)
@@ -66,9 +65,7 @@ pub(super) fn read_image(
                 "{} {after_hint}",
                 pick(
                     lang,
-                    &format!(
-                        "[图片已读取（原始分辨率）：{name} ({w}×{h} px, 原始 {orig} 字节)]"
-                    ),
+                    &format!("[图片已读取（原始分辨率）：{name} ({w}×{h} px, 原始 {orig} 字节)]"),
                     &format!(
                         "[image read at original resolution: {name} ({w}×{h} px, original {orig} {})]",
                         en_plural(orig, "byte", "bytes")

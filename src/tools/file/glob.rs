@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use web_time::Instant;
 
 use crate::context::RunCx;
-use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
+use crate::lang::{Lang, en_plural, pick};
 use crate::tool::{Tool, ToolResult};
 
 use super::super::error;
@@ -119,7 +119,7 @@ impl Tool for GlobTool {
             return Err(error::cancelled(cx.lang(), "glob").into());
         }
         if args.pattern.is_empty() {
-            return Err(error::invalid_value(cx.lang(), 
+            return Err(error::invalid_value(cx.lang(),
                 "glob",
                 "pattern",
                 "\"\"",
@@ -135,7 +135,7 @@ impl Tool for GlobTool {
             .head_limit
             .unwrap_or(self.limits.glob_default_head_limit);
         if head_limit == 0 {
-            return Err(error::invalid_value(cx.lang(), 
+            return Err(error::invalid_value(cx.lang(),
                 "glob",
                 "head_limit",
                 "0",
@@ -150,7 +150,11 @@ impl Tool for GlobTool {
         let matcher = compile_matcher(cx.lang(), &args.pattern)?;
         let dir = self
             .workdir
-            .resolve_dir(cx.lang(), args.path.as_deref(), pick(cx.lang(), "搜索", "search"))
+            .resolve_dir(
+                cx.lang(),
+                args.path.as_deref(),
+                pick(cx.lang(), "搜索", "search"),
+            )
             .map_err(BoxError::from)?;
         let started = Instant::now();
         let timeout = self.limits.search_timeout;

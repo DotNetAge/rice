@@ -12,6 +12,8 @@ use serde_json::Value;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    let zh = wants_zh(std::env::var("RATOM_LANG").ok().as_deref());
+
     let mut question = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     if question.trim().is_empty() {
         let mut buf = String::new();
@@ -19,23 +21,34 @@ async fn main() -> ExitCode {
         question = buf.trim().to_string();
     }
     if question.is_empty() {
-        eprintln!("用法: ratom <问题>，或通过标准输入传入问题");
+        eprintln!(
+            "{}",
+            pick(
+                zh,
+                "用法: ratom <问题>，或通过标准输入传入问题",
+                "Usage: ratom <question>, or pipe a question via stdin"
+            )
+        );
         return ExitCode::from(1);
     }
 
-    println!("问题: {question}");
-    print!("思考: ");
+    println!("{}{question}", pick(zh, "问题: ", "Question: "));
+    print!("{}", pick(zh, "思考: ", "Thinking: "));
     let _ = std::io::stdout().flush();
 
     let mut agent = Agent::ask(question)
         .tool(Bash::new())
-        .on_event(|event| match event {
+        .on_event(move |event| match event {
             Event::ThinkingDelta(delta) | Event::ContentDelta(delta) => {
                 print!("{delta}");
                 let _ = std::io::stdout().flush();
             }
             Event::ToolExecStart { name, args, .. } => {
-                println!("\n正在执行 {name}, {}", format_args(&args));
+                println!(
+                    "\n{}{name}, {}",
+                    pick(zh, "正在执行", "Running"),
+                    format_args(&args)
+                );
             }
             Event::ToolExecEnd {
                 name,
@@ -45,22 +58,25 @@ async fn main() -> ExitCode {
                 ..
             } => {
                 let status = match (success, error) {
-                    (true, _) => "成功".to_string(),
-                    (false, Some(e)) => format!("失败: {e}"),
-                    (false, None) => "失败".to_string(),
+                    (true, _) => pick(zh, "成功", "ok").to_string(),
+                    (false, Some(e)) => format!("{}: {e}", pick(zh, "失败", "failed")),
+                    (false, None) => pick(zh, "失败", "failed").to_string(),
                 };
-                println!("[工具] 执行结束: {name} ({status})");
+                println!(
+                    "{} {name} ({status})",
+                    pick(zh, "[工具] 执行结束:", "[tool] finished:")
+                );
                 let trimmed = result.trim().replace('\n', " ");
                 if !trimmed.is_empty() {
                     let total = trimmed.chars().count();
                     let shown: String = trimmed.chars().take(120).collect();
                     let suffix = if total > 120 { "..." } else { "" };
-                    println!("      结果: {shown}{suffix}");
+                    println!("      {}: {shown}{suffix}", pick(zh, "结果", "result"));
                 }
             }
             _ => {}
         });
-    if wants_zh(std::env::var("RATOM_LANG").ok().as_deref()) {
+    if zh {
         agent = agent.use_zh();
     }
     if let Some(system) = load_agents_md() {
@@ -69,20 +85,30 @@ async fn main() -> ExitCode {
     let result = agent.run().await;
 
     match result {
-        Ok(Outcome::Answer { text, .. }) => println!("\n\n回答: {text}"),
+        Ok(Outcome::Answer { text, .. }) => {
+            println!("\n\n{}: {text}", pick(zh, "回答", "Answer"))
+        }
         Ok(Outcome::Stopped {
             request, detail, ..
         }) => match (request, detail) {
-            (Some(req), _) => println!("\n\n需要你回答: {req:?}"),
-            (None, Some(reason)) => println!("\n\n中止: {reason}"),
-            (None, None) => println!("\n\n已停止"),
+            (Some(req), _) => println!(
+                "\n\n{}: {req:?}",
+                pick(zh, "需要你回答", "Needs your input")
+            ),
+            (None, Some(reason)) => println!("\n\n{}: {reason}", pick(zh, "中止", "Stopped")),
+            (None, None) => println!("\n\n{}", pick(zh, "已停止", "Stopped")),
         },
         Err(e) => {
-            eprintln!("\n错误: {e}");
+            eprintln!("\n{}: {e}", pick(zh, "错误", "Error"));
             return ExitCode::from(1);
         }
     }
     ExitCode::SUCCESS
+}
+
+/// 终端文案按语言二选一；与模型面文案共用 `RATOM_LANG` 开关。
+fn pick(zh: bool, zh_text: &'static str, en_text: &'static str) -> &'static str {
+    if zh { zh_text } else { en_text }
 }
 
 /// `RATOM_LANG` 是否要求中文模型面文案。

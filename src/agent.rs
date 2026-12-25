@@ -19,17 +19,17 @@ use crate::error::{Error, Failure, LlmError};
 use crate::event::{Event, StopReason};
 use crate::hook::{AbortReason, AfterLlm, BeforeLlm, HookResult, LoopHook};
 use crate::input::ExternalInputRequest;
+use crate::lang::{Lang, pick};
 #[cfg(feature = "openai")]
 use crate::llm::OpenAi;
 use crate::llm::{ChatRequest, Chunk, Llm};
-use crate::lang::{Lang, pick};
 use crate::message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage};
 #[cfg(feature = "control")]
 use crate::runtime::Registry;
 use crate::runtime::{RunId, new_run_id};
 use crate::session::{MemorySession, Session};
 use crate::tool::{
-    ImageData, TOOL_RESULT_MAX_CHARS, truncate_marker, Tool, ToolExecutor, ToolResult, Toolbox,
+    ImageData, TOOL_RESULT_MAX_CHARS, Tool, ToolExecutor, ToolResult, Toolbox, truncate_marker,
     truncate_middle,
 };
 
@@ -60,7 +60,8 @@ const MAX_TOOL_CALLS_PER_TURN: usize = 64;
 const MISSING_TOOL_RESULT: &str = "工具调用未执行: 会话在结果返回前中断";
 
 /// 孤儿 `tool_call` 的补位文案（英文 pack）。
-const MISSING_TOOL_RESULT_EN: &str = "tool call not executed: the session was interrupted before the result arrived";
+const MISSING_TOOL_RESULT_EN: &str =
+    "tool call not executed: the session was interrupted before the result arrived";
 
 /// 一次运行的终局结果：拿到答案，或者没拿到但停下了。
 ///
@@ -685,12 +686,14 @@ async fn exec_loop(
                     }
                     let batch_start = Instant::now();
                     let futs = calls.iter().map(|call| {
-                        let parsed =
-                            parse_args(&call.arguments)
-                            .map_err(|e| {
+                        let parsed = parse_args(&call.arguments).map_err(|e| {
                             format!(
                                 "{}: {e}",
-                                crate::lang::pick(cx.lang(), "参数解析失败", "could not parse arguments")
+                                crate::lang::pick(
+                                    cx.lang(),
+                                    "参数解析失败",
+                                    "could not parse arguments"
+                                )
                             )
                         });
                         async move { exec_one(exec, cx, &call.name, parsed).await }
@@ -733,7 +736,11 @@ async fn exec_loop(
                         parsed.map_err(|e| {
                             format!(
                                 "{}: {e}",
-                                crate::lang::pick(cx.lang(), "参数解析失败", "could not parse arguments")
+                                crate::lang::pick(
+                                    cx.lang(),
+                                    "参数解析失败",
+                                    "could not parse arguments"
+                                )
                             )
                         }),
                     )
@@ -871,7 +878,8 @@ fn panic_guide(tool: &str, payload: &(dyn std::any::Any + Send)) -> String {
         .map(|s| (*s).to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "未知 panic".to_string());
-    crate::tools::error::guide_short(Lang::Zh, 
+    crate::tools::error::guide_short(
+        Lang::Zh,
         &format!("执行 {tool} 时发生内部错误（panic: {detail}）"),
         "不要重试同一调用；换一种方式完成，或告知用户该工具异常",
     )
@@ -920,7 +928,8 @@ fn apply_outcome(
             Applied::Continue
         }
         CallOutcome::Failed(err_text) => {
-            let event_error = truncate_middle(&err_text, TOOL_RESULT_MAX_CHARS, truncate_marker(lang));
+            let event_error =
+                truncate_middle(&err_text, TOOL_RESULT_MAX_CHARS, truncate_marker(lang));
             emit_with(&cfg.on_event, || Event::ToolExecEnd {
                 name: call.name.clone(),
                 call_id: call.id.clone(),
@@ -2434,7 +2443,8 @@ mod tests {
             content_chunks("done"),
         ]);
         let (events, sink) = recorder();
-        let out = Agent::ask("hi").use_zh()
+        let out = Agent::ask("hi")
+            .use_zh()
             .tool(echo)
             .llm(mock.clone())
             .max_iterations(3)
@@ -2487,7 +2497,8 @@ mod tests {
             content_chunks("done"),
         ]);
         let (events, sink) = recorder();
-        let out = Agent::ask("hi").use_zh()
+        let out = Agent::ask("hi")
+            .use_zh()
             .tool(echo)
             .llm(mock.clone())
             .on_event(sink)
@@ -2548,7 +2559,8 @@ mod tests {
             content_chunks("done"),
         ]);
         let (events, sink) = recorder();
-        let out = Agent::ask("hi").use_zh()
+        let out = Agent::ask("hi")
+            .use_zh()
             .tool(FailTool)
             .llm(mock.clone())
             .on_event(sink)
@@ -3854,7 +3866,8 @@ mod tests {
             content_chunks("我恢复了"),
         ]);
         let (events, sink) = recorder();
-        let out = Agent::ask("hi").use_zh()
+        let out = Agent::ask("hi")
+            .use_zh()
             .tool(PanicTool)
             .llm(mock)
             .on_event(sink)

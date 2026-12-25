@@ -75,12 +75,7 @@ impl WorkDir {
 
     /// 解析一个必须已存在的路径：词法越界先拒（不做任何 I/O），
     /// 再 `canonicalize` 后校验仍在基准目录内（防符号链接逃逸）。
-    pub fn resolve_existing(
-        &self,
-        lang: Lang,
-        input: &str,
-        verb: &str,
-    ) -> Result<PathBuf, String> {
+    pub fn resolve_existing(&self, lang: Lang, input: &str, verb: &str) -> Result<PathBuf, String> {
         let candidate = self.absolute(input);
         if !candidate.starts_with(&self.root) {
             self.ensure_inside(lang, &candidate, input)?;
@@ -145,8 +140,8 @@ impl WorkDir {
         let mut cur = candidate.as_path();
         loop {
             if cur.exists() {
-                let base =
-                    std::fs::canonicalize(cur).map_err(|e| error::file_error(lang, verb, cur, &e))?;
+                let base = std::fs::canonicalize(cur)
+                    .map_err(|e| error::file_error(lang, verb, cur, &e))?;
                 let mut full = base;
                 for name in tail.iter().rev() {
                     full.push(name);
@@ -394,14 +389,20 @@ mod tests {
         let p = wd.resolve_existing(Lang::Zh, "a.txt", "读取").unwrap();
         assert_eq!(p, root.join("a.txt"));
 
-        let err = wd.resolve_existing(Lang::Zh, "../escape.txt", "读取").unwrap_err();
+        let err = wd
+            .resolve_existing(Lang::Zh, "../escape.txt", "读取")
+            .unwrap_err();
         assert!(err.contains("下一步我应该"), "越界应是引导错误: {err}");
         assert!(err.contains("不在工作目录"), "应说明越界: {err}");
 
-        let err = wd.resolve_existing(Lang::Zh, "/etc/hosts", "读取").unwrap_err();
+        let err = wd
+            .resolve_existing(Lang::Zh, "/etc/hosts", "读取")
+            .unwrap_err();
         assert!(err.contains("不在工作目录"), "绝对路径越界: {err}");
 
-        let err = wd.resolve_existing(Lang::Zh, "missing.txt", "读取").unwrap_err();
+        let err = wd
+            .resolve_existing(Lang::Zh, "missing.txt", "读取")
+            .unwrap_err();
         assert!(err.contains("下一步我应该"), "不存在应是引导错误: {err}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -409,10 +410,14 @@ mod tests {
     #[test]
     fn resolve_write_target_handles_new_nested_path_and_flags_outside() {
         let (wd, root) = temp_workdir("write");
-        let (p, inside) = wd.resolve_write_target(Lang::Zh, "sub/dir/new.txt", "写入").unwrap();
+        let (p, inside) = wd
+            .resolve_write_target(Lang::Zh, "sub/dir/new.txt", "写入")
+            .unwrap();
         assert_eq!(p, root.join("sub/dir/new.txt"));
         assert!(inside, "工作目录内应为 inside");
-        let (p, inside) = wd.resolve_write_target(Lang::Zh, "../out.txt", "写入").unwrap();
+        let (p, inside) = wd
+            .resolve_write_target(Lang::Zh, "../out.txt", "写入")
+            .unwrap();
         assert_eq!(p, root.parent().unwrap().join("out.txt"));
         assert!(!inside, "越界写入应标记为 outside，由授权策略处理");
         let _ = std::fs::remove_dir_all(&root);
@@ -423,8 +428,13 @@ mod tests {
         let (wd, root) = temp_workdir("dir");
         std::fs::write(root.join("f.txt"), "x").unwrap();
         assert_eq!(wd.resolve_dir(Lang::Zh, None, "列出目录").unwrap(), root);
-        assert_eq!(wd.resolve_dir(Lang::Zh, Some(""), "列出目录").unwrap(), root);
-        let err = wd.resolve_dir(Lang::Zh, Some("f.txt"), "列出目录").unwrap_err();
+        assert_eq!(
+            wd.resolve_dir(Lang::Zh, Some(""), "列出目录").unwrap(),
+            root
+        );
+        let err = wd
+            .resolve_dir(Lang::Zh, Some("f.txt"), "列出目录")
+            .unwrap_err();
         assert!(err.contains("不是目录"), "得到 {err}");
         assert!(err.contains("下一步我应该"));
         let _ = std::fs::remove_dir_all(&root);
@@ -439,7 +449,9 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), "x").unwrap();
         symlink(&outside, root.join("link")).unwrap();
-        let err = wd.resolve_existing(Lang::Zh, "link/secret.txt", "读取").unwrap_err();
+        let err = wd
+            .resolve_existing(Lang::Zh, "link/secret.txt", "读取")
+            .unwrap_err();
         assert!(err.contains("不在工作目录"), "符号链接逃逸应被拒: {err}");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);

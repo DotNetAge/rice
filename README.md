@@ -15,13 +15,13 @@ ratom runs the core loop of an agent — call the model, execute tools, feed res
 
 ```console
 $ ratom "which files in src/ mention the TODO marker?"
-问题: which files in src/ mention the TODO marker?
-思考: The user wants a search over src/, I'll run grep via Bash…
-正在执行 bash, command="grep -rn TODO src/"
-[工具] 执行结束: bash (成功)
-      结果: src/agent.rs:120: // TODO: … 12 matches
+Question: which files in src/ mention the TODO marker?
+Thinking: The user wants a search over src/, I'll run grep via Bash…
+Running bash, command="grep -rn TODO src/"
+[tool] finished: bash (ok)
+      result: src/agent.rs:120: // TODO: … 12 matches
 
-回答: `grep -rn TODO src/` finds 12 hits, mostly in agent.rs and llm/openai.rs…
+Answer: `grep -rn TODO src/` finds 12 hits, mostly in agent.rs and llm/openai.rs…
 ```
 
 ## Features

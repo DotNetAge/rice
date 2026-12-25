@@ -11,10 +11,10 @@ use crate::context::RunCx;
 use crate::error::BoxError;
 use crate::input::ExternalInputRequest;
 
-use crate::lang::{Lang, pick};
 use super::error;
 use super::path::{self, WorkDir};
 use super::state::{ApprovalDecision, FileState, PermissionPolicy};
+use crate::lang::{Lang, pick};
 
 mod edit;
 mod glob;
@@ -369,7 +369,8 @@ mod tests {
             file_path: String,
         }
         let schema = json!({"type": "object", "properties": {"file_path": {"type": "string"}}});
-        let err = parse_args::<Args>(Lang::Zh, "read", &schema, &json!({"file_path": 42})).unwrap_err();
+        let err =
+            parse_args::<Args>(Lang::Zh, "read", &schema, &json!({"file_path": 42})).unwrap_err();
         assert!(err.contains("我调用 read 时参数无法解析。"), "得到 {err}");
         assert!(err.contains("原因："));
         assert!(err.contains("下一步我应该："));

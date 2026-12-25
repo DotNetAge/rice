@@ -584,7 +584,11 @@ mod tests {
             for (e, z) in en.iter().zip(zh.iter()) {
                 assert_eq!(e.name, z.name);
                 assert!(!has_cjk(&e.description), "En 描述含中文: {}", e.description);
-                assert!(has_cjk(&z.description), "Zh 描述应为中文: {}", z.description);
+                assert!(
+                    has_cjk(&z.description),
+                    "Zh 描述应为中文: {}",
+                    z.description
+                );
 
                 let mut en_desc = Vec::new();
                 let mut zh_desc = Vec::new();

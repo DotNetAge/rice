@@ -78,8 +78,8 @@ pub use skill::{
     SKILL_MAX_CHARS, SKILL_TOOL_NAME, SkillDoc, SkillRegistry, SkillSummary, SkillTool,
 };
 pub use tool::{
-    ImageData, TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER, TRUNCATE_MARKER_EN, Tool, ToolExecutor, ToolResult, Toolbox,
-    truncate_middle,
+    ImageData, TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER, TRUNCATE_MARKER_EN, Tool, ToolExecutor,
+    ToolResult, Toolbox, truncate_middle,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use tools::Bash;

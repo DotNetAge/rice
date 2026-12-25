@@ -9,9 +9,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
 use crate::input::ExternalInputRequest;
+use crate::lang::{Lang, en_plural, pick};
 use crate::tool::{Tool, ToolResult};
 
 use super::error;
@@ -391,7 +391,8 @@ impl Tool for AskUserTool {
         if cx.is_cancelled() {
             return Err(error::cancelled(cx.lang(), "ask_user").into());
         }
-        let args = super::args::normalize_args("ask_user", cx.lang(), &self.parameters(cx.lang()), &args)?;
+        let args =
+            super::args::normalize_args("ask_user", cx.lang(), &self.parameters(cx.lang()), &args)?;
         let raw_questions = match args.get("questions") {
             Some(v) => v,
             None => return Err(error::missing_param(cx.lang(), "ask_user", "questions").into()),

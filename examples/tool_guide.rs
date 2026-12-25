@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::stream;
 use ratom::{
-    Agent, BoxError, ChatRequest, Lang, Chunk, Event, ExternalInputRequest, Llm, LlmError, LlmStream,
-    Message, Outcome, RunCx, Tool, ToolCallDelta, ToolResult, Toolbox, Usage,
+    Agent, BoxError, ChatRequest, Chunk, Event, ExternalInputRequest, Lang, Llm, LlmError,
+    LlmStream, Message, Outcome, RunCx, Tool, ToolCallDelta, ToolResult, Toolbox, Usage,
 };
 use serde_json::{Value, json};
 

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, pick};
 use crate::error::BoxError;
+use crate::lang::{Lang, pick};
 use crate::tool::{Tool, ToolResult, truncate_marker, truncate_middle};
 use crate::tools::{args, error};
 
@@ -191,13 +191,13 @@ impl Tool for SkillTool {
 
         let mut text = truncate_middle(&doc.instructions, SKILL_MAX_CHARS, truncate_marker(lang));
         if !doc.resources.is_empty() {
-            text.push_str(&pick(
+            text.push_str(pick(
                 lang,
                 &format!("\n\n[可用资源：{}]", doc.resources.join(", ")),
                 &format!("\n\n[Available resources: {}]", doc.resources.join(", ")),
             ));
             if let Some(dir) = &doc.location {
-                text.push_str(&pick(
+                text.push_str(pick(
                     lang,
                     &format!("\n[资源基准：{dir}]"),
                     &format!("\n[Resource base: {dir}]"),
@@ -205,7 +205,7 @@ impl Tool for SkillTool {
             }
         }
         if !doc.allowed_tools.is_empty() {
-            text.push_str(&pick(
+            text.push_str(pick(
                 lang,
                 &format!("\n\n[可用工具：{}]", doc.allowed_tools.join(", ")),
                 &format!("\n\n[Available tools: {}]", doc.allowed_tools.join(", ")),
@@ -240,7 +240,12 @@ mod tests {
     }
 
     fn cx() -> RunCx {
-        RunCx::new(Cancel::new(), Extensions::new(), RunId::from("rt-skill"), Lang::Zh)
+        RunCx::new(
+            Cancel::new(),
+            Extensions::new(),
+            RunId::from("rt-skill"),
+            Lang::Zh,
+        )
     }
 
     fn tool(doc: Option<SkillDoc>) -> SkillTool {

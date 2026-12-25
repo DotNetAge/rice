@@ -296,7 +296,10 @@ mod tests {
 
     #[test]
     fn nested_unknown_key_is_guided() {
-        let err = normalize_args("task_write", Lang::Zh, &schema(),
+        let err = normalize_args(
+            "task_write",
+            Lang::Zh,
+            &schema(),
             &json!({"tasks": [{"Content": "x", "ActiveFormm": "y"}]}),
         )
         .unwrap_err();
@@ -306,7 +309,8 @@ mod tests {
 
     #[test]
     fn unknown_key_suggests_closest_and_lists_all_when_far() {
-        let err = normalize_args("read", Lang::Zh, &schema(), &json!({"file_pat": "a.txt"})).unwrap_err();
+        let err =
+            normalize_args("read", Lang::Zh, &schema(), &json!({"file_pat": "a.txt"})).unwrap_err();
         assert!(err.contains("file_path"), "{err}");
         assert!(err.contains("下一步我应该"), "{err}");
         let far = normalize_args("read", Lang::Zh, &schema(), &json!({"zzzz": 1})).unwrap_err();
@@ -316,7 +320,10 @@ mod tests {
 
     #[test]
     fn exact_match_wins_over_normalized_and_duplicate_is_guided() {
-        let err = normalize_args("read", Lang::Zh, &schema(),
+        let err = normalize_args(
+            "read",
+            Lang::Zh,
+            &schema(),
             &json!({"filePath": "alias.txt", "file_path": "exact.txt"}),
         )
         .unwrap_err();
@@ -327,7 +334,8 @@ mod tests {
     #[test]
     fn aliases_are_accepted_when_declared() {
         let out = normalize_args_with_aliases(
-            "read", Lang::Zh,
+            "read",
+            Lang::Zh,
             &schema(),
             &json!({"path": "a.txt"}),
             &[("path", "file_path")],
@@ -352,9 +360,13 @@ mod tests {
                 }
             }
         });
-        let out =
-            normalize_args("ask_user", Lang::Zh,
-&s, &json!({"Options": [{"Label": "A"}, "B"]})).unwrap();
+        let out = normalize_args(
+            "ask_user",
+            Lang::Zh,
+            &s,
+            &json!({"Options": [{"Label": "A"}, "B"]}),
+        )
+        .unwrap();
         assert_eq!(out, json!({"options": [{"label": "A"}, "B"]}));
     }
 }

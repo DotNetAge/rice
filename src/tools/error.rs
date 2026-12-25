@@ -158,7 +158,13 @@ pub fn unknown_param(lang: Lang, tool: &str, got: &str, suggestions: &[String]) 
 }
 
 /// 同一对象里多个参数名归一化到同一个规范名：不静默覆盖。
-pub fn duplicate_param(lang: Lang, tool: &str, canonical: &str, kept: &str, ignored: &str) -> String {
+pub fn duplicate_param(
+    lang: Lang,
+    tool: &str,
+    canonical: &str,
+    kept: &str,
+    ignored: &str,
+) -> String {
     guide(
         lang,
         &match lang {
@@ -255,7 +261,11 @@ pub fn file_error(lang: Lang, verb: &str, path: &Path, err: &std::io::Error) -> 
         ErrorKind::InvalidInput | ErrorKind::InvalidData => {
             cause = with_detail(
                 lang,
-                pick(lang, "路径或内容不合法", "the path or the content is invalid"),
+                pick(
+                    lang,
+                    "路径或内容不合法",
+                    "the path or the content is invalid",
+                ),
                 err,
             );
             next = pick(
@@ -732,10 +742,7 @@ mod tests {
     #[test]
     fn command_failed_keeps_frozen_first_line_and_output() {
         let s = command_failed(ZH, 3, "boom\nbang\n");
-        assert!(
-            s.starts_with("命令退出码 3\nboom\nbang\n"),
-            "得到 {s:?}"
-        );
+        assert!(s.starts_with("命令退出码 3\nboom\nbang\n"), "得到 {s:?}");
         assert!(s.contains("原因：命令以非零状态退出（退出码 3）。"));
         assert!(s.contains("下一步我应该："));
 

@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
+use crate::lang::{Lang, en_plural, pick};
 use crate::tool::{Tool, ToolResult};
 
 use super::super::error;
@@ -139,7 +139,11 @@ impl Tool for LsTool {
         }
         let dir = self
             .workdir
-            .resolve_dir(cx.lang(), args.path.as_deref(), pick(cx.lang(), "列出目录", "list the directory"))
+            .resolve_dir(
+                cx.lang(),
+                args.path.as_deref(),
+                pick(cx.lang(), "列出目录", "list the directory"),
+            )
             .map_err(BoxError::from)?;
 
         let max_chars = self.limits.max_list_chars;
@@ -154,8 +158,14 @@ impl Tool for LsTool {
             if cx.is_cancelled() {
                 return Err(error::cancelled(cx.lang(), "ls").into());
             }
-            let entries = collect_entries(&current, args.show_hidden)
-                .map_err(|e| error::file_error(cx.lang(), pick(cx.lang(), "列出目录", "list the directory"), &current, &e))?;
+            let entries = collect_entries(&current, args.show_hidden).map_err(|e| {
+                error::file_error(
+                    cx.lang(),
+                    pick(cx.lang(), "列出目录", "list the directory"),
+                    &current,
+                    &e,
+                )
+            })?;
             let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
             for entry in entries {
                 let child = current.join(&entry.name);

@@ -22,9 +22,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::context::RunCx;
-use crate::lang::{Lang, en_plural, pick};
 use crate::error::BoxError;
 use crate::input::ExternalInputRequest;
+use crate::lang::{Lang, en_plural, pick};
 use crate::tool::{Tool, ToolResult};
 use crate::tools::error::{self, BASH_MAX_TIMEOUT_SECS};
 use crate::tools::path::WorkDir;
@@ -167,7 +167,8 @@ impl Tool for Bash {
         if cx.is_cancelled() {
             return Err(error::cancelled(cx.lang(), "bash").into());
         }
-        let args = super::args::normalize_args("bash", cx.lang(), &self.parameters(cx.lang()), &args)?;
+        let args =
+            super::args::normalize_args("bash", cx.lang(), &self.parameters(cx.lang()), &args)?;
         let raw_args = args.clone();
         let parsed: BashArgs = match serde_json::from_value(args) {
             Ok(p) => p,
@@ -186,7 +187,8 @@ impl Tool for Bash {
             return Err(error::missing_param(cx.lang(), "bash", "command").into());
         };
         if command.trim().is_empty() {
-            return Err(error::invalid_value(cx.lang(), 
+            return Err(error::invalid_value(
+                cx.lang(),
                 "bash",
                 "command",
                 "\"\"",
@@ -204,7 +206,7 @@ impl Tool for Bash {
         let timeout = match parsed.timeout {
             Some(secs) => {
                 if !secs.is_finite() || secs <= 0.0 || secs > max_secs {
-                    return Err(error::invalid_value(cx.lang(), 
+                    return Err(error::invalid_value(cx.lang(),
                         "bash",
                         "timeout",
                         &format!("{secs}"),
@@ -243,9 +245,13 @@ impl Tool for Bash {
         {
             None => base.root().to_path_buf(),
             Some(raw) => {
-                let (path, inside) = base.resolve_write_target(cx.lang(), raw, pick(cx.lang(), "切换工作目录", "change the working directory"))?;
+                let (path, inside) = base.resolve_write_target(
+                    cx.lang(),
+                    raw,
+                    pick(cx.lang(), "切换工作目录", "change the working directory"),
+                )?;
                 if !path.is_dir() {
-                    return Err(error::guide(cx.lang(), 
+                    return Err(error::guide(cx.lang(),
                         &match cx.lang() {
                             Lang::Zh => format!("尝试把 bash 的工作目录切到 \"{raw}\"，但它不是目录"),
                             Lang::En => format!(
@@ -269,7 +275,7 @@ impl Tool for Bash {
                     path
                 } else {
                     let Some(policy) = cx.get::<Arc<dyn PermissionPolicy>>().cloned() else {
-                        return Err(error::guide(cx.lang(), 
+                        return Err(error::guide(cx.lang(),
                             &match cx.lang() {
                                 Lang::Zh => format!(
                                     "尝试把 bash 的工作目录切到基准目录外的 \"{raw}\"，但宿主未注入 PermissionPolicy"
@@ -315,7 +321,7 @@ impl Tool for Bash {
                             )));
                         }
                         ApprovalDecision::Forbid(reason) => {
-                            return Err(error::guide(cx.lang(), 
+                            return Err(error::guide(cx.lang(),
                                 &match cx.lang() {
                                     Lang::Zh => format!(
                                         "尝试把 bash 的工作目录切到基准目录外的 \"{raw}\"，但宿主策略拒绝"
@@ -359,7 +365,8 @@ impl Tool for Bash {
         cmd.kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|e| {
-            error::guide(cx.lang(), 
+            error::guide(
+                cx.lang(),
                 "启动 bash 执行命令时失败",
                 &error::with_detail(cx.lang(), "无法启动 bash 进程", e),
                 "检查系统是否提供 bash 可执行文件与执行权限后重试",
@@ -403,7 +410,8 @@ impl Tool for Bash {
         let (stdout, stderr, status) = match selected {
             Some((out, err, status)) => {
                 let status = status.map_err(|e| {
-                    error::guide(cx.lang(), 
+                    error::guide(
+                        cx.lang(),
                         "等待 bash 进程结束时失败",
                         &error::with_detail(cx.lang(), "进程等待出错", e),
                         "重新执行命令；若持续失败，改用其他方式完成并告知用户",
@@ -444,11 +452,14 @@ fn timeout_outcome(lang: Lang, text: String, secs: u64) -> Result<ToolResult, Bo
     if text.trim().is_empty() {
         return Err(error::command_timeout(lang, secs).into());
     }
-    Ok(ToolResult::text(pick(
-        lang,
-        &format!("{text}\n[已超时：超过 {secs} 秒被终止，输出可能不完整]"),
-        &format!("{text}\n[Timed out: killed after {secs} s, output may be incomplete]"),
-    ).to_string()))
+    Ok(ToolResult::text(
+        pick(
+            lang,
+            &format!("{text}\n[已超时：超过 {secs} 秒被终止，输出可能不完整]"),
+            &format!("{text}\n[Timed out: killed after {secs} s, output may be incomplete]"),
+        )
+        .to_string(),
+    ))
 }
 
 /// 读取轮询间隔：无数据时也按此周期醒来检查子进程是否已退出。
@@ -625,7 +636,12 @@ mod tests {
     }
 
     fn cx() -> RunCx {
-        RunCx::new(Cancel::new(), Extensions::new(), RunId::from("rt-test"), Lang::Zh)
+        RunCx::new(
+            Cancel::new(),
+            Extensions::new(),
+            RunId::from("rt-test"),
+            Lang::Zh,
+        )
     }
 
     async fn run(bash: &Bash, command: &str) -> Result<String, String> {
@@ -643,7 +659,11 @@ mod tests {
     fn metadata_matches_design() {
         let bash = Bash::new();
         assert_eq!(bash.name(), "bash");
-        assert_eq!(bash.description(Lang::Zh), DESC_ZH, "默认 description 应与常量一致");
+        assert_eq!(
+            bash.description(Lang::Zh),
+            DESC_ZH,
+            "默认 description 应与常量一致"
+        );
         assert!(
             bash.description(Lang::Zh).chars().count() <= 1200,
             "description 预算 ≤1200"
@@ -955,7 +975,12 @@ mod tests {
     #[tokio::test]
     async fn cancel_token_kills_running_command() {
         let cancel = Cancel::new();
-        let cx = RunCx::new(cancel.clone(), Extensions::new(), RunId::from("rt-test"), Lang::Zh);
+        let cx = RunCx::new(
+            cancel.clone(),
+            Extensions::new(),
+            RunId::from("rt-test"),
+            Lang::Zh,
+        );
         let bash = Bash::new().timeout(Duration::from_secs(30));
         let task = tokio::spawn(async move {
             let args = json!({"command": "sleep 30"});
