@@ -15,7 +15,7 @@ use crate::agent::{
 use crate::context::RunCx;
 use crate::error::LlmError;
 use crate::llm::sse::{SseDecoder, SseEvent};
-use crate::llm::{ChatRequest, Chunk, Llm, LlmStream};
+use crate::llm::{ChatRequest, Chunk, Llm, LlmStream, ModelParams};
 use crate::message::{Message, Part, Role, ToolCallDelta, Usage};
 use crate::transport::{ByteStream, default_transport};
 
@@ -281,6 +281,20 @@ struct WireRequest {
     stream_options: StreamOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     enable_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stop: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frequency_penalty: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -354,6 +368,8 @@ fn build_body(
     thinking: bool,
     echo_reasoning: bool,
 ) -> Result<Vec<u8>, LlmError> {
+    validate_params(&req.params)?;
+    let p = &req.params;
     let wire = WireRequest {
         model: model.to_string(),
         messages: req
@@ -379,8 +395,37 @@ fn build_body(
             include_usage: true,
         },
         enable_thinking: if thinking { Some(true) } else { None },
+        max_tokens: p.max_tokens,
+        top_p: p.top_p,
+        top_k: p.top_k,
+        seed: p.seed,
+        stop: p.stop.clone(),
+        presence_penalty: p.presence_penalty,
+        frequency_penalty: p.frequency_penalty,
     };
     serde_json::to_vec(&wire).map_err(|e| LlmError::Protocol(format!("序列化请求失败: {e}")))
+}
+
+/// 发送前校验参数里的浮点值。
+///
+/// `NaN` / 无穷大无法编码为 JSON 数字（`serde_json` 会写成 `null`），严格端点必然 400，
+/// 因此在本地直接判为协议错误，不把坏请求发出去。数值范围（如 `top_p` 区间、惩罚项区间）
+/// 由各端点定义，内核不替端点裁剪，避免凭假设拒绝端点支持的取值。
+fn validate_params(p: &ModelParams) -> Result<(), LlmError> {
+    for (name, value) in [
+        ("top_p", p.top_p),
+        ("presence_penalty", p.presence_penalty),
+        ("frequency_penalty", p.frequency_penalty),
+    ] {
+        if let Some(v) = value
+            && !v.is_finite()
+        {
+            return Err(LlmError::Protocol(format!(
+                "模型参数 `{name}` 必须是有限数，收到 {v}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn to_wire_message(msg: &Message, echo_reasoning: bool) -> WireMessage {
@@ -545,6 +590,7 @@ mod tests {
             tools: Vec::new(),
             temperature: 0.0,
             thinking: false,
+            params: ModelParams::default(),
         };
         let v = body_json(&req, false);
         let msgs = v["messages"].as_array().unwrap();
@@ -592,6 +638,7 @@ mod tests {
             }],
             temperature: 0.7,
             thinking: true,
+            params: ModelParams::default(),
         };
         let v = body_json(&req, true);
         assert_eq!(v["model"], "test-model");
@@ -622,6 +669,107 @@ mod tests {
     }
 
     #[test]
+    fn model_params_are_omitted_when_default() {
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            temperature: 0.7,
+            thinking: true,
+            params: ModelParams::default(),
+        };
+        let v = body_json(&req, true);
+        for key in [
+            "max_tokens",
+            "top_p",
+            "top_k",
+            "seed",
+            "stop",
+            "presence_penalty",
+            "frequency_penalty",
+        ] {
+            assert!(v.get(key).is_none(), "默认参数不得发送 {key}: {v}");
+        }
+        // 与旧版等价：既有七个键仍在（tools 为空时本就省略）。
+        assert_eq!(v["model"], "m");
+        assert_eq!(v["temperature"], 0.7);
+        assert_eq!(v["stream"], true);
+        assert_eq!(v["stream_options"]["include_usage"], true);
+        assert_eq!(v["enable_thinking"], true);
+    }
+
+    #[test]
+    fn model_params_serialize_when_set() {
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            temperature: 0.7,
+            thinking: false,
+            params: ModelParams {
+                max_tokens: Some(32),
+                top_p: Some(0.9),
+                top_k: Some(20),
+                seed: Some(42),
+                stop: vec!["\n".to_string(), "END".to_string()],
+                presence_penalty: Some(0.0),
+                frequency_penalty: Some(-0.5),
+            },
+        };
+        let v = body_json(&req, false);
+        assert_eq!(v["max_tokens"], 32);
+        assert_eq!(v["top_p"], 0.9);
+        assert_eq!(v["top_k"], 20);
+        assert_eq!(v["seed"], 42);
+        assert_eq!(v["stop"], json!(["\n", "END"]));
+        assert_eq!(v["presence_penalty"], 0.0);
+        assert_eq!(v["frequency_penalty"], -0.5);
+        // thinking=false 且未设参数时，enable_thinking 仍按旧规则省略。
+        assert!(v.get("enable_thinking").is_none());
+    }
+
+    #[test]
+    fn empty_stop_vec_is_omitted_even_when_other_params_set() {
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            temperature: 0.7,
+            thinking: false,
+            params: ModelParams {
+                max_tokens: Some(8),
+                ..ModelParams::default()
+            },
+        };
+        let v = body_json(&req, false);
+        assert_eq!(v["max_tokens"], 8);
+        assert!(v.get("stop").is_none());
+        assert!(v.get("top_p").is_none());
+    }
+
+    #[test]
+    fn non_finite_float_params_are_rejected_before_send() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let req = ChatRequest {
+                model: "m".into(),
+                messages: vec![Message::user("hi")],
+                tools: vec![],
+                temperature: 0.7,
+                thinking: false,
+                params: ModelParams {
+                    top_p: Some(bad),
+                    ..ModelParams::default()
+                },
+            };
+            let err = build_body("m", &req, false, true).unwrap_err();
+            assert!(
+                matches!(&err, LlmError::Protocol(msg) if msg.contains("top_p")),
+                "非有限 top_p 应在本地报错，实际: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn echo_reasoning_switch_controls_reasoning_content() {
         let req = ChatRequest {
             model: "m".into(),
@@ -635,6 +783,7 @@ mod tests {
             tools: vec![],
             temperature: 0.0,
             thinking: false,
+            params: ModelParams::default(),
         };
         let on = body_json_opts(&req, false, true);
         assert_eq!(on["messages"][0]["reasoning_content"], "想");
@@ -667,6 +816,7 @@ mod tests {
             tools: vec![],
             temperature: 0.0,
             thinking: false,
+            params: ModelParams::default(),
         };
         let v = body_json(&req, false);
         assert_eq!(v["messages"][0]["content"][0]["type"], "text");

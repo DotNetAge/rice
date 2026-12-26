@@ -17,6 +17,31 @@ use crate::message::{Message, ToolCallDelta, ToolSpec, Usage};
 #[cfg(feature = "openai")]
 pub use openai::OpenAi;
 
+/// 采样与生成参数（与 `temperature` 同级，挂在 [`ChatRequest`] 上）。
+///
+/// 全部字段类型化；`None`（`stop` 为空向量）表示不设置，线格式里对应键整个省略，
+/// 严格 OpenAI 端点不会收到未知或空值字段。默认值等于「一个参数都没设」，
+/// 此时请求体与旧版逐键等价。
+///
+/// 不使用 `serde_json::Value` 充当万能载荷：每个字段的类型与线格式都在编译期固定。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelParams {
+    /// 生成 token 数上限；`None` 时不发 `max_tokens`。
+    pub max_tokens: Option<u32>,
+    /// nucleus sampling 概率；`None` 时不发 `top_p`。
+    pub top_p: Option<f32>,
+    /// 候选词数（厂商扩展，Ollama / vLLM 等支持；官方 OpenAI 线协议无此字段）；`None` 时不发 `top_k`。
+    pub top_k: Option<u32>,
+    /// 随机种子（有符号整数）；`None` 时不发 `seed`。
+    pub seed: Option<i64>,
+    /// 停止序列；空向量时不发 `stop`（线格式为字符串数组）。
+    pub stop: Vec<String>,
+    /// 存在惩罚；`None` 时不发 `presence_penalty`。
+    pub presence_penalty: Option<f32>,
+    /// 频率惩罚；`None` 时不发 `frequency_penalty`。
+    pub frequency_penalty: Option<f32>,
+}
+
 /// 一轮模型请求。
 ///
 /// `messages` 已由内核做过工具配对规范化（`tool_call` 与 `role=tool` 结果成对且相邻），
@@ -33,6 +58,8 @@ pub struct ChatRequest {
     pub temperature: f32,
     /// 是否开启模型思考（`enable_thinking`）。
     pub thinking: bool,
+    /// 采样/生成参数聚合；缺省字段在线格式中省略。
+    pub params: ModelParams,
 }
 
 /// 归一化后的流式分片。

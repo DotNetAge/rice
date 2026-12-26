@@ -65,7 +65,7 @@ pub use input::{ExternalInputRequest, ExternalReply};
 pub use lang::Lang;
 #[cfg(feature = "openai")]
 pub use llm::OpenAi;
-pub use llm::{ChatRequest, Chunk, Llm, LlmStream};
+pub use llm::{ChatRequest, Chunk, Llm, LlmStream, ModelParams};
 pub use mcp::{McpConfig, McpServerConfig, McpToolProvider};
 pub use message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage};
 #[cfg(feature = "control")]

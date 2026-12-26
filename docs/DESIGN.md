@@ -490,6 +490,7 @@ for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 | `.base_url(s)` | env / `http://localhost:11434/v1` | 内置客户端 |
 | `.api_key(s)` | env / `ollama` | 内置客户端 |
 | `.temperature(f)` | `0.7` | |
+| `.params(p)` | `ModelParams::default()`（七个字段全部缺省） | 聚合设置采样/生成参数：`max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`；整体替换，详见 §4.1、§4.2 |
 | `.timeout(d)` | `10min` | 单次模型请求超时 |
 | `.max_iterations(n)` | `30` | |
 | `.thinking(bool)` | `true` | 请求体 `enable_thinking` |
@@ -505,7 +506,7 @@ for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 | `.run().await` | — | 返回 `Result<Outcome, Failure>`；内置 `MemorySession` |
 | `.run_with(&mut s).await` | — | 同上，历史从 `s` 读、成功轮次写回 `s` |
 
-环境变量（优先级低于 builder 方法）：`RATOM_BASE_URL`、`RATOM_API_KEY`、`RATOM_MODEL`。
+库在 `run()` 时读取的环境变量（优先级低于 builder 方法，空串视为未设置）：`RATOM_BASE_URL`、`RATOM_API_KEY`、`RATOM_MODEL`。CLI（`src/bin/ratom.rs`）额外读取两个仅作用于命令行进程的变量：`RATOM_THINKING`（`0`/`false`/`off` 关闭思考，未设置/空/其它值保持默认开启）与 `RATOM_MAX_TOKENS`（正整数，空或非法视为未设置，等价于 `.params(ModelParams { max_tokens: .. })`）；它们不是库的配置契约，宿主内嵌库时仍只走 builder。CLI 完整环境变量清单见 `CLI.md`。
 
 几条结构性保证：
 
@@ -835,6 +836,24 @@ pub struct ChatRequest {
     pub tools: Vec<ToolSpec>,
     pub temperature: f32,
     pub thinking: bool,
+    /// 采样/生成参数聚合；全部缺省时线格式与旧版完全一致（七个键都不出现）。
+    pub params: ModelParams,
+}
+
+/// 采样与生成参数（与 `temperature` 同级挂在 `ChatRequest` 上，不使用 `serde_json::Value` 万能载荷）。
+///
+/// 每个字段都是类型化的 `Option<T>`；`stop` 用 `Vec<String>`，空向量与 `None` 语义相同：
+/// 线格式里对应键整个省略，保证严格 OpenAI 端点不会因未知/空字段返回 400。
+/// 仅 `Agent::params(ModelParams)` 一个聚合入口，不提供七个散 builder。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelParams {
+    pub max_tokens: Option<u32>,          // 生成 token 上限
+    pub top_p: Option<f32>,               // nucleus sampling，端点通常要求 (0, 1]
+    pub top_k: Option<u32>,               // 厂商扩展（Ollama/vLLM）；官方 OpenAI 线协议无此字段
+    pub seed: Option<i64>,                // 随机种子（有符号整数）
+    pub stop: Vec<String>,                // 停止序列；空 → 不发 `stop`
+    pub presence_penalty: Option<f32>,    // 存在惩罚，端点通常要求 [-2, 2]
+    pub frequency_penalty: Option<f32>,   // 频率惩罚，端点通常要求 [-2, 2]
 }
 
 pub enum Chunk {
@@ -844,6 +863,10 @@ pub enum Chunk {
     Done { finish_reason: String, usage: Option<Usage> },   // 流尾归一化后恰好一次
 }
 ```
+
+**参数只挂在 `ChatRequest.params` 上**：内置 `OpenAi` 每次请求从 `req.params` 取值编码，不存在「`OpenAi` 自身字段决定一套、`ChatRequest` 再带一套」的割裂（`enable_thinking` 是历史例外，仍由 `OpenAi.thinking` 决定，见 §4.5）。自定义 `Llm` 同样能从 `req.params` 读到全部七个参数。`Agent::params(p)` 整体替换本次运行的参数集，`RunCfg` 按值持有、每轮克隆进 `ChatRequest`；未调用时为 `ModelParams::default()`。
+
+`top_k` 不是 OpenAI 官方 `/chat/completions` 字段，属于 Ollama / vLLM 等端点的扩展；严格官方端点可能以未知字段 400。默认不发送（`None`），只有宿主显式设置时才发，兼容性由宿主按目标端点负责。`top_p` / 惩罚项的数值范围以目标端点校验为准，内核只拒绝无法编码为 JSON 数字的非有限浮点（`NaN` / `+∞` / `-∞`，`serde_json` 会序列化成 `null` 而被端点判非法），不替端点做范围裁剪。
 
 **只有流式一条路径。** 没有非流式的 `complete()`——`run()` 返回终局只是把流消费完再返回，调用体验不变，却少了一套需要同步维护的第二实现。
 
@@ -865,7 +888,23 @@ pub enum Chunk {
 }
 ```
 
+`params` 全缺省（`ModelParams::default()`）时，请求体与 0.2.0 完全一致：下面七个键一个都不出现。显式设置时按字段追加（`stop` 为数组；未设置的键仍省略）：
+
+```json
+{
+  "max_tokens": 32,
+  "top_p": 0.9,
+  "top_k": 20,
+  "seed": 42,
+  "stop": ["\n"],
+  "presence_penalty": 0.0,
+  "frequency_penalty": 0.0
+}
+```
+
 - `tools` 为空时不发该字段；`thinking=false` 时不发 `enable_thinking`。
+- `max_tokens` / `top_p` / `top_k` / `seed` / `presence_penalty` / `frequency_penalty` 为 `None` 时不发对应键；`stop` 为空向量时不发 `stop`（`stop` 只发数组形式，不发裸字符串）。
+- `top_k` 是厂商扩展字段，默认省略；目标端点不接受时会返回 400，此时不要设置它（安全默认即 `None`）。各字段在本机 Ollama 的实测接受情况以 `CLI.md`「字段实测」表为准；未实测的端点/字段标「未验」。
 - `messages` 的线格式映射：
   - `content` 仅一个 `Part::Text` → 发字符串；含图片 → 发数组 `[{"type":"text","text":...}, {"type":"image_url","image_url":{"url":"data:{mime};base64,{data}"}}]`；空 → 省略。
   - `tool_calls` → `[{"id":..., "type":"function", "function":{"name":..., "arguments":...}}]`（`arguments` 原样字符串）。
@@ -910,7 +949,7 @@ impl OpenAi {
 impl Llm for OpenAi { /* ... */ }
 ```
 
-`Agent` 的 `.model/.base_url/.api_key/.timeout/.thinking/.echo_reasoning` 与内置客户端共用同一份配置；显式 `.llm(...)` 时这些字段只用于 `ChatRequest` 的 `model`/`temperature`/`thinking`。
+`Agent` 的 `.model/.base_url/.api_key/.timeout/.thinking/.echo_reasoning` 与内置客户端共用同一份配置；显式 `.llm(...)` 时这些字段只用于 `ChatRequest` 的 `model`/`temperature`/`thinking`（`params` 不受影响，仍随 `ChatRequest` 传给自定义 `Llm`）。
 
 ### 4.6 传输层与 WASM
 
@@ -1412,7 +1451,7 @@ impl RunCx {
 | `Outcome` | `agent.rs` | 终局两态 | §2.2 |
 | `Error` / `LlmError` / `BoxError` | `error.rs` | 错误分类 | §2.2 |
 | `Failure` | `error.rs` | 错误 + 上下文快照 | §2.2 |
-| `Llm` / `ChatRequest` / `Chunk` / `LlmStream` | `llm/mod.rs` | 模型接口 | §4.1 |
+| `Llm` / `ChatRequest` / `ModelParams` / `Chunk` / `LlmStream` | `llm/mod.rs` | 模型接口与采样参数聚合 | §4.1 |
 | `OpenAi` | `llm/openai.rs` | 内置 OpenAI 兼容客户端 | §4.5 |
 | `Tool` / `ToolResult` / `ImageData` | `tool.rs` | 单个工具契约 | §5.1 |
 | `ToolExecutor` / `Toolbox` | `tool.rs` | 工具分发 | §5.1 |
@@ -1579,6 +1618,7 @@ tool / hook / input / context
 13. **事件只做事务内的动态流**（§3.3、§3.6）：起始历史不广播、不设全量快照事件；事件共 13 种。
 14. **「问人」不是一个状态，是运行结束的一个原因**（§3.2、§5.3）：工具把 `ExternalInputRequest` 放进 `ToolResult.request` 返回，内核就收尾；`Outcome::Stopped { reason: NeedsInput, request }` 把"要问什么"带走，宿主补答复再起一次运行。内核里没有挂起队列、没有恢复游标、没有 pending 状态机。
 15. **社区约定只进「发现」，不进「执行」**（§5.6）：技能按 `.agents/skills` → `~/.agents/skills` 动态发现，MCP 按 `.agents/mcp.json` → `~/.agents/mcp.json` 读清单，同名项目覆盖用户并可扩展目录；技能资源基准路径给在回执里，读取权限仍由宿主 `FileState` 决定，MCP 客户端运行时留给生态包。
+16. **采样参数走一个聚合结构 `ModelParams`**（§4.1、§4.2）：七个生成参数类型化挂在 `ChatRequest.params`，`Agent::params(ModelParams)` 是唯一聚合 builder，不堆七个散方法、不用 `serde_json::Value` 当万能载荷；`None`/空集合即省略 wire 键，默认请求体与旧版逐键等价。CLI 的 `RATOM_THINKING` / `RATOM_MAX_TOKENS` 只是命令行进程的环境变量入口，不进入库的配置优先级契约。
 
 ## 十二、怎么验证
 
@@ -1586,7 +1626,7 @@ tool / hook / input / context
 
 1. **协议层单元测试**（`llm/sse.rs`、`llm/openai.rs`）
    - `sse` 解码器：分片边界（跨 chunk 行、CRLF、多字节字符切断、注释行、`[DONE]`）、单行超 1 MiB 被拒、上限内的长行仍可解码。
-   - `openai` 累积器与请求构建：工具调用增量按 index 合并、`id/name` 覆盖、`arguments` 追加、`finish_reason` 不被尾帧清空、usage 尾帧、refusal、`reasoning_content` / `reasoning` 双字段、`enable_thinking` 开关、`echo_reasoning` 开关、消息线格式映射。
+   - `openai` 累积器与请求构建：工具调用增量按 index 合并、`id/name` 覆盖、`arguments` 追加、`finish_reason` 不被尾帧清空、usage 尾帧、refusal、`reasoning_content` / `reasoning` 双字段、`enable_thinking` 开关、`echo_reasoning` 开关、消息线格式映射；`ModelParams` 全缺省时七个新键全部省略、显式设置时按名序列化（`stop` 为空省略）、非有限浮点参数在发送前报 `LlmError::Protocol`。
 
 2. **内核 golden 测试**（`agent.rs`）：mock `Llm` 返回脚本化 `Chunk` 序列（`futures::stream::iter`），断言：
    - 事件序列与 §3.6 基线逐项一致；

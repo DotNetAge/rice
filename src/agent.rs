@@ -22,7 +22,7 @@ use crate::input::ExternalInputRequest;
 use crate::lang::{Lang, pick};
 #[cfg(feature = "openai")]
 use crate::llm::OpenAi;
-use crate::llm::{ChatRequest, Chunk, Llm};
+use crate::llm::{ChatRequest, Chunk, Llm, ModelParams};
 use crate::message::{Message, Part, Role, ToolCall, ToolCallDelta, ToolSpec, Usage};
 #[cfg(feature = "control")]
 use crate::runtime::Registry;
@@ -164,6 +164,7 @@ pub struct Agent {
     base_url: Option<String>,
     api_key: Option<String>,
     temperature: f32,
+    params: ModelParams,
     timeout: Duration,
     max_iterations: usize,
     thinking: bool,
@@ -209,6 +210,7 @@ impl Agent {
             base_url: None,
             api_key: None,
             temperature: DEFAULT_TEMPERATURE,
+            params: ModelParams::default(),
             timeout: DEFAULT_TIMEOUT,
             max_iterations: DEFAULT_MAX_ITERATIONS,
             thinking: DEFAULT_THINKING,
@@ -290,6 +292,18 @@ impl Agent {
     #[must_use]
     pub fn temperature(mut self, temperature: f32) -> Self {
         self.temperature = temperature;
+        self
+    }
+
+    /// 聚合设置采样/生成参数（`max_tokens` / `top_p` / `top_k` / `seed` / `stop` /
+    /// `presence_penalty` / `frequency_penalty`）。
+    ///
+    /// 整体替换本次运行的参数集；未设置的字段为 `None`（`stop` 为空），线格式中省略。
+    /// 默认 [`ModelParams::default`] 表示一个参数都不发送。参数随每个 `ChatRequest`
+    /// 传给内置 `OpenAi` 或自定义 `Llm`。
+    #[must_use]
+    pub fn params(mut self, params: ModelParams) -> Self {
+        self.params = params;
         self
     }
 
@@ -404,6 +418,7 @@ impl Agent {
             base_url,
             api_key,
             temperature,
+            params,
             timeout,
             max_iterations,
             thinking,
@@ -465,6 +480,7 @@ impl Agent {
             images,
             model,
             temperature,
+            params,
             max_iterations,
             thinking,
             hooks: sort_hooks(hooks),
@@ -487,6 +503,7 @@ struct RunCfg {
     images: Vec<PathBuf>,
     model: String,
     temperature: f32,
+    params: ModelParams,
     max_iterations: usize,
     thinking: bool,
     hooks: Vec<Box<dyn LoopHook>>,
@@ -1133,6 +1150,7 @@ async fn round_once(
         tools: tools.to_vec(),
         temperature: cfg.temperature,
         thinking: cfg.thinking,
+        params: cfg.params.clone(),
     };
     let stream_fut = llm.stream(cx, req);
     let mut stream = match select(stream_fut, Box::pin(cx.cancelled())).await {
@@ -2187,6 +2205,39 @@ mod tests {
             "bash 描述首行应说明这是什么: {}",
             tools[0].description
         );
+    }
+
+    #[tokio::test]
+    async fn model_params_reach_each_chat_request() {
+        let mock = MockLlm::new(vec![content_chunks("ok")]);
+        let params = ModelParams {
+            max_tokens: Some(32),
+            top_p: Some(0.9),
+            top_k: Some(20),
+            seed: Some(7),
+            stop: vec!["\n".to_string()],
+            presence_penalty: Some(0.1),
+            frequency_penalty: Some(-0.2),
+        };
+        Agent::ask("hi")
+            .params(params.clone())
+            .llm(mock.clone())
+            .run()
+            .await
+            .unwrap();
+
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].params, params);
+
+        // 未调用 `.params(..)` 时是全缺省，不影响既有请求构造。
+        let mock2 = MockLlm::new(vec![content_chunks("ok")]);
+        Agent::ask("hi")
+            .llm(mock2.clone())
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(mock2.requests()[0].params, ModelParams::default());
     }
 
     #[tokio::test]

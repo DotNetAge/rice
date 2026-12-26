@@ -55,23 +55,49 @@ def control_file(pkg: dict, arch: str) -> str:
     )
 
 
-def add_bytes(tar: tarfile.TarFile, name: str, data: bytes, mode: int) -> None:
+def add_entry(tar: tarfile.TarFile, name: str, data: bytes | None, mode: int) -> None:
     info = tarfile.TarInfo(name)
-    info.size = len(data)
     info.mode = mode
     info.mtime = 0
     info.uid = info.gid = 0
     info.uname = info.gname = "root"
+    if data is None:  # 目录条目
+        info.type = tarfile.DIRTYPE
+        info.size = 0
+        tar.addfile(info)
+        return
+    info.size = len(data)
     tar.addfile(info, io.BytesIO(data))
 
 
+def with_parent_dirs(names: list[str]) -> list[str]:
+    """补齐所有上级目录，按深度升序排在文件之前。
+
+    dpkg 解包时不会为文件自动补建中间目录：缺 ./usr/share/doc/ratom/ 会导致
+    "unable to create '.../copyright.dpkg-new': No such file or directory"。
+    """
+    dirs: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        parts = pathlib.PurePosixPath(name).parts
+        for depth in range(1, len(parts)):
+            d = "./" + "/".join(parts[:depth]) + "/"
+            if d not in seen:
+                seen.add(d)
+                dirs.append(d)
+    return sorted(dirs, key=lambda p: p.count("/"))
+
+
 def tar_xz(entries: list[tuple[str, object, int]]) -> bytes:
-    """entries: (归档内路径, bytes 或本地文件路径, 权限位)"""
+    """entries: (归档内路径, bytes 或本地文件路径, 权限位)；自动补上级目录条目。"""
+    ordered = with_parent_dirs([name for name, _, _ in entries])
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:xz", format=tarfile.GNU_FORMAT) as tar:
+        for d in ordered:
+            add_entry(tar, d, None, 0o755)
         for name, source, mode in entries:
             data = source if isinstance(source, bytes) else pathlib.Path(source).read_bytes()
-            add_bytes(tar, name, data, mode)
+            add_entry(tar, name, data, mode)
     return buf.getvalue()
 
 
