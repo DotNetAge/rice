@@ -49,6 +49,7 @@ ratom = { version = "0.1.0", default-features = false }
 | `.on_event(fn(Event))` | 订阅事件；重复调用只保留最后一个闭包 |
 | `.value(T)` | 注入任意 `Send + Sync` 值，以类型为键，工具/钩子内 `cx.get::<T>()` 取 |
 | `.model/.base_url/.api_key/.temperature/.timeout/.max_iterations/.thinking/.echo_reasoning` | 模型与循环参数 |
+| `.params(ModelParams)` | 聚合设置采样/生成参数：`max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`；整体替换，缺省字段在线格式中省略，见[第七节](#七模型配置) |
 | `.llm(impl Llm)` | 自定义模型客户端 |
 | `.registry(Registry)` | 注入控制平面（`control`），运行即登记 |
 | `.run_id(id)` | 指定本次运行 ID，默认自动生成 `rt-<16 hex>` |
@@ -129,8 +130,37 @@ Message::images(vec![/* Part::Image */]); // 图片通道：本轮工具产出�
 | 最大思考轮数 | `30` | `.max_iterations(...)` |
 | 思考模式 | 开启 | `.thinking(...)` |
 | 回传推理内容 | 开启 | `.echo_reasoning(...)` |
+| 生成上限 / 采样 / 停止序列 | 全部不发送（`ModelParams::default()`） | `.params(...)`，见下 |
 
 `timeout` 是单次模型请求的上限，不是整次运行的墙钟上限；工具超时由工具自己管（`Bash` 默认 120s）。严格端点（DeepSeek 一类）用 `.echo_reasoning(false)` 关闭推理内容回传。
+
+### 采样与生成参数（`ModelParams`）
+
+七个参数类型化聚合在 `ChatRequest.params`，只有一个 builder 入口 `.params(ModelParams)`；不提供七个散方法，也不用 `serde_json::Value` 当万能载荷。`None`（`stop` 为空向量）表示不设置，线格式里对应键整个省略，因此默认参数下请求体与旧版逐键等价，严格 OpenAI 端点不会收到未知字段：
+
+```rust
+use ratom::{Agent, ModelParams};
+
+let params = ModelParams {
+    max_tokens: Some(32),          // 生成 token 上限；None 不发 max_tokens
+    top_p: Some(0.9),              // nucleus sampling
+    top_k: Some(20),               // 厂商扩展（Ollama/vLLM）；官方 OpenAI 协议无此字段
+    seed: Some(42),                // 有符号整数种子
+    stop: vec!["\n".to_string()],   // 停止序列；空 Vec 不发 stop（线格式为数组）
+    presence_penalty: Some(0.0),
+    frequency_penalty: Some(0.0),
+};
+
+let out = Agent::ask("用一句话介绍 Rust")
+    .params(params)
+    .run()
+    .await?;
+```
+
+- 参数随每个 `ChatRequest` 发给内置 `OpenAi`；注入自定义 `Llm` 时也能从 `req.params` 读到。
+- `top_k` 不是 OpenAI 官方 `/chat/completions` 字段，严格官方端点可能以未知字段返回 400；默认 `None` 不发送，只有目标端点确认支持时再设置。
+- `top_p` / 惩罚项的取值范围以目标端点校验为准；内核只在发送前拒绝无法编码为 JSON 数字的非有限浮点（`NaN` / 无穷大）。
+- 库本身不读取 `RATOM_THINKING` / `RATOM_MAX_TOKENS` 环境变量；这两个变量是自带 CLI 的进程级开关，见 [../CLI.md](../CLI.md)。
 
 内置 OpenAI 兼容客户端：
 
@@ -416,6 +446,7 @@ let out = Agent::ask("…").tool(Bash::new()).use_zh().run().await?;
 | 示例 | 内容 | 运行 |
 |---|---|---|
 | `examples/usage_guide.rs` | 最小循环、事件订阅、工具与终局处理 | `cargo run --example usage_guide` |
+| `examples/model_params.rs` | `ModelParams` 限长、采样参数与 `usage` 打印 | `cargo run --example model_params` |
 | `examples/stream.rs` | 流式打印思考与回答增量 | `cargo run --example stream -- "你好"` |
 | `examples/custom_tool.rs` | 自定义工具与 `cx.get` 取值 | `cargo run --example custom_tool` |
 | `examples/tool_guide.rs` | 参考工具集装配（`Toolkit` / `Preset`） | `cargo run --example tool_guide -- --check` |

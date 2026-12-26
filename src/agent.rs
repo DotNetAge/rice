@@ -2232,11 +2232,7 @@ mod tests {
 
         // 未调用 `.params(..)` 时是全缺省，不影响既有请求构造。
         let mock2 = MockLlm::new(vec![content_chunks("ok")]);
-        Agent::ask("hi")
-            .llm(mock2.clone())
-            .run()
-            .await
-            .unwrap();
+        Agent::ask("hi").llm(mock2.clone()).run().await.unwrap();
         assert_eq!(mock2.requests()[0].params, ModelParams::default());
     }
 

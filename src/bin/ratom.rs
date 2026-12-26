@@ -211,8 +211,14 @@ fn render_question(pieces: &[InputPiece], zh: bool) -> Result<String, FileInputE
 /// 文件内联失败：读取 IO 错误或非 UTF-8 文本。
 #[derive(Debug)]
 enum FileInputError {
-    Read { path: PathBuf, source: std::io::Error },
-    NotUtf8 { path: PathBuf, source: std::string::FromUtf8Error },
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    NotUtf8 {
+        path: PathBuf,
+        source: std::string::FromUtf8Error,
+    },
 }
 
 /// 读取 UTF-8 文本文件并包上清晰的文件边界标记；超长内容头尾保留截断。
@@ -226,10 +232,7 @@ fn inline_file(path: &Path, zh: bool) -> Result<String, FileInputError> {
         source,
     })?;
     let content = cap_file_content(&text, zh);
-    Ok(format!(
-        "[file: {}]\n{content}\n[/file]",
-        path.display()
-    ))
+    Ok(format!("[file: {}]\n{content}\n[/file]", path.display()))
 }
 
 /// 把文件正文限制在 [`TOOL_RESULT_MAX_CHARS`]（25000 字符）以内，超出走内核统一的头尾截断标记。
@@ -275,7 +278,9 @@ fn parse_error_text(zh: bool, message: &str) -> String {
     if zh {
         format!("错误: {message}\n用法: ratom [-i <图片路径>]... [-f <文本文件路径>]... [问题...]")
     } else {
-        format!("Error: {message}\nUsage: ratom [-i <image path>]... [-f <text file path>]... [question...]")
+        format!(
+            "Error: {message}\nUsage: ratom [-i <image path>]... [-f <text file path>]... [question...]"
+        )
     }
 }
 
@@ -419,10 +424,7 @@ mod tests {
 
     #[test]
     fn parse_image_and_file_options_are_repeatable_and_ordered() {
-        let args = [
-            "-i", "a.png", "-f", "b.md", "问一句", "--image", "c.jpg",
-        ]
-        .map(String::from);
+        let args = ["-i", "a.png", "-f", "b.md", "问一句", "--image", "c.jpg"].map(String::from);
         let cli = parse_args(&args).unwrap();
         assert_eq!(
             cli.images,
@@ -515,10 +517,7 @@ mod tests {
         assert_eq!(max_tokens_from_env(Some("-1")), None);
         assert_eq!(max_tokens_from_env(Some("3.0")), None);
         assert_eq!(max_tokens_from_env(Some("abc")), None);
-        assert_eq!(
-            max_tokens_from_env(Some("99999999999999999999999")),
-            None
-        );
+        assert_eq!(max_tokens_from_env(Some("99999999999999999999999")), None);
     }
 
     #[test]

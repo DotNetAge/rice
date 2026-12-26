@@ -1,28 +1,30 @@
 ---
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## 目录
-- 一、引入与 Feature 开关 [L7-L26]
-- 二、入口 [L28-L37]
-- 三、Builder 方法 [L39-L55]
-- 四、Outcome 两态 [L57-L76]
-- 五、失败与错误 [L78-L99]
-- 六、消息与上下文构造 [L101-L115]
-- 七、模型配置 [L117-L165]
-- 八、工具接入 [L167-L208]
-- 九、事件 [L210-L239]
-- 十、会话 [L241-L259]
-- 十一、停下来问人 [L261-L282]
-- 十二、取消 [L284-L298]
-- 十三、控制平面 Registry [L300-L317]
-- 十四、技能与 MCP 清单 [L319-L319]
-  - 默认发现（native） [L321-L334]
-  - 自定义来源 [L336-L367]
-  - MCP 清单 [L369-L371]
-- 十五、常见坑 [L373-L381]
-- 十六、WASM [L383-L389]
-- 十七、范围边界 [L391-L396]
-- 十八、配套示例 [L398-L423]
+- 一、引入与 Feature 开关 [L34-L53]
+- 二、入口 [L55-L64]
+- 三、Builder 方法 [L66-L84]
+- 四、Outcome 两态 [L86-L105]
+- 五、失败与错误 [L107-L128]
+- 六、消息与上下文构造 [L130-L144]
+- 七、模型配置 [L146-L223]
+  - 采样与生成参数（`ModelParams`） [L164-L223]
+- 八、工具接入 [L225-L266]
+- 九、事件 [L268-L297]
+- 十、会话 [L299-L317]
+- 十一、停下来问人 [L319-L340]
+- 十二、取消 [L342-L356]
+- 十三、控制平面 Registry [L358-L375]
+- 十四、技能与 MCP 清单 [L377-L429]
+  - 默认发现（native） [L379-L392]
+  - 自定义来源 [L394-L425]
+  - MCP 清单 [L427-L429]
+- 十五、常见坑 [L431-L439]
+- 十六、WASM [L441-L447]
+- 十七、范围边界 [L449-L454]
+- 十八、模型面文案 [L456-L469]
+- 十九、配套示例 [L471-L497]
 
 # Ratom 使用指南
 
@@ -75,10 +77,12 @@ ratom = { version = "0.1.0", default-features = false }
 | `.on_event(fn(Event))` | 订阅事件；重复调用只保留最后一个闭包 |
 | `.value(T)` | 注入任意 `Send + Sync` 值，以类型为键，工具/钩子内 `cx.get::<T>()` 取 |
 | `.model/.base_url/.api_key/.temperature/.timeout/.max_iterations/.thinking/.echo_reasoning` | 模型与循环参数 |
+| `.params(ModelParams)` | 聚合设置采样/生成参数：`max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`；整体替换，缺省字段在线格式中省略，见[第七节](#七模型配置) |
 | `.llm(impl Llm)` | 自定义模型客户端 |
 | `.registry(Registry)` | 注入控制平面（`control`），运行即登记 |
 | `.run_id(id)` | 指定本次运行 ID，默认自动生成 `rt-<16 hex>` |
 | `.cancel(Cancel)` | 外部取消令牌 |
+| `.use_zh()` | 模型面文案改用中文（不调用即英文，见[模型面文案](#十八模型面文案)） |
 
 ## 四、Outcome 两态
 
@@ -154,8 +158,37 @@ Message::images(vec![/* Part::Image */]); // 图片通道：本轮工具产出�
 | 最大思考轮数 | `30` | `.max_iterations(...)` |
 | 思考模式 | 开启 | `.thinking(...)` |
 | 回传推理内容 | 开启 | `.echo_reasoning(...)` |
+| 生成上限 / 采样 / 停止序列 | 全部不发送（`ModelParams::default()`） | `.params(...)`，见下 |
 
 `timeout` 是单次模型请求的上限，不是整次运行的墙钟上限；工具超时由工具自己管（`Bash` 默认 120s）。严格端点（DeepSeek 一类）用 `.echo_reasoning(false)` 关闭推理内容回传。
+
+### 采样与生成参数（`ModelParams`）
+
+七个参数类型化聚合在 `ChatRequest.params`，只有一个 builder 入口 `.params(ModelParams)`；不提供七个散方法，也不用 `serde_json::Value` 当万能载荷。`None`（`stop` 为空向量）表示不设置，线格式里对应键整个省略，因此默认参数下请求体与旧版逐键等价，严格 OpenAI 端点不会收到未知字段：
+
+```rust
+use ratom::{Agent, ModelParams};
+
+let params = ModelParams {
+    max_tokens: Some(32),          // 生成 token 上限；None 不发 max_tokens
+    top_p: Some(0.9),              // nucleus sampling
+    top_k: Some(20),               // 厂商扩展（Ollama/vLLM）；官方 OpenAI 协议无此字段
+    seed: Some(42),                // 有符号整数种子
+    stop: vec!["\n".to_string()],   // 停止序列；空 Vec 不发 stop（线格式为数组）
+    presence_penalty: Some(0.0),
+    frequency_penalty: Some(0.0),
+};
+
+let out = Agent::ask("用一句话介绍 Rust")
+    .params(params)
+    .run()
+    .await?;
+```
+
+- 参数随每个 `ChatRequest` 发给内置 `OpenAi`；注入自定义 `Llm` 时也能从 `req.params` 读到。
+- `top_k` 不是 OpenAI 官方 `/chat/completions` 字段，严格官方端点可能以未知字段返回 400；默认 `None` 不发送，只有目标端点确认支持时再设置。
+- `top_p` / 惩罚项的取值范围以目标端点校验为准；内核只在发送前拒绝无法编码为 JSON 数字的非有限浮点（`NaN` / 无穷大）。
+- 库本身不读取 `RATOM_THINKING` / `RATOM_MAX_TOKENS` 环境变量；这两个变量是自带 CLI 的进程级开关，见 [../CLI.md](../CLI.md)。
 
 内置 OpenAI 兼容客户端：
 
@@ -421,11 +454,27 @@ let out = Agent::ask("按技能给出的步骤做事")
 - 上下文压缩：会话历史只追加，不截断、不淘汰、不改写。供应商 KV/前缀缓存以历史不可变为前提；token 控制只发生在进历史之前（预算、上限、重复调用闸门）
 - 多供应商 SDK：内置一种协议（OpenAI 兼容 SSE），其余后端实现 `Llm` trait
 
-## 十八、配套示例
+## 十八、模型面文案
+
+发给模型的文本有英文（`Lang::En`）与中文（`Lang::Zh`）两套：工具描述、参数 schema 的 `description`、错误回执、结果标记（`[共 N 项]`、`[已截断 …]` 一类）。默认英文，一次链式调用切中文：
+
+```rust
+let out = Agent::ask("…").tool(Bash::new()).use_zh().run().await?;
+```
+
+- 语言在构造期决定，之后的每次 `run()` 都用它；不做运行期热切换。
+- 库不推断「哪种模型配哪种语言」：模型命名、网关改写、新模型出现都是应用端知识，库只提供两套文字和一个开关。中文模型调 `use_zh()`，英文模型不调。
+- 自定义 `Tool` 的 `description(&self, lang)` / `parameters(&self, lang)` 收 `Lang`，由实现自己决定是否两套。
+- CLI 输出、`Error` 的 `Display`、日志属宿主可见面，不进模型上下文，不做双语。
+
+设计口径见 [DESIGN-LANG.md](DESIGN-LANG.md)。
+
+## 十九、配套示例
 
 | 示例 | 内容 | 运行 |
 |---|---|---|
 | `examples/usage_guide.rs` | 最小循环、事件订阅、工具与终局处理 | `cargo run --example usage_guide` |
+| `examples/model_params.rs` | `ModelParams` 限长、采样参数与 `usage` 打印 | `cargo run --example model_params` |
 | `examples/stream.rs` | 流式打印思考与回答增量 | `cargo run --example stream -- "你好"` |
 | `examples/custom_tool.rs` | 自定义工具与 `cx.get` 取值 | `cargo run --example custom_tool` |
 | `examples/tool_guide.rs` | 参考工具集装配（`Toolkit` / `Preset`） | `cargo run --example tool_guide -- --check` |

@@ -8,9 +8,8 @@
 
 ```bash
 # 方式零：Homebrew（macOS / Linuxbrew）或 APT（Debian / Ubuntu），装的是预编译二进制
+# APT 是 GPG 签名源，需先导入公钥并用 signed-by 绑定，命令见 README 的「安装」段
 brew install DotNetAge/ratom/ratom
-echo "deb [trusted=yes] https://dotnetage.github.io/ratom ./" | sudo tee /etc/apt/sources.list.d/ratom.list
-sudo apt-get update && sudo apt-get install ratom
 
 # 方式一：安装为全局命令（安装到 ~/.cargo/bin/ratom）
 cargo install --path .
@@ -28,16 +27,40 @@ cargo build --bin ratom
 ## 用法
 
 ```
-ratom <问题>
+ratom [-i <图片路径>]... [-f <文本文件路径>]... [问题...]
 echo "<问题>" | ratom
 ```
 
-- **参数传入**：第一个参数之后的所有参数按单个空格拼接成问题。例如 `ratom 列出 当前 目录` 的问题文本是 `列出 当前 目录`。
-- **标准输入传入**：没有传参数（或参数全是空白）时，从标准输入读到 EOF，去掉首尾空白后作为问题。
+- **参数传入**：除下面两个选项外，其余参数按单个空格拼接成问题。例如 `ratom 列出 当前 目录` 的问题文本是 `列出 当前 目录`。
+- **标准输入传入**：没有传问题参数（或参数全是空白）时，从标准输入读到 EOF，去掉首尾空白后作为问题。
 - **参数与标准输入同时存在**：只要参数拼出的文本非空白，就只使用参数，不再读取标准输入。
-- **空问题**：两者都为空时向标准错误打印 `用法: ratom <问题>，或通过标准输入传入问题`，退出码为 `1`，不发起任何网络请求。
+- **空问题**：两者都为空时向标准错误打印 `用法: ratom [-i <图片路径>]... [-f <文本文件路径>]... [问题...]，或通过标准输入传入问题`，退出码为 `1`，不发起任何网络请求。
 
-注意：CLI 不解析任何选项。`--help`、`-h`、`--version` 都会像普通问题一样被拼成问题文本发给模型，不会被当作帮助或版本请求。目前也没有 `--model`、`--base-url`、`--zh` 之类的命令行开关，模型配置与模型面文案语言只能通过环境变量或修改源码调整。
+### 选项（只有两个，均可重复）
+
+| 选项 | 含义 |
+|---|---|
+| `-i <path>` / `--image <path>` | 把图片文件作为图片输入附加到本轮问题，可重复；运行时由 `Agent::image(...)` 读取并按扩展名推断 MIME（png/jpg/jpeg/gif/bmp/webp） |
+| `-f <path>` / `--file <path>` | 读取一个 **UTF-8 文本文件**，把正文内联进问题文本，可重复；与位置参数按命令行出现顺序拼接 |
+
+- 选项与位置参数可以混排，例如 `ratom -f notes.md 总结一下 -i shot.png 这张图`：文件片段、普通文本、图片按 argv 顺序进入本轮请求（图片作为独立的多模态片段，不参与文本拼接顺序）。
+- `--` 之后的所有 token 一律按问题文本处理，包括形似选项的 `-i`、`-f`、`--help`；例如 `ratom -- -i not-an-option` 会把 `-i not-an-option` 整段当成问题。
+- 选项只支持空格分隔的 `-i <path>` 形式；`-i=path`、`-ipath` 这类连写**不识别**，会按普通问题文本处理。
+- 缺少选项值（如 `ratom -i` 后没有路径）时向标准错误打印双语错误与用法，退出码为 `1`，不发起网络请求。
+- **向后兼容：无法识别的参数仍按旧规则拼成问题文本，不报错。** 因此 `--help`、`-h`、`--version`、`--model`、`--base-url`、`--zh` 等目前都不会被当作选项，而是原样进入问题发给模型；CLI 没有帮助/版本子命令，也没有 `--model` 之类的命令行配置开关，模型配置与语言只能通过环境变量调整。
+
+### `-f/--file` 的边界（务必先读）
+
+1. **只接受 UTF-8 文本**。文件不是合法 UTF-8（例如二进制、GBK 编码的文本）时，CLI 直接报错并以退出码 `1` 结束，**不会**把乱码或字节流发给模型；错误提示会指引：图片改用 `-i/--image`，其它二进制内容可用 `bash cat` 查看后把文本粘贴进问题。
+2. **正文有字符上限**：单个文件正文最多 `25000` 个字符（与内核单条工具结果上限 `TOOL_RESULT_MAX_CHARS` 一致，按 `char` 计数而非字节）。超出时保留头尾、中间插入截断标记（中文环境为中文标记，否则英文标记），**不会整段无界塞进上下文**。文件外层的 `[file: <路径>]` / `[/file]` 边界标记不计入这 25000 字符正文上限。
+3. 文件按 `[file: <路径>]\n<正文>\n[/file]` 包进问题，路径用于让模型识别来源；多个 `-f` 与位置参数之间用单个空格连接。
+4. 文件读取失败（不存在、无权限、是目录等 IO 错误）同样报错退出，退出码 `1`。
+
+### `-i/--image` 的边界
+
+- 图片在运行时读取并编码为 data URL 随多模态消息发送；文件不存在或无法读取时由库返回错误，CLI 打印 `Error: ...` 并以退出码 `1` 结束。
+- 图片能否被理解取决于当前模型是否具备视觉能力；纯文本模型可能返回协议错误或忽略图片，这属于端点/模型能力，CLI 不做能力探测。
+- CLI 不做图片压缩或格式转换，直接发送原文件字节。
 
 ## 环境变量
 
@@ -47,18 +70,30 @@ echo "<问题>" | ratom
 | `RATOM_API_KEY` | 请求头 `Authorization: Bearer <key>` 使用的密钥 | `ollama` |
 | `RATOM_MODEL` | 模型名 | `minicpm-v4.6:latest` |
 | `RATOM_LANG` | 模型面与终端文案语言：`zh` / `zh-cn` / `cn` / `chinese` 为中文，其余或未设置为英文 | 未设置（英文） |
+| `RATOM_THINKING` | CLI 思考开关：仅 `0` / `false` / `off`（忽略首尾空白与大小写）关闭思考；未设置、空串或其它任何取值（含 `1`/`true`/`on`）都保持默认开启 | 开启 |
+| `RATOM_MAX_TOKENS` | 单次请求的生成 token 上限，正整数（`u32`）；空串、`0`、负数、小数、非数字或溢出值一律视为未设置，不发送 `max_tokens` | 未设置（不发该键，由端点默认值决定） |
 
+- 前四个变量（`RATOM_BASE_URL` / `RATOM_API_KEY` / `RATOM_MODEL` / `RATOM_LANG`）是库层与 CLI 共用的配置；后两个（`RATOM_THINKING` / `RATOM_MAX_TOKENS`）**只由 CLI 解析**，库本身不读取它们——宿主程序请用 `Agent::thinking(...)` 与 `Agent::params(ModelParams { max_tokens: .., .. })` 显式设置。
 - 变量为空字符串时等同于未设置，回退到默认值。
-- 三个变量都在每次运行时读取，修改后无需重新安装。
+- 所有变量都在每次运行时读取，修改后无需重新安装。
 - `RATOM_LANG` 同时改变发给**模型**的文案（工具描述、参数说明、错误回执、结果标记）与屏幕上的 CLI 输出标签。默认英文；跑中文模型时设 `RATOM_LANG=zh`。
 - 默认端点面向本机 Ollama；接入其他服务时同时设置 `RATOM_BASE_URL` 与 `RATOM_API_KEY`，并确认模型名存在。
 - 端点的请求路径固定为 `<base_url>/chat/completions`，`base_url` 末尾多余的 `/` 会被去掉。
+- `RATOM_THINKING=0` 在请求体中的实际线格式是**省略** `enable_thinking` 键（库的既有约定：开启时发 `"enable_thinking":true`，关闭时不发该键），而不是发 `"enable_thinking":false`。不同端点对「省略」与显式 `false` 的处理可能不同，见下文「端点兼容性实测」。
+- `RATOM_MAX_TOKENS` 只设置 `max_tokens` 一个字段；`top_p` / `top_k` / `seed` / `stop` / 惩罚项等其它 `ModelParams` 字段 CLI 没有环境变量入口，需要在宿主代码中通过 `Agent::params(...)` 设置。
 
 示例：
 
 ```bash
 # 切换本机 Ollama 的模型
 RATOM_MODEL=qwen3.5:2b ratom "用一句话介绍 Rust"
+
+# 关闭思考并限制生成长度（纯 CPU 上避免思考模型无界跑几百秒）
+RATOM_MODEL=qwen3.5:2b RATOM_THINKING=0 RATOM_MAX_TOKENS=64 \
+  ratom "用一句话介绍 Rust"
+
+# 把仓库里的文本文件内联进问题，并附一张图片
+ratom -f docs/USAGE.md "总结这份文档的章节" -i shot.png "图里有什么？"
 
 # 接入其他 OpenAI 兼容服务
 RATOM_BASE_URL=https://api.example.com/v1 \
@@ -80,18 +115,20 @@ CLI 启动时读取**当前工作目录**下的 `AGENTS.md`：
 
 ## 固定行为
 
-CLI 直接使用库的默认配置，不暴露以下参数的开关：
+CLI 直接使用库的默认配置，除 `RATOM_THINKING` 与 `RATOM_MAX_TOKENS` 外不暴露其它参数开关：
 
-| 参数 | 取值 |
-|---|---|
-| 温度 | `0.7` |
-| 单次模型请求超时 | `600` 秒 |
-| 最大思考轮数 | `30` |
-| 思考模式（`enable_thinking`） | 开启 |
-| 流式输出 | 始终开启 |
-| 系统提示 | 自动加载当前工作目录的 `AGENTS.md`（存在且非空时） |
+| 参数 | 取值 | 是否可通过环境变量覆盖 |
+|---|---|---|
+| 温度 | `0.7` | 否（需改源码或用库 API） |
+| 单次模型请求超时 | `600` 秒 | 否 |
+| 最大思考轮数 | `30` | 否 |
+| 思考模式（`enable_thinking`） | 默认开启；`RATOM_THINKING=0/false/off` 时关闭（线格式为省略该键） | 是，仅上述三个关闭值 |
+| 生成 token 上限 `max_tokens` | 默认不发送（由端点决定）；`RATOM_MAX_TOKENS=<正整数>` 时发送 | 是，仅正整数 |
+| 其它采样参数（`top_p`/`top_k`/`seed`/`stop`/`presence_penalty`/`frequency_penalty`） | 全部缺省、线格式省略 | 否（需用库 `Agent::params(ModelParams { .. })`） |
+| 流式输出 | 始终开启 | 否 |
+| 系统提示 | 自动加载当前工作目录的 `AGENTS.md`（存在且非空时） | 否 |
 
-如果模型端点不接受 `enable_thinking` 字段或思考耗时过长，需要修改 `src/bin/ratom.rs` 中的 builder 调用（如 `.thinking(false)`、`.timeout(...)`、`.max_iterations(...)`），CLI 本身没有对应环境变量。
+如果模型端点不接受 `enable_thinking` 字段、思考耗时过长，或需要调整温度 / 超时 / 最大轮数 / 其它采样参数，需要修改 `src/bin/ratom.rs` 中的 builder 调用（如 `.thinking(false)`、`.params(..)`、`.timeout(...)`、`.max_iterations(...)`），或直接在宿主程序中使用库 API。
 
 ## 内置工具
 
@@ -180,13 +217,48 @@ ratom "当前目录下有几个 Cargo.toml？" > answer.txt 2> error.txt
 
 # 指定其他模型
 RATOM_MODEL=qwen3.5:2b ratom "用一句话介绍 Rust"
+
+# 关闭思考 + 限长，避免纯 CPU 上思考无界生成
+RATOM_THINKING=0 RATOM_MAX_TOKENS=64 RATOM_MODEL=qwen3.5:2b ratom "用一句话介绍 Rust"
+
+# 内联一个 UTF-8 文本文件并提问（文件超长会在 25000 字符处头尾截断）
+ratom -f README.md "用三句话概括这个项目"
+
+# 附一张本地图片（模型需具备视觉能力）
+ratom -i /tmp/shot.png "图里的主色是什么？用一个词回答"
+
+# 多个文件与图片、位置参数混排，顺序即拼接顺序
+ratom -f a.md "先读这个" -f b.md "再读这个" -i c.png "最后看图"
 ```
 
 ## 限制
 
 - 单轮问答：每次运行只提问一次，不支持交互式多轮对话。
 - 无自定义系统提示：系统提示只来自当前工作目录的 `AGENTS.md`，没有额外内置提示词。
-- 无自定义历史上下文、图片输入、自定义工具、循环钩子、运行控制平面等库能力；这些需要在宿主代码中使用库 API。
+- 图片输入仅支持 `-i/--image <path>` 附加本地图片，文本文件仅支持 `-f/--file <path>` 内联 UTF-8 文本；没有自定义历史上下文、自定义工具、循环钩子、运行控制平面等库能力，这些需要在宿主代码中使用库 API。
 - 不支持程序内取消：CLI 没有接入 `Cancel` 令牌，Ctrl-C 只会按系统默认行为直接终止整个进程，不会走库的取消路径。
 - 流式阶段思考与正文混在一起，且最终回答会重复打印一次，适合人工观察，不适合直接作为机器解析的最终答案；脚本里请从输出末尾的 `Answer: ` 行（中文 `回答: `）或直接使用库 API 获取 `Outcome::Answer`。
-- 没有 `--help` / `--version`，也没有命令行参数覆盖模型配置。
+- 仍然没有 `--help` / `--version`：这两个 token 以及任何未识别选项都会按旧规则拼成问题文本（`--` 之后尤其如此）；CLI 只解析 `-i/--image` 与 `-f/--file`，模型配置只能通过环境变量覆盖，没有 `--model` 一类命令行参数。
+
+## 端点兼容性实测（本机 Ollama）
+
+以下为 2026-12-26 在本机对 `http://localhost:11434/v1/chat/completions`（Ollama `0.40.25`，模型 `qwen3.5:0.8b`，纯 CPU）的**直接 HTTP 实测**，每个请求都带 `max_tokens=16` 与 `enable_thinking=false` 兜底以避免无界生成；结论只代表该端点与该模型版本。
+
+| 字段 | 实测 HTTP | 可观察到的效果 | 结论档位 |
+|---|---|---|---|
+| `max_tokens` | 200 | `usage.completion_tokens=16`、`finish_reason="length"`（达到上限截断） | 已验：端点接受且限长生效 |
+| `top_p` | 200 | 仅确认被接受；采样分布变化未做对照 | 已验接受；生成效果未验 |
+| `top_k` | 200 | 仅确认被接受（Ollama 支持该厂商扩展）；采样效果未验 | 已验接受；生成效果未验 |
+| `seed` | 200 | 仅确认被接受；同种子可复现性未做对照 | 已验接受；复现效果未验 |
+| `stop` | 200 | 传入 `["\n"]` 时 `finish_reason="stop"`、`completion_tokens=4`，在换行处提前结束 | 已验：停止序列生效（该次请求） |
+| `presence_penalty` | 200 | 仅确认被接受；惩罚效果未做对照 | 已验接受；生成效果未验 |
+| `frequency_penalty` | 200 | 仅确认被接受；惩罚效果未做对照 | 已验接受；生成效果未验 |
+| 七字段组合 | 200 | `stop` 仍提前结束（`finish_reason="stop"`） | 已验：组合请求被接受 |
+| 未知字段 `__not_a_real_field__`（对照） | 200 | Ollama 忽略未知字段，未返回 400 | 已验：本机 Ollama 不做严格字段校验 |
+
+补充与边界：
+
+- 以上「200」只证明**该 Ollama 版本不拒绝这些键**，不代表所有 OpenAI 兼容端点都接受。`top_k` 不是官方 OpenAI 线协议字段，严格端点可能返回 400；因此库的默认值是 `None`（线格式省略），只有确认端点支持时才通过 `ModelParams.top_k` 设置。
+- 库在发送前会拒绝 `top_p` / `presence_penalty` / `frequency_penalty` 的非有限浮点（`NaN` / 无穷大），因为 serde 会把它们序列化成 `null`，而端点通常要求数字；这是本地错误（`LlmError::Protocol`），不会发出请求。库**不**做端点取值范围裁剪（例如不强制 `top_p∈[0,1]`），范围合法性由端点判定。
+- **思考开关在本机的实际关闭效果未观察到（未验）**：在 `max_tokens=16/32` 的小预算请求中，即使请求体带 `enable_thinking:false`（或 Ollama 原生的 `think:false`、提示词 `/no_think`），返回的 `message.reasoning` 仍非空且 token 全部消耗在思考上，`content` 为空、`finish_reason="length"`。由于预算太小、模型未进入正文，无法据此判定思考是否真的被关闭；能确认的是这些字段均被端点接受（200）且 `max_tokens` 限长生效。Ollama 官方文档说明原生 `/api/chat` 用顶层 `think` 字段控制思考，OpenAI 兼容 `/v1` 端点与 `enable_thinking` 的映射随版本/模型而异（来源：<https://docs.ollama.com/capabilities/thinking.md>）。库当前只按既有约定发送 `enable_thinking`（开启为 `true`，关闭为省略），未改用 `think`；若要在特定端点验证有效开关，应在给足 token 预算（如 `max_tokens=256`）后对比 `reasoning` 是否为空，本仓库本次未完成该对照，标记为未验。
+- 表中没有覆盖 `response_format` 与 `reasoning_effort`：这两个字段不在本次 `ModelParams` 范围内，库不会发送。

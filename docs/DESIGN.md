@@ -904,7 +904,7 @@ pub enum Chunk {
 
 - `tools` 为空时不发该字段；`thinking=false` 时不发 `enable_thinking`。
 - `max_tokens` / `top_p` / `top_k` / `seed` / `presence_penalty` / `frequency_penalty` 为 `None` 时不发对应键；`stop` 为空向量时不发 `stop`（`stop` 只发数组形式，不发裸字符串）。
-- `top_k` 是厂商扩展字段，默认省略；目标端点不接受时会返回 400，此时不要设置它（安全默认即 `None`）。各字段在本机 Ollama 的实测接受情况以 `CLI.md`「字段实测」表为准；未实测的端点/字段标「未验」。
+- `top_k` 是厂商扩展字段，默认省略；目标端点不接受时会返回 400，此时不要设置它（安全默认即 `None`）。各字段在本机 Ollama 的实测接受情况以 `CLI.md`「端点兼容性实测（本机 Ollama）」一节的表格为准；未实测的端点/字段标「未验」。
 - `messages` 的线格式映射：
   - `content` 仅一个 `Part::Text` → 发字符串；含图片 → 发数组 `[{"type":"text","text":...}, {"type":"image_url","image_url":{"url":"data:{mime};base64,{data}"}}]`；空 → 省略。
   - `tool_calls` → `[{"id":..., "type":"function", "function":{"name":..., "arguments":...}}]`（`arguments` 原样字符串）。

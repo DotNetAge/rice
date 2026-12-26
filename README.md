@@ -91,8 +91,11 @@ cargo run --example session -- /tmp/chat.jsonl "hi"   # persist a conversation
 # macOS / Linux via Homebrew — prebuilt, no Rust toolchain needed
 brew install DotNetAge/ratom/ratom
 
-# Debian / Ubuntu via APT
-echo "deb [trusted=yes] https://dotnetage.github.io/ratom ./" | sudo tee /etc/apt/sources.list.d/ratom.list
+# Debian / Ubuntu via APT (GPG-signed repository)
+curl -fsSL https://dotnetage.github.io/ratom/ratom-archive-keyring.gpg \
+  | sudo gpg --dearmor -o /usr/share/keyrings/ratom-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/ratom-archive-keyring.gpg] https://dotnetage.github.io/ratom ./" \
+  | sudo tee /etc/apt/sources.list.d/ratom.list
 sudo apt-get update && sudo apt-get install ratom
 
 # Or from source / prebuilt binary into ~/.cargo/bin
@@ -101,6 +104,14 @@ cargo binstall ratom
 ```
 
 Every release ships `ratom-<version>-<target>.tar.gz` and `.deb` for `aarch64` and `x86_64` on macOS and Linux, with a `SHA256SUMS` beside them. The Homebrew tap lives at [DotNetAge/homebrew-ratom](https://github.com/DotNetAge/homebrew-ratom).
+
+The APT repository is signed with a dedicated key, published in this repo as [`apt-key.gpg`](apt-key.gpg) and served at `/ratom-archive-keyring.gpg`. Fingerprint:
+
+```
+1367 27E2 ADEE 3C02 BAC2  C312 69BE 6F82 E1C9 AE21
+```
+
+Check it with `gpg --show-keys apt-key.gpg` after cloning, and compare with the value printed by `apt-key fingerprint` inside the keyring you installed.
 
 ## Testing
 

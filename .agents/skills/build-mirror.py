@@ -6,7 +6,7 @@
 import re
 import sys
 
-UPDATED = "2026-12-24"
+UPDATED = "2026-12-26"
 
 HEADING = re.compile(r"^(#{1,3})\s+(.*)$")
 

@@ -44,6 +44,10 @@ required-features = ["openai"]
 name = "usage_guide"
 required-features = ["control"]
 
+[[example]]
+name = "model_params"
+required-features = ["openai"]
+
 # Linux 发行包（.deb）元数据。由 scripts/pack_deb.py 读取生成 control；
 # 字段写成 cargo-deb 兼容形式，好在需要时也能直接 cargo deb。
 [package.metadata.deb]

@@ -142,3 +142,181 @@ async fn cli_terminal_labels_follow_lang_env() {
         "RATOM_LANG=zh 应输出中文最终回答: {stdout}"
     );
 }
+
+/// 构造指向本地 mock 的 CLI 命令，并清掉可能泄漏的两个新环境变量。
+fn mock_cli(dir: &PathBuf, base_url: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ratom"));
+    cmd.current_dir(dir)
+        .env("RATOM_BASE_URL", base_url)
+        .env("RATOM_MODEL", "test-model")
+        .env("RATOM_API_KEY", "test-key")
+        .env_remove("RATOM_THINKING")
+        .env_remove("RATOM_MAX_TOKENS");
+    cmd
+}
+
+#[tokio::test]
+async fn cli_max_tokens_env_and_thinking_off_reach_request_body() {
+    let (base_url, server) = spawn_mock_llm("ok").await;
+    let dir = temp_dir("params");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let run_dir = dir.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        mock_cli(&run_dir, &base_url)
+            .arg("hi")
+            .env("RATOM_THINKING", "0")
+            .env("RATOM_MAX_TOKENS", "32")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let req = server.await.unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "CLI 应正常退出: {stdout}");
+    assert!(
+        req.contains("\"max_tokens\":32"),
+        "RATOM_MAX_TOKENS=32 应进入请求体: {req}"
+    );
+    assert!(
+        !req.contains("enable_thinking"),
+        "RATOM_THINKING=0 时不得发送 enable_thinking: {req}"
+    );
+}
+
+#[tokio::test]
+async fn cli_invalid_max_tokens_is_treated_as_unset() {
+    let (base_url, server) = spawn_mock_llm("ok").await;
+    let dir = temp_dir("params-bad");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let run_dir = dir.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        mock_cli(&run_dir, &base_url)
+            .arg("hi")
+            .env("RATOM_MAX_TOKENS", "abc")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let req = server.await.unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(output.status.success());
+    assert!(
+        !req.contains("max_tokens"),
+        "非法 RATOM_MAX_TOKENS 应视为未设置、不发送该键: {req}"
+    );
+}
+
+#[tokio::test]
+async fn cli_file_option_inlines_utf8_text_into_question() {
+    let (base_url, server) = spawn_mock_llm("ok").await;
+    let dir = temp_dir("file");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let md = dir.join("notes.md");
+    fs::write(&md, "UNIQUE_FILE_MARKER_42 这是一份测试文本。").unwrap();
+
+    let run_dir = dir.clone();
+    let md_arg = md.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        mock_cli(&run_dir, &base_url)
+            .arg("-f")
+            .arg(&md_arg)
+            .arg("总结一下")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let req = server.await.unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "CLI 应正常退出: {stdout}");
+    assert!(
+        req.contains("UNIQUE_FILE_MARKER_42"),
+        "-f 文件内容应内联进请求: {req}"
+    );
+    assert!(req.contains("[file:"), "内联块应带文件边界标记: {req}");
+    assert!(req.contains("总结一下"), "位置参数问题文本仍应保留: {req}");
+}
+
+#[tokio::test]
+async fn cli_image_option_attaches_data_url() {
+    let (base_url, server) = spawn_mock_llm("ok").await;
+    let dir = temp_dir("image");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // 库按扩展名推断 MIME 并直接 base64 编码字节，不做图片解码。
+    let png = dir.join("shot.png");
+    fs::write(&png, [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
+
+    let run_dir = dir.clone();
+    let png_arg = png.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        mock_cli(&run_dir, &base_url)
+            .arg("-i")
+            .arg(&png_arg)
+            .arg("什么颜色")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let req = server.await.unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "CLI 应正常退出: {stdout}");
+    assert!(
+        req.contains("\"image_url\""),
+        "-i 应把图片作为 image_url 内容段发送: {req}"
+    );
+    assert!(
+        req.contains("data:image/png;base64,"),
+        "应使用 png data URL: {req}"
+    );
+}
+
+#[tokio::test]
+async fn cli_non_utf8_file_exits_one_with_guidance() {
+    let dir = temp_dir("file-bad-utf8");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("blob.bin");
+    fs::write(&bin, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+
+    let run_dir = dir.clone();
+    let bin_arg = bin.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        // 即使端点不可达，文件校验也必须在发起网络请求前失败退出。
+        mock_cli(&run_dir, "http://127.0.0.1:1/v1")
+            .arg("-f")
+            .arg(&bin_arg)
+            .arg("hi")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("UTF-8") && stderr.contains("-i/--image"),
+        "非 UTF-8 应报错并指引 -i/--image: {stderr}"
+    );
+}

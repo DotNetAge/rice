@@ -91,8 +91,11 @@ cargo run --example session -- /tmp/chat.jsonl "你好"   # 会话落盘
 # macOS / Linux 走 Homebrew —— 预编译，不需要 Rust 工具链
 brew install DotNetAge/ratom/ratom
 
-# Debian / Ubuntu 走 APT
-echo "deb [trusted=yes] https://dotnetage.github.io/ratom ./" | sudo tee /etc/apt/sources.list.d/ratom.list
+# Debian / Ubuntu 走 APT（GPG 签名源）
+curl -fsSL https://dotnetage.github.io/ratom/ratom-archive-keyring.gpg \
+  | sudo gpg --dearmor -o /usr/share/keyrings/ratom-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/ratom-archive-keyring.gpg] https://dotnetage.github.io/ratom ./" \
+  | sudo tee /etc/apt/sources.list.d/ratom.list
 sudo apt-get update && sudo apt-get install ratom
 
 # 或者源码编译 / 取预编译二进制放进 ~/.cargo/bin
@@ -101,6 +104,14 @@ cargo binstall ratom
 ```
 
 每个版本都发布 macOS 与 Linux 的 `aarch64` / `x86_64` 共四份 `ratom-<version>-<target>.tar.gz` 与 `.deb`，并附 `SHA256SUMS`。Homebrew tap 仓库在 [DotNetAge/homebrew-ratom](https://github.com/DotNetAge/homebrew-ratom)。
+
+APT 源用一把专用密钥签名，公钥在本仓库的 [`apt-key.gpg`](apt-key.gpg)，同时发布在源的 `/ratom-archive-keyring.gpg`。指纹：
+
+```
+1367 27E2 ADEE 3C02 BAC2  C312 69BE 6F82 E1C9 AE21
+```
+
+克隆仓库后可用 `gpg --show-keys apt-key.gpg` 核对，也可与装好的 keyring 里 `apt-key fingerprint` 的输出比对。
 
 ## 测试
 

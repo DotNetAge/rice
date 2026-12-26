@@ -691,7 +691,8 @@ mod tests {
             assert!(v.get(key).is_none(), "默认参数不得发送 {key}: {v}");
         }
         // 与旧版等价：既有七个键仍在（tools 为空时本就省略）。
-        assert_eq!(v["model"], "m");
+        // model 由 build_body 首参（客户端配置）决定，测试 helper 固定为 test-model。
+        assert_eq!(v["model"], "test-model");
         assert_eq!(v["temperature"], 0.7);
         assert_eq!(v["stream"], true);
         assert_eq!(v["stream_options"]["include_usage"], true);

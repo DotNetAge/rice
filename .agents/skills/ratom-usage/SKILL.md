@@ -82,13 +82,18 @@ match out {
 | 单次请求超时 | `600s` | `.timeout()` |
 | 最大轮数 | `30` | `.max_iterations()` |
 | 思考模式 | 开启 | `.thinking()` |
+| 采样/生成参数（`max_tokens`/`top_p`/`top_k`/`seed`/`stop`/`presence_penalty`/`frequency_penalty`） | 全部缺省，wire 体省略 | `.params(ModelParams { .. })` 整体替换 |
 
 优先级 builder > 环境变量 > 默认值；环境变量空串视为未设置。`timeout` 只作用于单次模型请求。
+
+`ModelParams` 是聚合结构（`Default` 可用，字段均为 `Option` 或空 `Vec`）：`None` / 空 `stop` 在线格式中整键省略，保证严格 OpenAI 端点不会因未知字段 400；`top_k` 是厂商扩展（官方 OpenAI 无此字段），确认端点支持再设；`top_p`/`presence_penalty`/`frequency_penalty` 为非有限浮点（NaN/Inf）时在发送前本地报 `LlmError::Protocol`，库不做端点范围裁剪。参数只挂在 `ChatRequest.params` 上，内置 `OpenAi` 从 `req.params` 取，不要用 `serde_json::Value` 当万能载荷。示例见 `examples/model_params.rs`。
+
+CLI（`src/bin/ratom.rs`）专属环境变量，库本身不读取：`RATOM_THINKING=0/false/off` 关闭思考（线格式为**省略** `enable_thinking`，其余取值保持默认开启）；`RATOM_MAX_TOKENS=<正整数>` 限长（非法/空/0/负数/小数/溢出视为未设置）。CLI 另支持可重复的 `-i/--image <path>` 与 `-f/--file <path>`（仅 UTF-8 文本，正文上限 25000 字符，超限头尾截断），`--` 后全为问题文本，未识别参数仍按旧规则拼成问题；详见 `CLI.md`。
 
 注入 `OpenAi` 时的两个坑：
 
 - 模型名取 Agent 的 `ChatRequest.model`（`.model()` / 环境变量 / 默认值），`OpenAi::new` 的模型参数仅兜底。
-- `enable_thinking` 由 `OpenAi` 实例自己的 `.thinking(...)` 决定，Agent 上的 `.thinking(false)` 不改写已注入的 `OpenAi`。
+- `enable_thinking` 由 `OpenAi` 实例自己的 `.thinking(...)` 决定，Agent 上的 `.thinking(false)` 不改写已注入的 `OpenAi`。注意这是 `thinking` 字段的历史割裂；新增的 `ModelParams` 不沿用该模式，始终从 `ChatRequest.params` 读取。
 
 自定义 `Llm` 离线替换模型：
 
@@ -245,8 +250,8 @@ for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 ## 参考与验证
 
 - 完整调用面、事件表、错误文案、模型协议与示例输出：`references/usage-guide.md`
-- 项目示例：`examples/usage_guide.rs`、`examples/stream.rs`、`examples/custom_tool.rs`
-- 改动后验证：`cargo test`；真实端点运行 `cargo run --example usage_guide`
+- 项目示例：`examples/usage_guide.rs`、`examples/model_params.rs`、`examples/stream.rs`、`examples/custom_tool.rs`
+- 改动后验证：`cargo test`；真实端点运行 `cargo run --example usage_guide` 或 `cargo run --example model_params`
 
 ## 纪律边界
 
