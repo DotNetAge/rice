@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 690" width="1280" height="690" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L9,5 L0,9 z" fill="#94a3b8"/>
+    </marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L9,5 L0,9 z" fill="#a5b4fc"/>
+    </marker>
+  </defs>
+
+  <style>
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .row  { font-size: 12px; fill: #475569; }
+    .code { font-size: 11px; }
+    .sub  { font-size: 11.5px; fill: #6b7280; }
+  </style>
+
+  <rect x="0.5" y="0.5" width="1279" height="689" rx="16" fill="#ffffff" stroke="#e6ebf1"/>
+
+  <!-- ============ top metrics ============ -->
+  <g>
+    <rect x="60" y="56" width="275" height="62" rx="10" fill="#ecfdf5" stroke="#a7f3d0"/>
+    <text x="80" y="88" font-size="21" font-weight="700" fill="#047857" class="mono">19,539</text>
+    <text x="178" y="88" font-size="12.5" fill="#059669">lines of Rust</text>
+    <text x="80" y="107" class="sub">all of src/ — kernel and CLI included</text>
+
+    <rect x="355" y="56" width="275" height="62" rx="10" fill="#fff7ed" stroke="#fed7aa"/>
+    <text x="375" y="88" font-size="21" font-weight="700" fill="#c2410c" class="mono">6</text>
+    <text x="393" y="88" font-size="12.5" fill="#ea580c">direct dependencies</text>
+    <text x="375" y="107" class="sub">tokio for subprocesses, reqwest optional</text>
+
+    <rect x="650" y="56" width="275" height="62" rx="10" fill="#eff6ff" stroke="#bfdbfe"/>
+    <text x="670" y="88" font-size="21" font-weight="700" fill="#1d4ed8" class="mono">4 calls</text>
+    <text x="774" y="88" font-size="12.5" fill="#2563eb">to wire in</text>
+    <text x="670" y="107" class="sub">existing code gains agent capability</text>
+
+    <rect x="945" y="56" width="275" height="62" rx="10" fill="#f5f3ff" stroke="#ddd6fe"/>
+    <text x="965" y="88" font-size="21" font-weight="700" fill="#6d28d9" class="mono">wasm32</text>
+    <text x="1051" y="88" font-size="12.5" fill="#7c3aed">browser</text>
+    <text x="965" y="107" class="sub">same crate, loop runs in the page</text>
+  </g>
+
+  <!-- ============ left: host ============ -->
+  <rect x="60" y="250" width="275" height="190" rx="12" fill="#f0f9ff" stroke="#bae6fe"/>
+  <text x="80" y="282" font-size="15" font-weight="700" fill="#0c4a6e">Host application</text>
+  <text x="80" y="303" font-size="11.5" fill="#64748b">desktop · server · browser</text>
+  <g class="mono" font-size="12.5" fill="#0369a1">
+    <text x="80" y="334">Agent::ask("…")</text>
+    <text x="80" y="356">  .tool(Bash::new())</text>
+    <text x="80" y="378">  .on_event(|e| …)</text>
+    <text x="80" y="400">  .run()</text>
+  </g>
+
+  <!-- ============ centre: kernel ============ -->
+  <rect x="410" y="150" width="330" height="400" rx="14" fill="#eef2ff" stroke="#c7d2fe"/>
+  <text x="575" y="184" text-anchor="middle" font-size="20" font-weight="700" fill="#3730a3">ratom kernel</text>
+  <text x="575" y="206" text-anchor="middle" font-size="12" fill="#6366f1">ReAct loop · frozen</text>
+
+  <g fill="#ffffff" stroke="#c7d2fe">
+    <rect x="460" y="232" width="230" height="48" rx="9"/>
+    <rect x="460" y="296" width="230" height="48" rx="9"/>
+    <rect x="460" y="360" width="230" height="48" rx="9"/>
+    <rect x="460" y="424" width="230" height="48" rx="9"/>
+  </g>
+  <g text-anchor="middle" font-size="14.5" fill="#4338ca">
+    <text x="575" y="262">Call model</text>
+    <text x="575" y="326">Run tool</text>
+    <text x="575" y="390">Return result</text>
+    <text x="575" y="454">Keep thinking</text>
+  </g>
+  <path d="M690,448 L714,448 L714,256 L690,256" fill="none" stroke="#a5b4fc" stroke-width="1.6" marker-end="url(#b)"/>
+
+  <text x="575" y="512" text-anchor="middle" font-size="12" fill="#6366f1">Outcome · Answer / Stopped</text>
+  <text x="575" y="533" text-anchor="middle" font-size="11.5" fill="#94a3b8">Stopped carries a reason · ask resumes</text>
+
+  <rect x="410" y="572" width="330" height="54" rx="10" fill="#fef2f2" stroke="#fecaca"/>
+  <text x="430" y="594" font-size="12.5" font-weight="600" fill="#b91c1c">Three entries into the kernel</text>
+  <text x="430" y="614" font-size="11.5" class="mono" fill="#ef4444">ToolResult · StopReason · exec_loop</text>
+
+  <!-- ============ right: extension points ============ -->
+  <rect x="820" y="150" width="400" height="512" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="840" y="178" font-size="14" font-weight="700" fill="#334155">Extension points · none touch the kernel</text>
+
+  <text x="840" y="214" font-size="12" font-weight="600" fill="#2563eb">Implement a trait</text>
+  <line x1="840" y1="220" x2="1196" y2="220" stroke="#eef2f6"/>
+  <g>
+    <circle cx="843" cy="238" r="3" fill="#3b82f6"/><text x="856" y="243" class="row">Model endpoint</text><text x="1196" y="243" text-anchor="end" class="code mono" fill="#2563eb">Llm</text>
+    <line x1="840" y1="254" x2="1196" y2="254" stroke="#f4f6f9"/>
+    <circle cx="843" cy="272" r="3" fill="#3b82f6"/><text x="856" y="277" class="row">Tool</text><text x="1196" y="277" text-anchor="end" class="code mono" fill="#2563eb">Tool · .tool(...)</text>
+    <line x1="840" y1="288" x2="1196" y2="288" stroke="#f4f6f9"/>
+    <circle cx="843" cy="306" r="3" fill="#3b82f6"/><text x="856" y="311" class="row">Tool lookup</text><text x="1196" y="311" text-anchor="end" class="code mono" fill="#2563eb">ToolExecutor</text>
+    <line x1="840" y1="322" x2="1196" y2="322" stroke="#f4f6f9"/>
+    <circle cx="843" cy="340" r="3" fill="#3b82f6"/><text x="856" y="345" class="row">MCP manifest</text><text x="1196" y="345" text-anchor="end" class="code mono" fill="#2563eb">mcp::discover → ToolExecutor</text>
+    <line x1="840" y1="356" x2="1196" y2="356" stroke="#f4f6f9"/>
+    <circle cx="843" cy="374" r="3" fill="#3b82f6"/><text x="856" y="379" class="row">Skill source</text><text x="1196" y="379" text-anchor="end" class="code mono" fill="#2563eb">SkillRegistry · with_roots</text>
+  </g>
+
+  <text x="840" y="422" font-size="12" font-weight="600" fill="#7c3aed">Inject an instance</text>
+  <line x1="840" y1="428" x2="1196" y2="428" stroke="#eef2f6"/>
+  <g>
+    <circle cx="843" cy="456" r="3" fill="#8b5cf6"/><text x="856" y="461" class="row">Session storage</text><text x="1196" y="461" text-anchor="end" class="code mono" fill="#7c3aed">Session · run_with(&amp;mut s)</text>
+    <line x1="840" y1="472" x2="1196" y2="472" stroke="#f4f6f9"/>
+    <circle cx="843" cy="500" r="3" fill="#8b5cf6"/><text x="856" y="505" class="row">Per-turn hook</text><text x="1196" y="505" text-anchor="end" class="code mono" fill="#7c3aed">LoopHook · BeforeLLM/AfterLLM</text>
+    <line x1="840" y1="516" x2="1196" y2="516" stroke="#f4f6f9"/>
+    <circle cx="843" cy="544" r="3" fill="#8b5cf6"/><text x="856" y="549" class="row">Observation</text><text x="1196" y="549" text-anchor="end" class="code mono" fill="#7c3aed">.on_event(...) · 13 events</text>
+    <line x1="840" y1="560" x2="1196" y2="560" stroke="#f4f6f9"/>
+    <circle cx="843" cy="588" r="3" fill="#8b5cf6"/><text x="856" y="593" class="row">Run control</text><text x="1196" y="593" text-anchor="end" class="code mono" fill="#7c3aed">Registry · RunHandle · cancel</text>
+    <line x1="840" y1="604" x2="1196" y2="604" stroke="#f4f6f9"/>
+    <circle cx="843" cy="632" r="3" fill="#8b5cf6"/><text x="856" y="637" class="row">Host state</text><text x="1196" y="637" text-anchor="end" class="code mono" fill="#7c3aed">.value(v) · cx.get::&lt;T&gt;()</text>
+  </g>
+
+  <!-- ============ connectors ============ -->
+  <g stroke="#94a3b8" stroke-width="1.6" fill="none">
+    <path d="M335,318 L404,318" marker-end="url(#a)"/>
+    <path d="M410,382 L341,382" marker-end="url(#a)"/>
+    <path d="M820,350 L746,350" marker-end="url(#a)"/>
+  </g>
+  <text x="370" y="310" text-anchor="middle" font-size="11.5" fill="#64748b">wire in</text>
+  <text x="370" y="400" text-anchor="middle" font-size="11.5" fill="#64748b">events</text>
+  <text x="783" y="342" text-anchor="middle" font-size="11.5" fill="#64748b">inject</text>
+</svg>

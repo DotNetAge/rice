@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 690" width="1280" height="690" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Segoe UI', sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L9,5 L0,9 z" fill="#94a3b8"/>
+    </marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L9,5 L0,9 z" fill="#a5b4fc"/>
+    </marker>
+  </defs>
+
+  <style>
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .row  { font-size: 12.5px; fill: #475569; }
+    .code { font-size: 11.5px; }
+    .sub  { font-size: 11.5px; fill: #6b7280; }
+  </style>
+
+  <rect x="0.5" y="0.5" width="1279" height="689" rx="16" fill="#ffffff" stroke="#e6ebf1"/>
+
+  <!-- ============ 顶部指标条 ============ -->
+  <g>
+    <rect x="60" y="56" width="275" height="62" rx="10" fill="#ecfdf5" stroke="#a7f3d0"/>
+    <text x="80" y="88" font-size="21" font-weight="700" fill="#047857" class="mono">19,539</text>
+    <text x="166" y="88" font-size="12.5" fill="#059669">行 Rust 源码</text>
+    <text x="80" y="107" class="sub">src/ 全量，内核与 CLI 都算</text>
+
+    <rect x="355" y="56" width="275" height="62" rx="10" fill="#fff7ed" stroke="#fed7aa"/>
+    <text x="375" y="88" font-size="21" font-weight="700" fill="#c2410c" class="mono">6</text>
+    <text x="394" y="88" font-size="12.5" fill="#ea580c">个直接依赖</text>
+    <text x="375" y="107" class="sub">tokio 供子进程，reqwest 可选</text>
+
+    <rect x="650" y="56" width="275" height="62" rx="10" fill="#eff6ff" stroke="#bfdbfe"/>
+    <text x="670" y="88" font-size="21" font-weight="700" fill="#1d4ed8" class="mono">4 步</text>
+    <text x="726" y="88" font-size="12.5" fill="#2563eb">链式接入</text>
+    <text x="670" y="107" class="sub">旧项目原地获得 Agent 能力</text>
+
+    <rect x="945" y="56" width="275" height="62" rx="10" fill="#f5f3ff" stroke="#ddd6fe"/>
+    <text x="965" y="88" font-size="21" font-weight="700" fill="#6d28d9" class="mono">wasm32</text>
+    <text x="1072" y="88" font-size="12.5" fill="#7c3aed">浏览器</text>
+    <text x="965" y="107" class="sub">同一个 crate，循环跑在页面里</text>
+  </g>
+
+  <!-- ============ 左：宿主接入 ============ -->
+  <rect x="60" y="250" width="275" height="190" rx="12" fill="#f0f9ff" stroke="#bae6fe"/>
+  <text x="80" y="282" font-size="15" font-weight="700" fill="#0c4a6e">宿主应用</text>
+  <text x="80" y="303" font-size="11.5" fill="#64748b">桌面 · 服务端 · 浏览器</text>
+  <g class="mono" font-size="12.5" fill="#0369a1">
+    <text x="80" y="334">Agent::ask("…")</text>
+    <text x="80" y="356">  .tool(Bash::new())</text>
+    <text x="80" y="378">  .on_event(|e| …)</text>
+    <text x="80" y="400">  .run()</text>
+  </g>
+
+  <!-- ============ 中：内核 ============ -->
+  <rect x="410" y="150" width="330" height="400" rx="14" fill="#eef2ff" stroke="#c7d2fe"/>
+  <text x="575" y="184" text-anchor="middle" font-size="20" font-weight="700" fill="#3730a3">ratom 内核</text>
+  <text x="575" y="206" text-anchor="middle" font-size="12" fill="#6366f1">ReAct 循环 · 冻结</text>
+
+  <g fill="#ffffff" stroke="#c7d2fe">
+    <rect x="460" y="232" width="230" height="48" rx="9"/>
+    <rect x="460" y="296" width="230" height="48" rx="9"/>
+    <rect x="460" y="360" width="230" height="48" rx="9"/>
+    <rect x="460" y="424" width="230" height="48" rx="9"/>
+  </g>
+  <g text-anchor="middle" font-size="14.5" fill="#4338ca">
+    <text x="575" y="262">调模型</text>
+    <text x="575" y="326">执行工具</text>
+    <text x="575" y="390">回传结果</text>
+    <text x="575" y="454">继续思考</text>
+  </g>
+  <path d="M690,448 L714,448 L714,256 L690,256" fill="none" stroke="#a5b4fc" stroke-width="1.6" marker-end="url(#b)"/>
+
+  <text x="575" y="512" text-anchor="middle" font-size="12" fill="#6366f1">Outcome 两态 · Answer / Stopped</text>
+  <text x="575" y="533" text-anchor="middle" font-size="11.5" fill="#94a3b8">Stopped 必带原因，问人后补结果重起</text>
+
+  <rect x="410" y="572" width="330" height="54" rx="10" fill="#fef2f2" stroke="#fecaca"/>
+  <text x="430" y="594" font-size="12.5" font-weight="600" fill="#b91c1c">改内核只有三个入口</text>
+  <text x="430" y="614" font-size="11.5" class="mono" fill="#ef4444">ToolResult · StopReason · exec_loop</text>
+
+  <!-- ============ 右：扩展点 ============ -->
+  <rect x="820" y="150" width="400" height="512" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="840" y="178" font-size="14" font-weight="700" fill="#334155">扩展点 · 都不改内核</text>
+
+  <text x="840" y="214" font-size="12" font-weight="600" fill="#2563eb">实现 trait</text>
+  <line x1="840" y1="220" x2="1196" y2="220" stroke="#eef2f6"/>
+  <g>
+    <circle cx="843" cy="238" r="3" fill="#3b82f6"/><text x="856" y="243" class="row">模型端点</text><text x="1196" y="243" text-anchor="end" class="code mono" fill="#2563eb">Llm</text>
+    <line x1="840" y1="254" x2="1196" y2="254" stroke="#f4f6f9"/>
+    <circle cx="843" cy="272" r="3" fill="#3b82f6"/><text x="856" y="277" class="row">工具</text><text x="1196" y="277" text-anchor="end" class="code mono" fill="#2563eb">Tool · .tool(...)</text>
+    <line x1="840" y1="288" x2="1196" y2="288" stroke="#f4f6f9"/>
+    <circle cx="843" cy="306" r="3" fill="#3b82f6"/><text x="856" y="311" class="row">工具查找</text><text x="1196" y="311" text-anchor="end" class="code mono" fill="#2563eb">ToolExecutor</text>
+    <line x1="840" y1="322" x2="1196" y2="322" stroke="#f4f6f9"/>
+    <circle cx="843" cy="340" r="3" fill="#3b82f6"/><text x="856" y="345" class="row">MCP 清单</text><text x="1196" y="345" text-anchor="end" class="code mono" fill="#2563eb">mcp::discover → ToolExecutor</text>
+    <line x1="840" y1="356" x2="1196" y2="356" stroke="#f4f6f9"/>
+    <circle cx="843" cy="374" r="3" fill="#3b82f6"/><text x="856" y="379" class="row">技能来源</text><text x="1196" y="379" text-anchor="end" class="code mono" fill="#2563eb">SkillRegistry · with_roots</text>
+  </g>
+
+  <text x="840" y="422" font-size="12" font-weight="600" fill="#7c3aed">注入实例</text>
+  <line x1="840" y1="428" x2="1196" y2="428" stroke="#eef2f6"/>
+  <g>
+    <circle cx="843" cy="456" r="3" fill="#8b5cf6"/><text x="856" y="461" class="row">会话存储</text><text x="1196" y="461" text-anchor="end" class="code mono" fill="#7c3aed">Session · run_with(&amp;mut s)</text>
+    <line x1="840" y1="472" x2="1196" y2="472" stroke="#f4f6f9"/>
+    <circle cx="843" cy="500" r="3" fill="#8b5cf6"/><text x="856" y="505" class="row">每轮拦截</text><text x="1196" y="505" text-anchor="end" class="code mono" fill="#7c3aed">LoopHook · BeforeLLM / AfterLLM</text>
+    <line x1="840" y1="516" x2="1196" y2="516" stroke="#f4f6f9"/>
+    <circle cx="843" cy="544" r="3" fill="#8b5cf6"/><text x="856" y="549" class="row">事件观测</text><text x="1196" y="549" text-anchor="end" class="code mono" fill="#7c3aed">.on_event(...) · 13 种事件</text>
+    <line x1="840" y1="560" x2="1196" y2="560" stroke="#f4f6f9"/>
+    <circle cx="843" cy="588" r="3" fill="#8b5cf6"/><text x="856" y="593" class="row">运行控制</text><text x="1196" y="593" text-anchor="end" class="code mono" fill="#7c3aed">Registry · RunHandle · 取消</text>
+    <line x1="840" y1="604" x2="1196" y2="604" stroke="#f4f6f9"/>
+    <circle cx="843" cy="632" r="3" fill="#8b5cf6"/><text x="856" y="637" class="row">宿主状态</text><text x="1196" y="637" text-anchor="end" class="code mono" fill="#7c3aed">.value(v) · cx.get::&lt;T&gt;()</text>
+  </g>
+
+  <!-- ============ 连线 ============ -->
+  <g stroke="#94a3b8" stroke-width="1.6" fill="none">
+    <path d="M335,318 L404,318" marker-end="url(#a)"/>
+    <path d="M410,382 L341,382" marker-end="url(#a)"/>
+    <path d="M820,350 L746,350" marker-end="url(#a)"/>
+  </g>
+  <text x="370" y="310" text-anchor="middle" font-size="11.5" fill="#64748b">接入</text>
+  <text x="370" y="400" text-anchor="middle" font-size="11.5" fill="#64748b">事件流</text>
+  <text x="783" y="342" text-anchor="middle" font-size="11.5" fill="#64748b">注入</text>
+</svg>
