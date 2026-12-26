@@ -107,6 +107,7 @@ cargo check --target wasm32-unknown-unknown --lib --no-default-features --featur
 - 包内文件路径与依赖只有唯一真相源：`Cargo.toml` 的 `[package.metadata.deb]`（`assets`、`depends`）。`scripts/pack_deb.py` MUST 读它，NEVER 另写一份路径或依赖清单。
 - 改 `pack_deb.py`、deb 元数据或 `.github/workflows/apt.yml` 后，MUST 用容器真装验证：`docker run --rm -v /tmp/probe.sh:/p.sh ubuntu:22.04 /bin/bash /p.sh`，脚本里 `apt-get update` + `apt-get install ratom` + 跑一次 `ratom`。`dpkg-deb -c/-f` 与 CI 里的静态校验 NEVER 当作「可安装」的证据——`data.tar` 缺目录条目这类缺陷只有真装才暴露。
 - APT 源为 GPG 签名源（`InRelease` + `Release.gpg`，公钥在仓库根 `apt-key.gpg` 与源的 `/ratom-archive-keyring.gpg`）。签名密钥指纹 `1367 27E2 ADEE 3C02 BAC2 C312 69BE 6F82 E1C9 AE21`，私钥只存于仓库 Secret `GPG_PRIVATE_KEY`，不落仓库、不落日志。轮换时同步三处：`apt-key.gpg`、`apt.yml` 的 `GPG_KEY_ID`、README / README.zh-CN 的指纹段。
+- 用户的安装入口是 `scripts/pack_repo_config.py` 产出的 `ratom-archive.deb`（公钥 + `signed-by` 源条目），URL 固定为源的 `/ratom-archive.deb`。它的版本号独立于 crate 版本，改内容时才进位。README 里 MUST 以「装一次配置包 → 之后 `apt install ratom`」为主路径，手动 dearmor 那一套只作备选。
 - 发布新版本后，Homebrew tap（`DotNetAge/homebrew-ratom`）用 `python3 scripts/bump.py <tag>` 重算校验和；Linux 产物重建后要重跑 `apt.yml` 刷新 gh-pages，否则源里的 deb 与 Release 校验和会与 Release 页不一致。
 
 ## 9. 任务路由
