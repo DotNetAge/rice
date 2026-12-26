@@ -19,7 +19,7 @@ import sys
 import tarfile
 
 ARCH = {"x86_64": "amd64", "aarch64": "arm64"}
-# 用 ubuntu-22.04 基线构建，所以 glibc 下限写 2.35
+# 兜底值，正常情况下取 Cargo.toml 的 depends（与 ubuntu-22.04 基线对齐）
 DEPENDS = "libc6 (>= 2.35), libgcc-s1"
 
 
@@ -48,7 +48,7 @@ def control_file(pkg: dict, arch: str) -> str:
         f"Homepage: {pkg.get('homepage') or pkg.get('repository', '')}\n"
         f"Section: {deb.get('section', 'utility')}\n"
         f"Priority: {deb.get('priority', 'optional')}\n"
-        f"Depends: {DEPENDS}\n"
+        f"Depends: {deb.get('depends') or DEPENDS}\n"
         f"Installed-Size: {deb.get('installed-size', 0)}\n"
         f"Description: {desc}\n"
         f"{body}\n"

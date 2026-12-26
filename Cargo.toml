@@ -44,15 +44,17 @@ required-features = ["openai"]
 name = "usage_guide"
 required-features = ["control"]
 
-# cargo-deb：Linux 发行包元数据。maintainer 必填，否则 cargo deb 直接报错。
+# Linux 发行包（.deb）元数据。由 scripts/pack_deb.py 读取生成 control；
+# 字段写成 cargo-deb 兼容形式，好在需要时也能直接 cargo deb。
 [package.metadata.deb]
 maintainer = "Ray <csharp2002@hotmail.com>"
 section = "utility"
-# 不设这一项时 cargo-deb 会把整份 README 塞进 control，apt show 会很长
+# 不写 extended-description 时打包器会把整份 README 塞进 control，apt show 会很长
 extended-description = """A minimal, embeddable Agent Harness for Rust. Runs an agent loop
 against any OpenAI-compatible endpoint and ships with a ready-to-use `ratom` CLI."""
 priority = "optional"
-depends = "$auto"
+# 与 ubuntu-22.04 构建基线对齐，勿改成 $auto（那会让下限跟着构建机 glibc 漂）
+depends = "libc6 (>= 2.35), libgcc-s1"
 assets = [
     ["target/release/ratom", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/ratom/README.md", "644"],
