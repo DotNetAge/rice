@@ -83,12 +83,13 @@ match out {
 | 最大轮数 | `30` | `.max_iterations()` |
 | 思考模式 | 开启 | `.thinking()` |
 | 采样/生成参数（`max_tokens`/`top_p`/`top_k`/`seed`/`stop`/`presence_penalty`/`frequency_penalty`） | 全部缺省，wire 体省略 | `.params(ModelParams { .. })` 整体替换 |
+| 端点专有/未类型化顶层键（如 Ollama `/v1` 的 `reasoning_effort`、原生 `/api/chat` 的 `think`） | `extra` 为空 map，不发任何键 | `ModelParams.extra: BTreeMap<String, serde_json::Value>`，平铺进请求体 |
 
 优先级 builder > 环境变量 > 默认值；环境变量空串视为未设置。`timeout` 只作用于单次模型请求。
 
-`ModelParams` 是聚合结构（`Default` 可用，字段均为 `Option` 或空 `Vec`）：`None` / 空 `stop` 在线格式中整键省略，保证严格 OpenAI 端点不会因未知字段 400；`top_k` 是厂商扩展（官方 OpenAI 无此字段），确认端点支持再设；`top_p`/`presence_penalty`/`frequency_penalty` 为非有限浮点（NaN/Inf）时在发送前本地报 `LlmError::Protocol`，库不做端点范围裁剪。参数只挂在 `ChatRequest.params` 上，内置 `OpenAi` 从 `req.params` 取，不要用 `serde_json::Value` 当万能载荷。示例见 `examples/model_params.rs`。
+`ModelParams` 是聚合结构（`Default` 可用，七个采样字段为 `Option` 或空 `Vec`）：`None` / 空 `stop` 在线格式中整键省略，保证严格 OpenAI 端点不会因未知字段 400；`top_k` 是厂商扩展（官方 OpenAI 无此字段），确认端点支持再设；`top_p`/`presence_penalty`/`frequency_penalty` 为非有限浮点（NaN/Inf）时在发送前本地报 `LlmError::Protocol`，库不做端点范围裁剪。参数只挂在 `ChatRequest.params` 上，内置 `OpenAi` 从 `req.params` 取。`extra` 是「不用 `serde_json::Value` 当万能载荷」的唯一窄口径例外（`AGENTS.md` §2、`DESIGN.md` 决策 17）：仅透传端点专有顶层未知键，`#[serde(flatten)]` 平铺、默认空 map 与旧请求体逐键等价；14 个保留键（与 `WireRequest` 字段一一对应，含 `enable_thinking`/`max_tokens` 等）和空键由 `validate_extra` 发送前本地拒绝。示例见 `examples/model_params.rs`。
 
-CLI（`src/bin/ratom.rs`）专属环境变量，库本身不读取：`RATOM_THINKING=0/false/off` 关闭思考（线格式为**省略** `enable_thinking`，其余取值保持默认开启）；`RATOM_MAX_TOKENS=<正整数>` 限长（非法/空/0/负数/小数/溢出视为未设置）。CLI 另支持可重复的 `-i/--image <path>` 与 `-f/--file <path>`（仅 UTF-8 文本，正文上限 25000 字符，超限头尾截断），`--` 后全为问题文本，未识别参数仍按旧规则拼成问题；详见 `CLI.md`。
+CLI（`src/bin/ratom.rs`）专属环境变量，库本身不读取：`RATOM_THINKING=0/false/off` 关闭思考（线格式为**省略** `enable_thinking`，其余取值保持默认开启；**不写任何厂商键**）；`RATOM_MAX_TOKENS=<正整数>` 限长（非法/空/0/负数/小数/溢出视为未设置）；`RATOM_EXTRA_JSON='{"reasoning_effort":"none"}'` 透传端点专有/未类型化顶层键（必须是非空 JSON 对象；非法 JSON/非对象/空对象/保留键一律 exit 1 并给中英双语指引，不静默忽略）。注意通道差异（2026-12-26 Ollama 0.40.25 真图实测）：`/v1/chat/completions` 上 `RATOM_THINKING=0`、`enable_thinking:false`、顶层 `think:false` 都未清空 reasoning（`think` 是原生 `/api/chat` 的键）；该 `/v1` 端点实测有效的是 `reasoning_effort:"none"`，经 `RATOM_EXTRA_JSON` 发送后 reasoning=0。详见 `CLI.md`「端点专有键与思考开关」。CLI 另支持可重复的 `-i/--image <path>` 与 `-f/--file <path>`（仅 UTF-8 文本，正文上限 25000 字符，超限头尾截断），`--` 后全为问题文本，未识别参数仍按旧规则拼成问题；详见 `CLI.md`。
 
 注入 `OpenAi` 时的两个坑：
 

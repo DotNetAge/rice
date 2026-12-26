@@ -490,7 +490,7 @@ for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 | `.base_url(s)` | env / `http://localhost:11434/v1` | 内置客户端 |
 | `.api_key(s)` | env / `ollama` | 内置客户端 |
 | `.temperature(f)` | `0.7` | |
-| `.params(p)` | `ModelParams::default()`（七个字段全部缺省） | 聚合设置采样/生成参数：`max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`；整体替换，详见 §4.1、§4.2 |
+| `.params(p)` | `ModelParams::default()`（七个类型化字段全部缺省、`extra` 为空 map） | 聚合设置采样/生成参数：`max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`，外加端点专有顶层键透传 `extra`；整体替换，详见 §4.1、§4.2 |
 | `.timeout(d)` | `10min` | 单次模型请求超时 |
 | `.max_iterations(n)` | `30` | |
 | `.thinking(bool)` | `true` | 请求体 `enable_thinking` |
@@ -506,7 +506,7 @@ for h in reg.list() { println!("{} {:?}", h.id(), h.status()); }
 | `.run().await` | — | 返回 `Result<Outcome, Failure>`；内置 `MemorySession` |
 | `.run_with(&mut s).await` | — | 同上，历史从 `s` 读、成功轮次写回 `s` |
 
-库在 `run()` 时读取的环境变量（优先级低于 builder 方法，空串视为未设置）：`RATOM_BASE_URL`、`RATOM_API_KEY`、`RATOM_MODEL`。CLI（`src/bin/ratom.rs`）额外读取两个仅作用于命令行进程的变量：`RATOM_THINKING`（`0`/`false`/`off` 关闭思考，未设置/空/其它值保持默认开启）与 `RATOM_MAX_TOKENS`（正整数，空或非法视为未设置，等价于 `.params(ModelParams { max_tokens: .. })`）；它们不是库的配置契约，宿主内嵌库时仍只走 builder。CLI 完整环境变量清单见 `CLI.md`。
+库在 `run()` 时读取的环境变量（优先级低于 builder 方法，空串视为未设置）：`RATOM_BASE_URL`、`RATOM_API_KEY`、`RATOM_MODEL`。CLI（`src/bin/ratom.rs`）额外读取三个仅作用于命令行进程的变量：`RATOM_THINKING`（`0`/`false`/`off` 关闭思考，未设置/空/其它值保持默认开启；**只控制是否发送 `enable_thinking`，不发送任何厂商专有键**）、`RATOM_MAX_TOKENS`（正整数，空或非法视为未设置，等价于 `.params(ModelParams { max_tokens: .. })`）与 `RATOM_EXTRA_JSON`（非空 JSON 对象，解析为 `ModelParams.extra` 平铺进请求体；非法 JSON / 非对象 / 空对象 / 含保留键一律 exit 1 并打印双语指引，不静默忽略）；它们不是库的配置契约，宿主内嵌库时仍只走 builder。CLI 完整环境变量清单见 `CLI.md`。
 
 几条结构性保证：
 
@@ -836,15 +836,18 @@ pub struct ChatRequest {
     pub tools: Vec<ToolSpec>,
     pub temperature: f32,
     pub thinking: bool,
-    /// 采样/生成参数聚合；全部缺省时线格式与旧版完全一致（七个键都不出现）。
+    /// 采样/生成参数聚合；全部缺省时线格式与旧版完全一致（七个类型化键与 extra 都不出现）。
     pub params: ModelParams,
 }
 
-/// 采样与生成参数（与 `temperature` 同级挂在 `ChatRequest` 上，不使用 `serde_json::Value` 万能载荷）。
+/// 采样与生成参数（与 `temperature` 同级挂在 `ChatRequest` 上）。
 ///
-/// 每个字段都是类型化的 `Option<T>`；`stop` 用 `Vec<String>`，空向量与 `None` 语义相同：
+/// 七个采样字段都是类型化的 `Option<T>`；`stop` 用 `Vec<String>`，空向量与 `None` 语义相同：
 /// 线格式里对应键整个省略，保证严格 OpenAI 端点不会因未知/空字段返回 400。
 /// 仅 `Agent::params(ModelParams)` 一个聚合入口，不提供七个散 builder。
+///
+/// `extra` 是「不使用 `serde_json::Value` 万能载荷」红线的唯一窄口径例外（决策 17、`AGENTS.md` §2）：
+/// 只承载端点专有、尚无类型化字段的请求体顶层未知键，见字段文档与 §4.2。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelParams {
     pub max_tokens: Option<u32>,          // 生成 token 上限
@@ -854,6 +857,8 @@ pub struct ModelParams {
     pub stop: Vec<String>,                // 停止序列；空 → 不发 `stop`
     pub presence_penalty: Option<f32>,    // 存在惩罚，端点通常要求 [-2, 2]
     pub frequency_penalty: Option<f32>,   // 频率惩罚，端点通常要求 [-2, 2]
+    /// 端点专有顶层键透传；`BTreeMap` 保证键序确定，序列化时 `#[serde(flatten)]` 平铺。
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 pub enum Chunk {
@@ -864,7 +869,7 @@ pub enum Chunk {
 }
 ```
 
-**参数只挂在 `ChatRequest.params` 上**：内置 `OpenAi` 每次请求从 `req.params` 取值编码，不存在「`OpenAi` 自身字段决定一套、`ChatRequest` 再带一套」的割裂（`enable_thinking` 是历史例外，仍由 `OpenAi.thinking` 决定，见 §4.5）。自定义 `Llm` 同样能从 `req.params` 读到全部七个参数。`Agent::params(p)` 整体替换本次运行的参数集，`RunCfg` 按值持有、每轮克隆进 `ChatRequest`；未调用时为 `ModelParams::default()`。
+**参数只挂在 `ChatRequest.params` 上**：内置 `OpenAi` 每次请求从 `req.params` 取值编码，不存在「`OpenAi` 自身字段决定一套、`ChatRequest` 再带一套」的割裂（`enable_thinking` 是历史例外，仍由 `OpenAi.thinking` 决定，见 §4.5）。自定义 `Llm` 同样能从 `req.params` 读到七个类型化参数与 `extra` 透传 map。`Agent::params(p)` 整体替换本次运行的参数集，`RunCfg` 按值持有、每轮克隆进 `ChatRequest`；未调用时为 `ModelParams::default()`。
 
 `top_k` 不是 OpenAI 官方 `/chat/completions` 字段，属于 Ollama / vLLM 等端点的扩展；严格官方端点可能以未知字段 400。默认不发送（`None`），只有宿主显式设置时才发，兼容性由宿主按目标端点负责。`top_p` / 惩罚项的数值范围以目标端点校验为准，内核只拒绝无法编码为 JSON 数字的非有限浮点（`NaN` / `+∞` / `-∞`，`serde_json` 会序列化成 `null` 而被端点判非法），不替端点做范围裁剪。
 
@@ -888,7 +893,7 @@ pub enum Chunk {
 }
 ```
 
-`params` 全缺省（`ModelParams::default()`）时，请求体与 0.2.0 完全一致：下面七个键一个都不出现。显式设置时按字段追加（`stop` 为数组；未设置的键仍省略）：
+`params` 全缺省（`ModelParams::default()`，含空 `extra`）时，请求体与 0.2.0 完全一致：下面七个采样键与任何 extra 键一个都不出现，也不会多发 `"extra":{}`。显式设置类型化字段时按字段追加（`stop` 为数组；未设置的键仍省略）：
 
 ```json
 {
@@ -910,6 +915,19 @@ pub enum Chunk {
   - `tool_calls` → `[{"id":..., "type":"function", "function":{"name":..., "arguments":...}}]`（`arguments` 原样字符串）。
   - `tool_call_id` 原样；`reasoning` 非空 → 发 `reasoning_content`（DeepSeek/Qwen 多轮回传要求）。`.echo_reasoning(false)` 时不发该字段（严格 OpenAI 端点会对未知消息字段返回 400）。
 - `enable_thinking` 默认 `true`；目标端点不接受该字段时用 `.thinking(false)` 关闭。
+- **`extra` 平铺透传（决策 17）**：`params.extra` 是 `BTreeMap<String, serde_json::Value>`，经 `#[serde(flatten)]` 把每个键作为请求体**顶层键**序列化，与 `model` / `messages` / `temperature` 等已知键同级，不会嵌套成 `"extra": {...}`；`BTreeMap` 使附加键按字典序确定输出。例如 `extra = {"reasoning_effort": "none", "keep_alive": "5m"}` 在类型化字段之后追加：
+
+  ```json
+  {
+    "reasoning_effort": "none",
+    "keep_alive": "5m"
+  }
+  ```
+
+  - 空 map 不产生任何键（单测 `empty_extra_emits_no_key_and_keeps_legacy_key_set` 守护默认键集合与旧版逐键等价）。
+  - 保留键黑名单 `RESERVED_WIRE_KEYS`（14 个，与 `WireRequest` 字段一一对应：`model`、`messages`、`tools`、`temperature`、`stream`、`stream_options`、`enable_thinking`、`max_tokens`、`top_p`、`top_k`、`seed`、`stop`、`presence_penalty`、`frequency_penalty`）禁止经 `extra` 出现；空字符串键同样拒绝。冲突在**发请求前**本地返回 `LlmError::Protocol`，错误信息点名冲突键并指引改用类型化字段。
+  - `extra` 只用于端点专有或尚未类型化的顶层协议键（如 Ollama `/v1` 的 `reasoning_effort`、原生 `/api/chat` 的 `think`/`keep_alive`/`options`），不是业务参数万能载荷；端点是否识别这些键由宿主按目标端点与通道负责，未知键可能被忽略（本机 Ollama `/v1` 对未支持的顶层键不报错，见 `CLI.md` 实测表）。
+  - 思考开关随端点/通道而不同：`thinking=false`（CLI `RATOM_THINKING=0`）只是**省略** `enable_thinking`，不会自动写入任何厂商键。本机 Ollama `0.40.25` 实测（2026-12-26，真图 A/B，数字见 `CLI.md`「端点专有键与思考开关」）：`/v1/chat/completions` 不识别顶层 `think`（它是原生 `/api/chat` 与 `/v1/responses` 的键），`enable_thinking:false` 与 `think:false` 均未清空 reasoning；该端点官方记载的思考控制是 `reasoning_effort`（布尔模型传 `"none"` 即关），可经 `extra` 透传 `{"reasoning_effort":"none"}` 且实测 reasoning 归零。`extra` 只保证键原样平铺送达，是否生效由端点决定。
 
 ### 4.3 SSE 解码
 
@@ -949,7 +967,7 @@ impl OpenAi {
 impl Llm for OpenAi { /* ... */ }
 ```
 
-`Agent` 的 `.model/.base_url/.api_key/.timeout/.thinking/.echo_reasoning` 与内置客户端共用同一份配置；显式 `.llm(...)` 时这些字段只用于 `ChatRequest` 的 `model`/`temperature`/`thinking`（`params` 不受影响，仍随 `ChatRequest` 传给自定义 `Llm`）。
+`Agent` 的 `.model/.base_url/.api_key/.timeout/.thinking/.echo_reasoning` 与内置客户端共用同一份配置；显式 `.llm(...)` 时这些字段只用于 `ChatRequest` 的 `model`/`temperature`/`thinking`（`params` 不受影响，七个类型化参数与 `extra` 仍随 `ChatRequest` 传给自定义 `Llm`，由其自行决定如何编码）。
 
 ### 4.6 传输层与 WASM
 
@@ -1451,7 +1469,7 @@ impl RunCx {
 | `Outcome` | `agent.rs` | 终局两态 | §2.2 |
 | `Error` / `LlmError` / `BoxError` | `error.rs` | 错误分类 | §2.2 |
 | `Failure` | `error.rs` | 错误 + 上下文快照 | §2.2 |
-| `Llm` / `ChatRequest` / `ModelParams` / `Chunk` / `LlmStream` | `llm/mod.rs` | 模型接口与采样参数聚合 | §4.1 |
+| `Llm` / `ChatRequest` / `ModelParams` / `Chunk` / `LlmStream` | `llm/mod.rs` | 模型接口与采样参数聚合（含 `extra` 端点专有键透传、`RESERVED_WIRE_KEYS` / `validate_extra`） | §4.1、§4.2 |
 | `OpenAi` | `llm/openai.rs` | 内置 OpenAI 兼容客户端 | §4.5 |
 | `Tool` / `ToolResult` / `ImageData` | `tool.rs` | 单个工具契约 | §5.1 |
 | `ToolExecutor` / `Toolbox` | `tool.rs` | 工具分发 | §5.1 |
@@ -1619,6 +1637,7 @@ tool / hook / input / context
 14. **「问人」不是一个状态，是运行结束的一个原因**（§3.2、§5.3）：工具把 `ExternalInputRequest` 放进 `ToolResult.request` 返回，内核就收尾；`Outcome::Stopped { reason: NeedsInput, request }` 把"要问什么"带走，宿主补答复再起一次运行。内核里没有挂起队列、没有恢复游标、没有 pending 状态机。
 15. **社区约定只进「发现」，不进「执行」**（§5.6）：技能按 `.agents/skills` → `~/.agents/skills` 动态发现，MCP 按 `.agents/mcp.json` → `~/.agents/mcp.json` 读清单，同名项目覆盖用户并可扩展目录；技能资源基准路径给在回执里，读取权限仍由宿主 `FileState` 决定，MCP 客户端运行时留给生态包。
 16. **采样参数走一个聚合结构 `ModelParams`**（§4.1、§4.2）：七个生成参数类型化挂在 `ChatRequest.params`，`Agent::params(ModelParams)` 是唯一聚合 builder，不堆七个散方法、不用 `serde_json::Value` 当万能载荷；`None`/空集合即省略 wire 键，默认请求体与旧版逐键等价。CLI 的 `RATOM_THINKING` / `RATOM_MAX_TOKENS` 只是命令行进程的环境变量入口，不进入库的配置优先级契约。
+17. **`ModelParams.extra` 是 `any` 载荷红线的唯一窄口径例外**（§4.2、`AGENTS.md` §2）：真机对照（2026-12-26，Ollama `0.40.25`，本机纯 CPU，模型 `minicpm-v4.6:latest` 与 `qwen3.5:2b`，同一真图 `/tmp/bega-ai/a_Q版.jpg` 与固定提问，先热身再计时）确认：OpenAI 兼容 `/v1/chat/completions` 通道上 `enable_thinking:false` 与顶层 `think:false` 都不能清空 reasoning——Ollama 官方 OpenAI 兼容文档的 `/v1/chat/completions` 支持字段表不含 `think` 与 `enable_thinking`，`think` 是原生 `/api/chat` 与 `/v1/responses` 的键（原生 `/api/chat` 传 `think:false` 实测 reasoning=0）；`/v1` 记载的思考控制是 `reasoning_effort` / `reasoning.effort`，对仅支持布尔开关的模型 `"none"` 映射为 `false`。经 `extra` 透传 `{"reasoning_effort":"none"}` 后两个模型 reasoning 均为 0、content 非空且含只有看图才能说出的细节：minicpm 热缓存配对 5.91s/232 字 reasoning/159 completion tokens → 1.17s/0 字/31 tokens；qwen3.5:2b 46.14s/658 字/400 tokens 截断（content 0）→ 5.25s/0 字/45 tokens。为避免每接一个厂商或版本专有键就给内核加一个类型化字段，新增 `extra: BTreeMap<String, serde_json::Value>`，经 `#[serde(flatten)]` 平铺为请求体顶层键。边界：① 仅请求体顶层键（含端点专有键与尚未类型化的标准扩展如 `reasoning_effort`），不承载业务参数、不做嵌套载荷；② 14 个保留键（与 `WireRequest` 字段一一对应）与空键在发请求前由 `validate_extra` 本地拒绝（`LlmError::Protocol`），禁止覆盖或重复；③ 默认空 map 不产生任何 wire 键，请求体与决策 16 之前逐键等价（单测守护键集合）；④ CLI 经 `RATOM_EXTRA_JSON` 传入，非法 JSON / 非对象 / 空对象 / 保留键一律 exit 1 并给中英双语下一步，不静默忽略——静默丢掉关思考键会让纯 CPU 上的用户白等一次无界思考。`RATOM_THINKING=0` 仍只表示省略 `enable_thinking`，不自动改写任何键；`extra` 只负责原样送达，键是否生效由端点/版本/模型决定，不把任一厂商键写成所有端点的通用开关。是否把 `reasoning_effort` 提升为类型化字段，待第二个端点的证据出现后另开决策，本决策不提前泛化。
 
 ## 十二、怎么验证
 
@@ -1626,7 +1645,7 @@ tool / hook / input / context
 
 1. **协议层单元测试**（`llm/sse.rs`、`llm/openai.rs`）
    - `sse` 解码器：分片边界（跨 chunk 行、CRLF、多字节字符切断、注释行、`[DONE]`）、单行超 1 MiB 被拒、上限内的长行仍可解码。
-   - `openai` 累积器与请求构建：工具调用增量按 index 合并、`id/name` 覆盖、`arguments` 追加、`finish_reason` 不被尾帧清空、usage 尾帧、refusal、`reasoning_content` / `reasoning` 双字段、`enable_thinking` 开关、`echo_reasoning` 开关、消息线格式映射；`ModelParams` 全缺省时七个新键全部省略、显式设置时按名序列化（`stop` 为空省略）、非有限浮点参数在发送前报 `LlmError::Protocol`。
+   - `openai` 累积器与请求构建：工具调用增量按 index 合并、`id/name` 覆盖、`arguments` 追加、`finish_reason` 不被尾帧清空、usage 尾帧、refusal、`reasoning_content` / `reasoning` 双字段、`enable_thinking` 开关、`echo_reasoning` 开关、消息线格式映射；`ModelParams` 全缺省时七个新键全部省略、显式设置时按名序列化（`stop` 为空省略）、非有限浮点参数在发送前报 `LlmError::Protocol`；`extra` 键平铺到请求体顶层且不出现嵌套 `extra`、空 map 时请求体键集合与旧版逐键等价、14 个保留键与空键在发送前本地报 `LlmError::Protocol`。
 
 2. **内核 golden 测试**（`agent.rs`）：mock `Llm` 返回脚本化 `Chunk` 序列（`futures::stream::iter`），断言：
    - 事件序列与 §3.6 基线逐项一致；
@@ -1644,7 +1663,7 @@ tool / hook / input / context
 
 4. **集成测试**
    - `tests/session_persistence.rs`：用脚本化 `Llm` 跑两轮会话，断言 JSONL 只增量落盘、system 不重复、`reasoning` 被剥离。
-   - `tests/cli.rs`：起本机回环 HTTP 服务，运行 `ratom` 二进制并断言工作目录 `AGENTS.md` 被作为 `system` 消息注入。
+   - `tests/cli.rs`：起本机回环 HTTP 服务，运行 `ratom` 二进制并断言工作目录 `AGENTS.md` 被作为 `system` 消息注入；`RATOM_EXTRA_JSON` 成功时厂商键平铺进请求体，非法 JSON / 非对象 / 空对象 / 保留键四类配置错误 exit 1 且 stderr 含双语指引。
    - `tests/live.rs`：仅在设置了 `RATOM_BASE_URL` 时请求真实 OpenAI 兼容端点并断言流式输出，未设置时直接跳过。
 
 5. **诊断探针**（`tests/wait_probe.rs`，两个 `#[ignore]` 测试）：对比 `Child::wait()` 与 `try_wait` 轮询在多 runtime 并发 / 单 runtime 串行下的耗时，用来验证 §3.5「子进程等待」的结论；默认不跑，`cargo test --test wait_probe -- --ignored --nocapture` 手动执行。

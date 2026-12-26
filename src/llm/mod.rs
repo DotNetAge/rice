@@ -5,25 +5,69 @@ pub mod openai;
 #[cfg(feature = "openai")]
 mod sse;
 
+use std::collections::BTreeMap;
 use std::pin::Pin;
 
 use async_trait::async_trait;
 use futures::Stream;
+use serde_json::Value;
 
 use crate::context::RunCx;
 use crate::error::LlmError;
 use crate::message::{Message, ToolCallDelta, ToolSpec, Usage};
+
+/// 请求体中已由类型化字段占用、禁止经 [`ModelParams::extra`] 覆盖或重复的顶层键。
+///
+/// 与 `src/llm/openai.rs` 的 `WireRequest` 字段一一对应；新增类型化 wire 字段时必须同步加入。
+pub const RESERVED_WIRE_KEYS: &[&str] = &[
+    "model",
+    "messages",
+    "tools",
+    "temperature",
+    "stream",
+    "stream_options",
+    "enable_thinking",
+    "max_tokens",
+    "top_p",
+    "top_k",
+    "seed",
+    "stop",
+    "presence_penalty",
+    "frequency_penalty",
+];
+
+/// 校验 [`ModelParams::extra`]：键非空，且不得与类型化 wire 字段（[`RESERVED_WIRE_KEYS`]）冲突。
+///
+/// 只做本地校验、不发请求；冲突时返回 [`LlmError::Protocol`]，错误信息可直接给宿主阅读。
+pub fn validate_extra(extra: &BTreeMap<String, Value>) -> Result<(), LlmError> {
+    for key in extra.keys() {
+        if key.is_empty() {
+            return Err(LlmError::Protocol(
+                "ModelParams.extra 不允许空字符串键".to_string(),
+            ));
+        }
+        if RESERVED_WIRE_KEYS.contains(&key.as_str()) {
+            return Err(LlmError::Protocol(format!(
+                "ModelParams.extra 不能包含保留键 `{key}`：该顶层键已由类型化字段占用，\
+                 请改用对应的 ModelParams 字段或 Agent builder，避免覆盖或在请求体里重复发送"
+            )));
+        }
+    }
+    Ok(())
+}
 
 #[cfg(feature = "openai")]
 pub use openai::OpenAi;
 
 /// 采样与生成参数（与 `temperature` 同级，挂在 [`ChatRequest`] 上）。
 ///
-/// 全部字段类型化；`None`（`stop` 为空向量）表示不设置，线格式里对应键整个省略，
+/// 除 `extra` 外全部字段类型化；`None`（`stop` 为空向量）表示不设置，线格式里对应键整个省略，
 /// 严格 OpenAI 端点不会收到未知或空值字段。默认值等于「一个参数都没设」，
 /// 此时请求体与旧版逐键等价。
 ///
-/// 不使用 `serde_json::Value` 充当万能载荷：每个字段的类型与线格式都在编译期固定。
+/// 不使用 `serde_json::Value` 充当万能载荷：类型化字段的类型与线格式都在编译期固定。
+/// 唯一窄口径例外是 [`ModelParams::extra`]（见该字段文档与 `AGENTS.md` §2、`DESIGN.md` 决策 17），
+/// 仅用于透传端点专有、尚无类型化字段的顶层键，且受保留键黑名单约束。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelParams {
     /// 生成 token 数上限；`None` 时不发 `max_tokens`。
@@ -40,6 +84,17 @@ pub struct ModelParams {
     pub presence_penalty: Option<f32>,
     /// 频率惩罚；`None` 时不发 `frequency_penalty`。
     pub frequency_penalty: Option<f32>,
+    /// 端点专有顶层键透传通道（**窄口径 `any` 例外**，见 `AGENTS.md` §2 与 `DESIGN.md` 决策 17）。
+    ///
+    /// 键是请求体顶层的端点专有/未类型化键（如 Ollama `/v1` 的 `reasoning_effort`、
+    /// 原生 `/api/chat` 的 `think`、`keep_alive`、`options`），值为任意 JSON；
+    /// 序列化时与类型化字段**平铺在同一层级**，不会嵌套在 `extra` 对象里。
+    /// 键是否被端点识别取决于端点与通道，本层只负责原样透传与保留键校验。
+    ///
+    /// 默认空 map：不产生任何 wire 键，请求体与旧版逐键等价（不发空对象）。
+    /// 保留键（[`RESERVED_WIRE_KEYS`]）禁止出现，否则发送前本地返回 `LlmError::Protocol`。
+    /// 这不是业务参数的万能载荷：只用于尚无类型化字段的端点专有协议键。
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// 一轮模型请求。

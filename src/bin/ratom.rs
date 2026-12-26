@@ -6,13 +6,14 @@
 //! 最小选项解析只识别 `-i/--image <path>`（可重复）与 `-f/--file <path>`（可重复）；
 //! 无法识别的参数仍按旧规则用单个空格拼成问题文本。`--` 之后的所有参数一律是问题文本。
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ratom::{
-    Agent, Bash, Event, ModelParams, Outcome, TOOL_RESULT_MAX_CHARS, TRUNCATE_MARKER,
-    TRUNCATE_MARKER_EN, truncate_middle,
+    Agent, Bash, Event, ModelParams, Outcome, RESERVED_WIRE_KEYS, TOOL_RESULT_MAX_CHARS,
+    TRUNCATE_MARKER, TRUNCATE_MARKER_EN, truncate_middle,
 };
 use serde_json::Value;
 
@@ -53,19 +54,29 @@ async fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    println!("{}{question}", pick(zh, "问题: ", "Question: "));
-    print!("{}", pick(zh, "思考: ", "Thinking: "));
-    let _ = std::io::stdout().flush();
-
+    // 环境变量在打印问题行、发起网络请求之前解析；配置错误直接 exit 1，不静默丢弃。
     // RATOM_THINKING：只有显式的 0/false/off 关闭；未设置、空串或其它取值都保持默认开启。
     let thinking_on = thinking_from_env(std::env::var("RATOM_THINKING").ok().as_deref());
     // RATOM_MAX_TOKENS：正整数才生效；空、0、负数、小数、溢出等非法值视为未设置。
     let max_tokens = max_tokens_from_env(std::env::var("RATOM_MAX_TOKENS").ok().as_deref());
+    // RATOM_EXTRA_JSON：端点专有顶层键透传；非法 JSON / 非对象 / 空对象 / 保留键一律 exit 1。
+    let extra = match extra_json_from_env(std::env::var("RATOM_EXTRA_JSON").ok().as_deref()) {
+        Ok(extra) => extra,
+        Err(err) => {
+            eprintln!("{}", extra_json_error_text(zh, &err));
+            return ExitCode::from(1);
+        }
+    };
 
     let mut params = ModelParams::default();
     if let Some(max_tokens) = max_tokens {
         params.max_tokens = Some(max_tokens);
     }
+    params.extra = extra;
+
+    println!("{}{question}", pick(zh, "问题: ", "Question: "));
+    print!("{}", pick(zh, "思考: ", "Thinking: "));
+    let _ = std::io::stdout().flush();
 
     let mut agent = Agent::ask(question)
         .tool(Bash::new())
@@ -266,6 +277,104 @@ fn max_tokens_from_env(raw: Option<&str>) -> Option<u32> {
         return None;
     }
     raw.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+/// `RATOM_EXTRA_JSON` 配置错误的中英双语原因（CLI 层文案，不套用 `LlmError` 的协议错误前缀）。
+#[derive(Debug)]
+struct ExtraJsonError {
+    zh: String,
+    en: String,
+}
+
+/// `RATOM_EXTRA_JSON` 解析：必须是**非空 JSON 对象**，键为端点专有顶层参数，值为任意 JSON。
+///
+/// 与 `RATOM_MAX_TOKENS` 的静默忽略不同，这里的任何配置错误都返回 `Err`，由 main 以 exit 1
+/// 终止——静默丢掉关思考键会让用户在纯 CPU 上白等一次无界思考。
+///
+/// - 未设置或空字符串：视为未设置，返回空 map（等价于不发任何额外键）。
+/// - 非法 JSON、顶层不是对象、空对象 `{}`、含保留键或空键：返回 `Err`（中英双语）。
+///
+/// 保留键名单与库发送前校验共用 [`RESERVED_WIRE_KEYS`] 这一份常量；库的 `validate_extra`
+/// 仍在真正构造请求体时兜底返回 `LlmError::Protocol`。
+fn extra_json_from_env(raw: Option<&str>) -> Result<BTreeMap<String, Value>, ExtraJsonError> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(BTreeMap::new());
+    };
+
+    let value: Value = serde_json::from_str(raw).map_err(|e| ExtraJsonError {
+        zh: format!("RATOM_EXTRA_JSON 不是合法 JSON：{e}"),
+        en: format!("RATOM_EXTRA_JSON is not valid JSON: {e}"),
+    })?;
+    let Some(obj) = value.as_object() else {
+        return Err(ExtraJsonError {
+            zh: "RATOM_EXTRA_JSON 必须是 JSON 对象，例如 {\"reasoning_effort\":\"none\"}；数组、字符串、数字、布尔或 null 都不接受".to_string(),
+            en: "RATOM_EXTRA_JSON must be a JSON object, e.g. {\"reasoning_effort\":\"none\"}; arrays, strings, numbers, booleans and null are not accepted".to_string(),
+        });
+    };
+    if obj.is_empty() {
+        return Err(ExtraJsonError {
+            zh: "RATOM_EXTRA_JSON 是空对象 {}：没有任何透传键。在本机 Ollama 的 /v1/chat/completions 上关闭思考请传 {\"reasoning_effort\":\"none\"}".to_string(),
+            en: "RATOM_EXTRA_JSON is an empty object {}: nothing to pass through. To disable thinking on Ollama's /v1/chat/completions, pass {\"reasoning_effort\":\"none\"}".to_string(),
+        });
+    }
+
+    let mut extra = BTreeMap::new();
+    for (key, value) in obj {
+        if key.is_empty() {
+            return Err(ExtraJsonError {
+                zh: "RATOM_EXTRA_JSON 不允许空字符串键".to_string(),
+                en: "RATOM_EXTRA_JSON does not allow empty-string keys".to_string(),
+            });
+        }
+        if RESERVED_WIRE_KEYS.contains(&key.as_str()) {
+            return Err(ExtraJsonError {
+                zh: format!(
+                    "RATOM_EXTRA_JSON 不能包含保留键 `{key}`：该顶层键已由类型化字段占用，\
+                     请改用对应的 ModelParams 字段或 Agent builder，避免覆盖或在请求体里重复发送"
+                ),
+                en: format!(
+                    "RATOM_EXTRA_JSON must not contain reserved key `{key}`: this top-level key is \
+                     already owned by a typed field; use the corresponding ModelParams field or Agent \
+                     builder instead to avoid overriding or duplicating wire keys"
+                ),
+            });
+        }
+        extra.insert(key.clone(), value.clone());
+    }
+    Ok(extra)
+}
+
+/// `RATOM_EXTRA_JSON` 配置错误的中英双语终端提示：两种语言都打印，`zh` 只决定先后顺序。
+fn extra_json_error_text(zh: bool, err: &ExtraJsonError) -> String {
+    let guide_zh = "RATOM_EXTRA_JSON 必须是一个非空 JSON 对象，键是端点专有顶层参数\
+（如 Ollama /v1 的 reasoning_effort，原生 /api/chat 的 think、keep_alive、options），值为任意 JSON；\n\
+model/messages/tools/temperature/stream/stream_options/enable_thinking 及七个采样参数键是保留键，\
+不能经此覆盖或重复。\n\
+在本机 Ollama 0.40.25 的 OpenAI 兼容 /v1/chat/completions 上关闭思考（已验）：\n\
+  RATOM_EXTRA_JSON='{\"reasoning_effort\":\"none\"}'\n\
+注意：RATOM_THINKING=0 只是省略 enable_thinking；Ollama 原生 /api/chat 的 think:false 在 \
+/v1/chat/completions 上不被识别（实测 reasoning 仍非空），不要把它当作 /v1 的关思考开关。";
+    let guide_en = "RATOM_EXTRA_JSON must be a non-empty JSON object whose keys are endpoint-specific \
+top-level parameters (e.g. Ollama /v1 reasoning_effort, or native /api/chat think, keep_alive, options) \
+and whose values are arbitrary JSON;\n\
+model/messages/tools/temperature/stream/stream_options/enable_thinking and the seven sampling keys are \
+reserved and cannot be overridden or duplicated here.\n\
+To disable thinking on Ollama 0.40.25's OpenAI-compatible /v1/chat/completions (verified):\n\
+  RATOM_EXTRA_JSON='{\"reasoning_effort\":\"none\"}'\n\
+Note: RATOM_THINKING=0 only omits enable_thinking; the native /api/chat think:false key is NOT recognized \
+by /v1/chat/completions (reasoning stayed non-empty in testing), so do not use it as the /v1 switch.";
+
+    if zh {
+        format!(
+            "错误: {}\n{}\n\nError: {}\n{}",
+            err.zh, guide_zh, err.en, guide_en
+        )
+    } else {
+        format!(
+            "Error: {}\n{}\n\n错误: {}\n{}",
+            err.en, guide_en, err.zh, guide_zh
+        )
+    }
 }
 
 /// 终端文案按语言二选一；与模型面文案共用 `RATOM_LANG` 开关。
@@ -518,6 +627,67 @@ mod tests {
         assert_eq!(max_tokens_from_env(Some("3.0")), None);
         assert_eq!(max_tokens_from_env(Some("abc")), None);
         assert_eq!(max_tokens_from_env(Some("99999999999999999999999")), None);
+    }
+
+    #[test]
+    fn extra_json_env_unset_or_empty_is_empty_map() {
+        assert!(extra_json_from_env(None).unwrap().is_empty());
+        assert!(extra_json_from_env(Some("")).unwrap().is_empty());
+        assert!(extra_json_from_env(Some("   ")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn extra_json_env_accepts_object_with_any_json_values() {
+        let map = extra_json_from_env(Some(
+            r#"{"think":false,"keep_alive":"5m","options":{"num_ctx":2048}}"#,
+        ))
+        .unwrap();
+        assert_eq!(map["think"], serde_json::json!(false));
+        assert_eq!(map["keep_alive"], serde_json::json!("5m"));
+        assert_eq!(map["options"]["num_ctx"], serde_json::json!(2048));
+    }
+
+    #[test]
+    fn extra_json_env_rejects_invalid_json_and_non_object() {
+        assert!(extra_json_from_env(Some("{not json")).is_err());
+        for raw in ["[1,2]", "\"string\"", "42", "true", "null"] {
+            assert!(
+                extra_json_from_env(Some(raw)).is_err(),
+                "非对象应被拒绝: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_json_env_rejects_empty_object() {
+        let err = extra_json_from_env(Some("{}")).unwrap_err();
+        assert!(err.zh.contains("空对象"), "应说明是空对象: {}", err.zh);
+        assert!(
+            err.en.contains("empty object"),
+            "英文原因也要给出: {}",
+            err.en
+        );
+    }
+
+    #[test]
+    fn extra_json_env_rejects_reserved_keys() {
+        for raw in [
+            r#"{"model":"x"}"#,
+            r#"{"enable_thinking":false}"#,
+            r#"{"max_tokens":32}"#,
+            r#"{"stop":["\n"]}"#,
+        ] {
+            let err = extra_json_from_env(Some(raw)).unwrap_err();
+            assert!(
+                err.zh.contains("保留键") && err.en.contains("reserved key"),
+                "保留键应中英双语拒绝: {raw} -> {} / {}",
+                err.zh,
+                err.en
+            );
+        }
+        // 厂商/端点专有键不在黑名单，允许（是否被端点识别由端点决定）。
+        assert!(extra_json_from_env(Some(r#"{"think":false}"#)).is_ok());
+        assert!(extra_json_from_env(Some(r#"{"reasoning_effort":"none"}"#)).is_ok());
     }
 
     #[test]

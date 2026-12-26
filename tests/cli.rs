@@ -151,7 +151,8 @@ fn mock_cli(dir: &PathBuf, base_url: &str) -> Command {
         .env("RATOM_MODEL", "test-model")
         .env("RATOM_API_KEY", "test-key")
         .env_remove("RATOM_THINKING")
-        .env_remove("RATOM_MAX_TOKENS");
+        .env_remove("RATOM_MAX_TOKENS")
+        .env_remove("RATOM_EXTRA_JSON");
     cmd
 }
 
@@ -318,5 +319,150 @@ async fn cli_non_utf8_file_exits_one_with_guidance() {
     assert!(
         stderr.contains("UTF-8") && stderr.contains("-i/--image"),
         "非 UTF-8 应报错并指引 -i/--image: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn cli_extra_json_flattens_vendor_key_into_request_body() {
+    let (base_url, server) = spawn_mock_llm("ok").await;
+    let dir = temp_dir("extra-ok");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let run_dir = dir.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        mock_cli(&run_dir, &base_url)
+            .arg("hi")
+            .env("RATOM_THINKING", "0")
+            .env("RATOM_EXTRA_JSON", r#"{"think":false,"keep_alive":"5m"}"#)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let req = server.await.unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "CLI 应正常退出: {stdout}");
+    // 平铺在顶层，且不是嵌套在 extra 对象里。
+    assert!(
+        req.contains("\"think\":false"),
+        "RATOM_EXTRA_JSON 的 think 应平铺进请求体: {req}"
+    );
+    assert!(
+        req.contains("\"keep_alive\":\"5m\""),
+        "keep_alive 应平铺进请求体: {req}"
+    );
+    assert!(!req.contains("\"extra\""), "不得出现嵌套 extra 键: {req}");
+    // RATOM_THINKING=0 仍然只是省略 enable_thinking，不发 false。
+    assert!(
+        !req.contains("enable_thinking"),
+        "RATOM_THINKING=0 不应发送 enable_thinking: {req}"
+    );
+}
+
+#[tokio::test]
+async fn cli_extra_json_invalid_json_exits_one_with_guidance() {
+    let dir = temp_dir("extra-bad-json");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let run_dir = dir.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        mock_cli(&run_dir, "http://127.0.0.1:1/v1")
+            .arg("hi")
+            .env("RATOM_EXTRA_JSON", "{not-json")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("RATOM_EXTRA_JSON") && stderr.contains("reasoning_effort"),
+        "非法 JSON 应 exit 1 并给出 reasoning_effort 示例: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn cli_extra_json_non_object_exits_one() {
+    let dir = temp_dir("extra-array");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let run_dir = dir.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        mock_cli(&run_dir, "http://127.0.0.1:1/v1")
+            .arg("hi")
+            .env("RATOM_EXTRA_JSON", "[1,2,3]")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("JSON 对象"),
+        "数组应被拒绝并说明必须是对象: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn cli_extra_json_empty_object_exits_one() {
+    let dir = temp_dir("extra-empty");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let run_dir = dir.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        mock_cli(&run_dir, "http://127.0.0.1:1/v1")
+            .arg("hi")
+            .env("RATOM_EXTRA_JSON", "{}")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("空对象") && stderr.contains("reasoning_effort"),
+        "空对象应 exit 1 并给出 reasoning_effort 示例: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn cli_extra_json_reserved_key_exits_one() {
+    let dir = temp_dir("extra-reserved");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let run_dir = dir.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        mock_cli(&run_dir, "http://127.0.0.1:1/v1")
+            .arg("hi")
+            .env("RATOM_EXTRA_JSON", r#"{"model":"evil"}"#)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("保留键") && stderr.contains("model"),
+        "保留键 model 应被拒绝并点名: {stderr}"
     );
 }

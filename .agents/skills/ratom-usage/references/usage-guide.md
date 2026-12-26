@@ -8,23 +8,23 @@ updated: 2026-12-26
 - 四、Outcome 两态 [L86-L105]
 - 五、失败与错误 [L107-L128]
 - 六、消息与上下文构造 [L130-L144]
-- 七、模型配置 [L146-L223]
-  - 采样与生成参数（`ModelParams`） [L164-L223]
-- 八、工具接入 [L225-L266]
-- 九、事件 [L268-L297]
-- 十、会话 [L299-L317]
-- 十一、停下来问人 [L319-L340]
-- 十二、取消 [L342-L356]
-- 十三、控制平面 Registry [L358-L375]
-- 十四、技能与 MCP 清单 [L377-L429]
-  - 默认发现（native） [L379-L392]
-  - 自定义来源 [L394-L425]
-  - MCP 清单 [L427-L429]
-- 十五、常见坑 [L431-L439]
-- 十六、WASM [L441-L447]
-- 十七、范围边界 [L449-L454]
-- 十八、模型面文案 [L456-L469]
-- 十九、配套示例 [L471-L497]
+- 七、模型配置 [L146-L243]
+  - 采样与生成参数（`ModelParams`） [L164-L243]
+- 八、工具接入 [L245-L286]
+- 九、事件 [L288-L317]
+- 十、会话 [L319-L337]
+- 十一、停下来问人 [L339-L360]
+- 十二、取消 [L362-L376]
+- 十三、控制平面 Registry [L378-L395]
+- 十四、技能与 MCP 清单 [L397-L449]
+  - 默认发现（native） [L399-L412]
+  - 自定义来源 [L414-L445]
+  - MCP 清单 [L447-L449]
+- 十五、常见坑 [L451-L460]
+- 十六、WASM [L462-L468]
+- 十七、范围边界 [L470-L475]
+- 十八、模型面文案 [L477-L490]
+- 十九、配套示例 [L492-L518]
 
 # Ratom 使用指南
 
@@ -77,7 +77,7 @@ ratom = { version = "0.1.0", default-features = false }
 | `.on_event(fn(Event))` | 订阅事件；重复调用只保留最后一个闭包 |
 | `.value(T)` | 注入任意 `Send + Sync` 值，以类型为键，工具/钩子内 `cx.get::<T>()` 取 |
 | `.model/.base_url/.api_key/.temperature/.timeout/.max_iterations/.thinking/.echo_reasoning` | 模型与循环参数 |
-| `.params(ModelParams)` | 聚合设置采样/生成参数：`max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`；整体替换，缺省字段在线格式中省略，见[第七节](#七模型配置) |
+| `.params(ModelParams)` | 聚合设置采样/生成参数：`max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`，以及端点专有顶层键透传 `extra`；整体替换，缺省字段在线格式中省略，见[第七节](#七模型配置) |
 | `.llm(impl Llm)` | 自定义模型客户端 |
 | `.registry(Registry)` | 注入控制平面（`control`），运行即登记 |
 | `.run_id(id)` | 指定本次运行 ID，默认自动生成 `rt-<16 hex>` |
@@ -158,16 +158,18 @@ Message::images(vec![/* Part::Image */]); // 图片通道：本轮工具产出�
 | 最大思考轮数 | `30` | `.max_iterations(...)` |
 | 思考模式 | 开启 | `.thinking(...)` |
 | 回传推理内容 | 开启 | `.echo_reasoning(...)` |
-| 生成上限 / 采样 / 停止序列 | 全部不发送（`ModelParams::default()`） | `.params(...)`，见下 |
+| 生成上限 / 采样 / 停止序列 / 端点专有键 | 全部不发送（`ModelParams::default()`，`extra` 为空 map） | `.params(...)`，见下 |
 
 `timeout` 是单次模型请求的上限，不是整次运行的墙钟上限；工具超时由工具自己管（`Bash` 默认 120s）。严格端点（DeepSeek 一类）用 `.echo_reasoning(false)` 关闭推理内容回传。
 
 ### 采样与生成参数（`ModelParams`）
 
-七个参数类型化聚合在 `ChatRequest.params`，只有一个 builder 入口 `.params(ModelParams)`；不提供七个散方法，也不用 `serde_json::Value` 当万能载荷。`None`（`stop` 为空向量）表示不设置，线格式里对应键整个省略，因此默认参数下请求体与旧版逐键等价，严格 OpenAI 端点不会收到未知字段：
+七个采样参数类型化聚合在 `ChatRequest.params`，只有一个 builder 入口 `.params(ModelParams)`；不提供七个散方法。`None`（`stop` 为空向量）表示不设置，线格式里对应键整个省略，因此默认参数下请求体与旧版逐键等价，严格 OpenAI 端点不会收到未知字段：
 
 ```rust
+use std::collections::BTreeMap;
 use ratom::{Agent, ModelParams};
+use serde_json::json;
 
 let params = ModelParams {
     max_tokens: Some(32),          // 生成 token 上限；None 不发 max_tokens
@@ -177,6 +179,12 @@ let params = ModelParams {
     stop: vec!["\n".to_string()],   // 停止序列；空 Vec 不发 stop（线格式为数组）
     presence_penalty: Some(0.0),
     frequency_penalty: Some(0.0),
+    // 端点专有/未类型化顶层键透传；默认空 map，不发任何额外键。
+    // 下例是 Ollama 0.40.25 的 /v1/chat/completions 实测有效的关思考键；
+    // 原生 /api/chat 用的是 think:false，二者不要混用到同一通道。
+    extra: BTreeMap::from([
+        ("reasoning_effort".to_string(), json!("none")),
+    ]),
 };
 
 let out = Agent::ask("用一句话介绍 Rust")
@@ -185,10 +193,22 @@ let out = Agent::ask("用一句话介绍 Rust")
     .await?;
 ```
 
-- 参数随每个 `ChatRequest` 发给内置 `OpenAi`；注入自定义 `Llm` 时也能从 `req.params` 读到。
+- 参数随每个 `ChatRequest` 发给内置 `OpenAi`；注入自定义 `Llm` 时也能从 `req.params` 读到（含 `extra`）。
 - `top_k` 不是 OpenAI 官方 `/chat/completions` 字段，严格官方端点可能以未知字段返回 400；默认 `None` 不发送，只有目标端点确认支持时再设置。
 - `top_p` / 惩罚项的取值范围以目标端点校验为准；内核只在发送前拒绝无法编码为 JSON 数字的非有限浮点（`NaN` / 无穷大）。
-- 库本身不读取 `RATOM_THINKING` / `RATOM_MAX_TOKENS` 环境变量；这两个变量是自带 CLI 的进程级开关，见 [../CLI.md](../CLI.md)。
+
+#### 端点专有键透传（`extra`）
+
+`extra: BTreeMap<String, serde_json::Value>` 是「不用 `serde_json::Value` 当万能载荷」红线的唯一窄口径例外，只用于**端点专有或尚未类型化的请求体顶层键**（如 Ollama `/v1` 的 `reasoning_effort`，原生 `/api/chat` 的 `think`、`keep_alive`、`options`）：
+
+- 键会**平铺**到请求体顶层，与 `model` / `temperature` 等同级，不会嵌套成 `"extra": {...}`；`BTreeMap` 保证键序确定。
+- 默认空 map 不产生任何键，请求体与旧版逐键等价（不会多发 `"extra":{}`）。
+- 14 个保留键（`model` / `messages` / `tools` / `temperature` / `stream` / `stream_options` / `enable_thinking` / `max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`）和空字符串键禁止放进 `extra`；冲突在发请求前本地返回 `LlmError::Protocol`，不会覆盖或重复发送。
+- 端点是否识别这些键由宿主按目标端点负责；不识别时是忽略还是 400 取决于端点。
+
+> 思考开关随端点/通道而不同：`.thinking(false)` 只是**省略** `enable_thinking` 键，不会自动写入任何厂商键。2026-12-26 在本机 Ollama `0.40.25` 真图实测：`/v1/chat/completions` 上 `think:false`（原生 `/api/chat` 的键）与 `enable_thinking:false` 都没能清空 reasoning；该端点的有效开关是 `reasoning_effort:"none"`，可经 `extra` 透传。实测数字与端点差异见 [../CLI.md](../CLI.md)「端点专有键与思考开关」。
+
+- 库本身不读取 `RATOM_THINKING` / `RATOM_MAX_TOKENS` / `RATOM_EXTRA_JSON` 环境变量；这三个变量是自带 CLI 的进程级开关（`RATOM_EXTRA_JSON` 解析为 `ModelParams.extra`），见 [../CLI.md](../CLI.md)。
 
 内置 OpenAI 兼容客户端：
 
@@ -438,6 +458,7 @@ let out = Agent::ask("按技能给出的步骤做事")
 5. 问人之后不要重发原问题：补 `Message::tool(&req.tool_call_id, …)` 再 `Agent::resume(…)`。
 6. 严格端点（DeepSeek 一类）对 tool 配对敏感，别绕过内核自己拼请求。
 7. `.registry(...)` 注入后要自己 `unregister`，否则条目会一直留在表里。
+8. `RATOM_THINKING=0` / `.thinking(false)` 只是**省略** `enable_thinking`，不等于所有端点都停止思考。2026-12-26 本机 Ollama `0.40.25` 实测：`/v1/chat/completions` 上 `enable_thinking:false` 与顶层 `think:false`（后者是原生 `/api/chat` 的键）都未清空 reasoning；该 `/v1` 端点的有效开关是 `reasoning_effort:"none"`，经 `ModelParams.extra`（CLI：`RATOM_EXTRA_JSON='{"reasoning_effort":"none"}'`）发送后 reasoning 归零。不要把「没发 `enable_thinking`」当成「模型没思考」，以 `reasoning_content` 实际为空为准；端点/版本/模型差异见 [../CLI.md](../CLI.md)。
 
 ## 十六、WASM
 
@@ -474,7 +495,7 @@ let out = Agent::ask("…").tool(Bash::new()).use_zh().run().await?;
 | 示例 | 内容 | 运行 |
 |---|---|---|
 | `examples/usage_guide.rs` | 最小循环、事件订阅、工具与终局处理 | `cargo run --example usage_guide` |
-| `examples/model_params.rs` | `ModelParams` 限长、采样参数与 `usage` 打印 | `cargo run --example model_params` |
+| `examples/model_params.rs` | `ModelParams` 限长、采样参数、`extra` 端点专有键透传与 `usage` 打印 | `cargo run --example model_params` |
 | `examples/stream.rs` | 流式打印思考与回答增量 | `cargo run --example stream -- "你好"` |
 | `examples/custom_tool.rs` | 自定义工具与 `cx.get` 取值 | `cargo run --example custom_tool` |
 | `examples/tool_guide.rs` | 参考工具集装配（`Toolkit` / `Preset`） | `cargo run --example tool_guide -- --check` |

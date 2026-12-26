@@ -2218,6 +2218,7 @@ mod tests {
             stop: vec!["\n".to_string()],
             presence_penalty: Some(0.1),
             frequency_penalty: Some(-0.2),
+            extra: Default::default(),
         };
         Agent::ask("hi")
             .params(params.clone())

@@ -1,6 +1,6 @@
 //! OpenAI 兼容 HTTP SSE 客户端：请求体构建、流分片解析与归一化。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,7 +15,7 @@ use crate::agent::{
 use crate::context::RunCx;
 use crate::error::LlmError;
 use crate::llm::sse::{SseDecoder, SseEvent};
-use crate::llm::{ChatRequest, Chunk, Llm, LlmStream, ModelParams};
+use crate::llm::{ChatRequest, Chunk, Llm, LlmStream, ModelParams, validate_extra};
 use crate::message::{Message, Part, Role, ToolCallDelta, Usage};
 use crate::transport::{ByteStream, default_transport};
 
@@ -295,6 +295,9 @@ struct WireRequest {
     presence_penalty: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     frequency_penalty: Option<f32>,
+    /// 端点专有顶层键，平铺进请求体；空 map 不产生任何键（见 [`ModelParams::extra`]）。
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
 }
 
 #[derive(Serialize)]
@@ -402,6 +405,7 @@ fn build_body(
         stop: p.stop.clone(),
         presence_penalty: p.presence_penalty,
         frequency_penalty: p.frequency_penalty,
+        extra: p.extra.clone(),
     };
     serde_json::to_vec(&wire).map_err(|e| LlmError::Protocol(format!("序列化请求失败: {e}")))
 }
@@ -412,6 +416,8 @@ fn build_body(
 /// 因此在本地直接判为协议错误，不把坏请求发出去。数值范围（如 `top_p` 区间、惩罚项区间）
 /// 由各端点定义，内核不替端点裁剪，避免凭假设拒绝端点支持的取值。
 fn validate_params(p: &ModelParams) -> Result<(), LlmError> {
+    // 端点专有透传键先做保留键黑名单校验，冲突时不发请求。
+    validate_extra(&p.extra)?;
     for (name, value) in [
         ("top_p", p.top_p),
         ("presence_penalty", p.presence_penalty),
@@ -545,6 +551,7 @@ struct WireError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::RESERVED_WIRE_KEYS;
     use crate::message::{Role, ToolCall, ToolSpec};
     use serde_json::json;
 
@@ -715,6 +722,7 @@ mod tests {
                 stop: vec!["\n".to_string(), "END".to_string()],
                 presence_penalty: Some(0.0),
                 frequency_penalty: Some(-0.5),
+                extra: Default::default(),
             },
         };
         let v = body_json(&req, false);
@@ -768,6 +776,108 @@ mod tests {
                 "非有限 top_p 应在本地报错，实际: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn extra_keys_are_flattened_to_top_level() {
+        let mut extra = BTreeMap::new();
+        extra.insert("think".to_string(), json!(false));
+        extra.insert("keep_alive".to_string(), json!("5m"));
+        extra.insert("options".to_string(), json!({ "num_ctx": 2048 }));
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            temperature: 0.7,
+            thinking: false,
+            params: ModelParams {
+                extra,
+                ..ModelParams::default()
+            },
+        };
+        let v = body_json(&req, false);
+        // 平铺在请求体顶层，而不是嵌在 extra 对象里。
+        assert_eq!(v["think"], false);
+        assert_eq!(v["keep_alive"], "5m");
+        assert_eq!(v["options"]["num_ctx"], 2048);
+        assert!(v.get("extra").is_none(), "不得出现嵌套 extra 键: {v}");
+        // 既有固定键仍在。
+        assert_eq!(v["model"], "test-model");
+        assert_eq!(v["stream"], true);
+    }
+
+    #[test]
+    fn empty_extra_emits_no_key_and_keeps_legacy_key_set() {
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            temperature: 0.7,
+            thinking: true,
+            params: ModelParams::default(),
+        };
+        let v = body_json(&req, true);
+        assert!(v.get("extra").is_none(), "空 extra 不得产生 extra 键: {v}");
+        // tools 为空被省略；thinking=true 发 enable_thinking；七个参数键全省略。
+        let keys: std::collections::BTreeSet<&str> =
+            v.as_object().unwrap().keys().map(String::as_str).collect();
+        let expected: std::collections::BTreeSet<&str> = [
+            "model",
+            "messages",
+            "temperature",
+            "stream",
+            "stream_options",
+            "enable_thinking",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys, expected, "默认参数下键集合必须与旧版逐键等价: {v}");
+    }
+
+    #[test]
+    fn reserved_extra_keys_are_rejected_before_send() {
+        for reserved in RESERVED_WIRE_KEYS {
+            let mut extra = BTreeMap::new();
+            extra.insert((*reserved).to_string(), json!("override"));
+            let req = ChatRequest {
+                model: "m".into(),
+                messages: vec![Message::user("hi")],
+                tools: vec![],
+                temperature: 0.7,
+                thinking: false,
+                params: ModelParams {
+                    extra,
+                    ..ModelParams::default()
+                },
+            };
+            let err = build_body("m", &req, false, true).unwrap_err();
+            assert!(
+                matches!(&err, LlmError::Protocol(msg) if msg.contains(reserved)),
+                "保留键 `{reserved}` 必须在发送前本地拒绝，实际: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_extra_key_is_rejected() {
+        let mut extra = BTreeMap::new();
+        extra.insert(String::new(), json!(1));
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            temperature: 0.7,
+            thinking: false,
+            params: ModelParams {
+                extra,
+                ..ModelParams::default()
+            },
+        };
+        let err = build_body("m", &req, false, true).unwrap_err();
+        assert!(
+            matches!(err, LlmError::Protocol(_)),
+            "空字符串键必须报 Protocol 错误"
+        );
     }
 
     #[test]
