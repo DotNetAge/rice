@@ -961,7 +961,7 @@ pub trait ToolExecutor: Send + Sync {
 
 ### 同步义务
 
-按 `AGENTS.md` §7 的顺序：`src/` → 测试 → `DESIGN.md` → `TOOL_GUIDE.md` → `.agents/skills/ratom-tool-dev/references/tool-guide.md` → `examples/`。每个新工具的 description 与回执文案都属模型可见契约，需要与 `AGENTS.md` §3 同级审阅。本版必须同步的既有文档点：
+按 `AGENTS.md` §7 的顺序：`src/` → 测试 → `DESIGN.md` → `TOOL_GUIDE.md` → `skills/ratom-tool-dev/references/tool-guide.md` → `examples/`。每个新工具的 description 与回执文案都属模型可见契约，需要与 `AGENTS.md` §3 同级审阅。本版必须同步的既有文档点：
 
 - `DESIGN.md`：2 设计原则（非目标里的「并发调度」「串行语义」→ 改为「单轮只读并发、写类串行」，对齐 §10.4）；3.7（`ToolResult` 三配料、`Tool` / `ToolExecutor` 的 `supports_parallel`、参考工具集指向本文件、`Bash` 参数与文案）；7.3（`regex` / `globset` / `image` 可选依赖与 `tools` feature）；11 已知边界（「单轮串行语义」「默认工具仅 Bash」两条）。
 - `AGENTS.md`：§2 红线（「并发调度」「参考工具集零内核感知/不改 Message」加已拍板的三个例外；feature 清单加入 `tools`）；§3 冻结契约（`Tool::execute` 签名与 `ToolResult` 字段、`Bash` 文案、`TOOL_RESULT_MAX_CHARS`）；§7 CI 门（feature 组合从 5 种扩为含 `tools` 的 6 种，wasm 追加 `--features tools` 检查）；§8 路由表（「15 个」与 PascalCase 旧名改 snake_case 11 个）。

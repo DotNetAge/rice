@@ -1,0 +1,7 @@
+# 技能库分发定位：位置与履历按库内场景豁免
+
+- 识别信号：审查或改动 `ratom/skills/ratom-*`（对 Agent Harness 对外分发的技能库）是否合规时；或有人提出把它们挪回 `.agents/skills/`、补 `notes/` 履历、按 MindX 市场规则升版本时。
+- 结论：这三个技能是 Rust 库随包对外提供的技能库，不归 MindX 技能库管理，因此「项目技能落位 `.agents/skills/<name>/`」「`notes/` 进化履历」「版本号递增」不适用；其余 skill-creator 条款（≤300 行、三段骨架、references frontmatter、≥300 行 references 带行号目录索引、六类噪声清零、引用实存）照常生效。
+- 下次我看到「审查 ratom 技能合规」，我将只按内容条款（自足率/噪声/索引/引用实存/模板可编译/示例自包含）判定，不把 MindX 的位置与履历规则当缺陷报；发现目录索引过期时直接重跑 `mindx/runtime/skills/skill-creator/scripts/gen_reference_toc.py` 并复核幂等；模板类技能必须把每个 Rust 模板抄进 `examples/_tmp.rs` 跑一次 `cargo check --example` 再删，validate 全绿不代表模板能编译（曾因 `Lang` 参数化导致 tool-dev 全部模板过期，usage 取消示例的 `Err(Error::Cancelled)` 也不再匹配 `Failure`）；技能面向外部开发者的 AI 工具，references 必须自带完整可运行程序，禁止让读者去仓库 `examples/*.rs` 抄代码或执行 `cargo run --example`。
+- 语言布局：默认英文三套（`ratom-hook-dev` / `ratom-tool-dev` / `ratom-usage`），中文译本以 `-zh` 后缀区分（同名目录加 `-zh`，frontmatter `name` 与目录同名）。英文版正文/代码/注释/description 全英文，唯一中文是 schema 必填的 `metadata.name_zh`；英文 references 目录段标题为 `## Contents`，用 `gen_reference_toc.py` 重生成时须先把标题临时改回 `## 目录`、生成后再改回 `## Contents`（脚本硬编码 `## 目录`）。因此英文三套在 `mindx skill validate` 下各带两条警告：`trigger-semantic`（只认中文触发词）与 `references-toc`（只认 `## 目录`），属校验器中文启发式误报，`ok` 仍为 true；zh 三套保持零警告。英文代码里的库文案一律用 En pack 原文，Zh pack 只作文字说明、不引中文字面量；改完需抽取英文 references/SKILL 的 Rust 代码块重新编译验证。
+- 指针：`skills/ratom-hook-dev[-zh]`、`skills/ratom-tool-dev[-zh]`、`skills/ratom-usage[-zh]`；`.agents/skills/` 曾存放同名副本，现已移到 `skills/`，`AGENTS.md` / `docs/DESIGN.md` / `docs/DESIGN-TOOLS.md` 的路径引用已同步为 `skills/`。

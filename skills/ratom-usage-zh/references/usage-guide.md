@@ -2,41 +2,44 @@
 updated: 2026-12-26
 ---
 ## 目录
-- 一、引入与 Feature 开关 [L34-L53]
-- 二、入口 [L55-L64]
-- 三、Builder 方法 [L66-L84]
-- 四、Outcome 两态 [L86-L105]
-- 五、失败与错误 [L107-L128]
-- 六、消息与上下文构造 [L130-L144]
-- 七、模型配置 [L146-L243]
-  - 采样与生成参数（`ModelParams`） [L164-L243]
-- 八、工具接入 [L245-L286]
-- 九、事件 [L288-L317]
-- 十、会话 [L319-L337]
-- 十一、停下来问人 [L339-L360]
-- 十二、取消 [L362-L376]
-- 十三、控制平面 Registry [L378-L395]
-- 十四、技能与 MCP 清单 [L397-L449]
-  - 默认发现（native） [L399-L412]
-  - 自定义来源 [L414-L445]
-  - MCP 清单 [L447-L449]
-- 十五、常见坑 [L451-L460]
-- 十六、WASM [L462-L468]
-- 十七、范围边界 [L470-L475]
-- 十八、模型面文案 [L477-L490]
-- 十九、配套示例 [L492-L518]
 
+- 一、引入与 Feature 开关 [L38-L58]
+- 二、入口 [L59-L69]
+- 三、Builder 方法 [L70-L89]
+- 四、Outcome 两态 [L90-L110]
+- 五、失败与错误 [L111-L133]
+- 六、消息与上下文构造 [L134-L149]
+- 七、模型配置 [L150-L248]
+  - 采样与生成参数（`ModelParams`） [L168-L248]
+    - 端点专有键透传（`extra`） [L203-L248]
+- 八、工具接入 [L249-L291]
+- 九、事件 [L292-L322]
+- 十、会话 [L323-L342]
+- 十一、停下来问人 [L343-L365]
+- 十二、取消 [L366-L381]
+- 十三、控制平面 Registry [L382-L400]
+- 十四、技能与 MCP 清单 [L401-L454]
+  - 默认发现（native） [L403-L417]
+  - 自定义来源 [L418-L450]
+  - MCP 清单 [L451-L454]
+- 十五、常见坑 [L455-L465]
+- 十六、WASM [L466-L473]
+- 十七、范围边界 [L474-L480]
+- 十八、模型面文案 [L481-L495]
+- 十九、完整可运行示例 [L496-L703]
+  - 19.1 最小主程序：系统提示、历史、工具、事件、控制平面与终局 [L498-L578]
+  - 19.2 文件会话持久化：`FileSession` 完整实现 [L579-L703]
 # Ratom 使用指南
 
-面向库使用者的完整说明：如何引入、配置、发起运行、读事件、处理终局、问人、取消、登记运行实例。所有 API 以当前 `src/` 为准，可运行示例在 `../examples/usage_guide.rs`。
+面向库使用者的完整说明：如何引入、配置、发起运行、读事件、处理终局、问人、取消、登记运行实例；第十九节给出两个完整可运行程序。
 
-相关文档：项目总览见 [../README.md](../README.md)，命令行见 [../CLI.md](../CLI.md)，工具开发见 [TOOL_GUIDE.md](TOOL_GUIDE.md)，钩子见 [HOOK_GUIDE.md](HOOK_GUIDE.md)，设计取舍见 [DESIGN.md](DESIGN.md)，宿主侧文件会话实现参考见 [DESIGN-SESSION.md](DESIGN-SESSION.md)。
+相关文档（均在 ratom 仓库内）：项目总览见 `README.md`，命令行见 `CLI.md`，工具开发见 `docs/TOOL_GUIDE.md`，钩子见 `docs/HOOK_GUIDE.md`，设计取舍见 `docs/DESIGN.md`，宿主侧文件会话实现参考见 `docs/DESIGN-SESSION.md`。
 
 ## 一、引入与 Feature 开关
 
 ```toml
 [dependencies]
-ratom = "0.1.0"   # 本地开发可改用 path
+ratom = "0.2.1"   # 本地开发可改用 path
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # 宿主自己的异步入口
 serde_json = "1"     # 自定义工具时解析参数
 ```
@@ -50,7 +53,7 @@ serde_json = "1"     # 自定义工具时解析参数
 只要纯循环内核：
 
 ```toml
-ratom = { version = "0.1.0", default-features = false }
+ratom = { version = "0.2.1", default-features = false }
 ```
 
 ## 二、入口
@@ -206,9 +209,9 @@ let out = Agent::ask("用一句话介绍 Rust")
 - 14 个保留键（`model` / `messages` / `tools` / `temperature` / `stream` / `stream_options` / `enable_thinking` / `max_tokens` / `top_p` / `top_k` / `seed` / `stop` / `presence_penalty` / `frequency_penalty`）和空字符串键禁止放进 `extra`；冲突在发请求前本地返回 `LlmError::Protocol`，不会覆盖或重复发送。
 - 端点是否识别这些键由宿主按目标端点负责；不识别时是忽略还是 400 取决于端点。
 
-> 思考开关随端点/通道而不同：`.thinking(false)` 只是**省略** `enable_thinking` 键，不会自动写入任何厂商键。2026-12-26 在本机 Ollama `0.40.25` 真图实测：`/v1/chat/completions` 上 `think:false`（原生 `/api/chat` 的键）与 `enable_thinking:false` 都没能清空 reasoning；该端点的有效开关是 `reasoning_effort:"none"`，可经 `extra` 透传。实测数字与端点差异见 [../CLI.md](../CLI.md)「端点专有键与思考开关」。
+> 思考开关随端点/通道而不同：`.thinking(false)` 只是**省略** `enable_thinking` 键，不会自动写入任何厂商键。本机 Ollama `0.40.25` 上：`/v1/chat/completions` 上 `think:false`（原生 `/api/chat` 的键）与 `enable_thinking:false` 都没能清空 reasoning；该端点的有效开关是 `reasoning_effort:"none"`，可经 `extra` 透传。端点差异见 `CLI.md`「端点专有键与思考开关」。
 
-- 库本身不读取 `RATOM_THINKING` / `RATOM_MAX_TOKENS` / `RATOM_EXTRA_JSON` 环境变量；这三个变量是自带 CLI 的进程级开关（`RATOM_EXTRA_JSON` 解析为 `ModelParams.extra`），见 [../CLI.md](../CLI.md)。
+- 库本身不读取 `RATOM_THINKING` / `RATOM_MAX_TOKENS` / `RATOM_EXTRA_JSON` 环境变量；这三个变量是自带 CLI 的进程级开关（`RATOM_EXTRA_JSON` 解析为 `ModelParams.extra`），见 `CLI.md`。
 
 内置 OpenAI 兼容客户端：
 
@@ -246,15 +249,15 @@ impl Llm for MyLlm {
 ## 八、工具接入
 
 ```rust
-use ratom::{BoxError, RunCx, Tool, ToolResult};
+use ratom::{BoxError, Lang, RunCx, Tool, ToolResult};
 
 struct Weather;
 
 #[async_trait::async_trait]
 impl Tool for Weather {
     fn name(&self) -> &str { "weather" }
-    fn description(&self) -> &str { "查询指定城市天气" }
-    fn parameters(&self) -> serde_json::Value {
+    fn description(&self, _lang: Lang) -> &str { "查询指定城市天气" }
+    fn parameters(&self, _lang: Lang) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": { "city": { "type": "string" } },
@@ -284,7 +287,7 @@ let agent = Toolkit::new(".")
     .install(Agent::ask("找出所有 TODO 并汇总"));
 ```
 
-`Preset::Full` 再加 `task_write` / `task_list` / `ask_user` 与 `skill`（11 个）；native 下未注入 `skills(registry)` 时自动按社区约定发现技能，宿主注入即覆盖，wasm 下未注入则跳过。写自己的工具见 [TOOL_GUIDE.md](TOOL_GUIDE.md)。
+`Preset::Full` 再加 `task_write` / `task_list` / `ask_user` 与 `skill`（11 个）；native 下未注入 `skills(registry)` 时自动按社区约定发现技能，宿主注入即覆盖，wasm 下未注入则跳过。写自己的工具见 `docs/TOOL_GUIDE.md`。
 
 ## 九、事件
 
@@ -334,7 +337,7 @@ let out = Agent::ask("先看看 Cargo.toml")
 `Session` trait 六个成员：`id()` / `workdir()` / `sponsor()` / `responder()` / `append(&Message)` / `get() -> Vec<Message>`。协议上不做批量追加、按区间读取、回滚——那会逼出部分提交，而事务语义正是要避免它。
 
 - `MemorySession`：进程内，跑完即弃；`run()` 的默认载体。
-- 内核不内置 `FileSession`：[DESIGN-SESSION.md](DESIGN-SESSION.md) 给出宿主侧参考规范（`.agents/sessions/` 下每会话一个 JSONL、崩溃残行处理、按 id 反向读恢复），`../examples/session.rs` 给出最小可运行范例。
+- 内核不内置 `FileSession`：`docs/DESIGN-SESSION.md` 给出宿主侧参考规范（`.agents/sessions/` 下每会话一个 JSONL、崩溃残行处理、按 id 反向读恢复），第十九节给出完整可运行的 JSONL `FileSession` 实现。
 - 宿主也可自己实现 `Session`（远程、加密、共享存储），内核不知道差别。
 
 ## 十一、停下来问人
@@ -458,7 +461,7 @@ let out = Agent::ask("按技能给出的步骤做事")
 5. 问人之后不要重发原问题：补 `Message::tool(&req.tool_call_id, …)` 再 `Agent::resume(…)`。
 6. 严格端点（DeepSeek 一类）对 tool 配对敏感，别绕过内核自己拼请求。
 7. `.registry(...)` 注入后要自己 `unregister`，否则条目会一直留在表里。
-8. `RATOM_THINKING=0` / `.thinking(false)` 只是**省略** `enable_thinking`，不等于所有端点都停止思考。2026-12-26 本机 Ollama `0.40.25` 实测：`/v1/chat/completions` 上 `enable_thinking:false` 与顶层 `think:false`（后者是原生 `/api/chat` 的键）都未清空 reasoning；该 `/v1` 端点的有效开关是 `reasoning_effort:"none"`，经 `ModelParams.extra`（CLI：`RATOM_EXTRA_JSON='{"reasoning_effort":"none"}'`）发送后 reasoning 归零。不要把「没发 `enable_thinking`」当成「模型没思考」，以 `reasoning_content` 实际为空为准；端点/版本/模型差异见 [../CLI.md](../CLI.md)。
+8. `RATOM_THINKING=0` / `.thinking(false)` 只是**省略** `enable_thinking`，不等于所有端点都停止思考。本机 Ollama `0.40.25` 上：`/v1/chat/completions` 上 `enable_thinking:false` 与顶层 `think:false`（后者是原生 `/api/chat` 的键）都未清空 reasoning；该 `/v1` 端点的有效开关是 `reasoning_effort:"none"`，经 `ModelParams.extra`（CLI：`RATOM_EXTRA_JSON='{"reasoning_effort":"none"}'`）发送后 reasoning 归零。不要把「没发 `enable_thinking`」当成「模型没思考」，以 `reasoning_content` 实际为空为准；端点/版本/模型差异见 `CLI.md`。
 
 ## 十六、WASM
 
@@ -466,7 +469,7 @@ let out = Agent::ask("按技能给出的步骤做事")
 - `Bash` 在 wasm 目标下不存在（浏览器无 shell），`file` / `ask_user` / `toolkit`、`skill::fs` 与 `mcp` 文件发现同样仅 native；内核、SSE 传输层与跨平台工具组件（`tools::error` / `hash` / `state` / `path`，`tools` feature 下还有 `task`，以及 `skill` 协议与 `mcp` 配置解析）可编译到 `wasm32`。
 - `getrandom` 的 wasm 后端需要 `--cfg getrandom_backend="wasm_js"`；仓库 `.cargo/config.toml` 已配置，宿主自行引入时也要配置。
 - 浏览器直连模型端点需端点允许跨域（Ollama：`OLLAMA_ORIGINS='*'`），或宿主经同源代理。
-- 浏览器示例：`../examples/browser/`，把回答流式写进 DOM；已在真实 Chrome（headless）验证：流式追加、连接失败/HTTP 错误/SSE error 帧/流中 abort 均正常收尾。
+- wasm 下事件流与传输层可直接驱动 DOM：流式追加、连接失败/HTTP 错误/SSE error 帧/流中 abort 都能正常收尾。
 
 ## 十七、范围边界
 
@@ -488,32 +491,212 @@ let out = Agent::ask("…").tool(Bash::new()).use_zh().run().await?;
 - 自定义 `Tool` 的 `description(&self, lang)` / `parameters(&self, lang)` 收 `Lang`，由实现自己决定是否两套。
 - CLI 输出、`Error` 的 `Display`、日志属宿主可见面，不进模型上下文，不做双语。
 
-设计口径见 [DESIGN-LANG.md](DESIGN-LANG.md)。
+设计口径见 `docs/DESIGN-LANG.md`。
 
-## 十九、配套示例
+## 十九、完整可运行示例
 
-| 示例 | 内容 | 运行 |
-|---|---|---|
-| `examples/usage_guide.rs` | 最小循环、事件订阅、工具与终局处理 | `cargo run --example usage_guide` |
-| `examples/model_params.rs` | `ModelParams` 限长、采样参数、`extra` 端点专有键透传与 `usage` 打印 | `cargo run --example model_params` |
-| `examples/stream.rs` | 流式打印思考与回答增量 | `cargo run --example stream -- "你好"` |
-| `examples/custom_tool.rs` | 自定义工具与 `cx.get` 取值 | `cargo run --example custom_tool` |
-| `examples/tool_guide.rs` | 参考工具集装配（`Toolkit` / `Preset`） | `cargo run --example tool_guide -- --check` |
-| `examples/hooks.rs` | 钩子基础示例 | `cargo run --example hooks -- "问题"` |
-| `examples/hook_guide.rs` | 钩子优先级、Append / Abort / Fail | `cargo run --example hook_guide -- --abort` |
-| `examples/session.rs` | `run_with(&mut session)` 与会话恢复 | `cargo run --example session -- /tmp/chat.jsonl 你好` |
-| `examples/browser/` | wasm 目标演示 | 见目录内说明 |
+### 19.1 最小主程序：系统提示、历史、工具、事件、控制平面与终局
 
-真实端点运行示例：
+```rust
+use ratom::{Agent, Bash, Event, Message, Outcome, Registry};
 
-```bash
-RATOM_MODEL=qwen3.5:2b cargo run --example usage_guide
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::new();
+    let run_id = "usage-demo-1";
+
+    // 预登记为 Pending；运行时内核接管为 Running，结束时结算为终态。
+    let handle = registry.register(run_id)?;
+
+    let out = Agent::ask("请用 bash 查看当前目录下有哪些文件，然后简要总结")
+        .system("你是简洁的助手；需要查看文件或执行命令时使用 bash 工具。")
+        .history([Message::user(
+            "上一轮对话：我们正在了解这个项目的目录结构。",
+        )])
+        .tool(Bash::new())
+        .registry(registry.clone())
+        .run_id(run_id)
+        .on_event(|event| match event {
+            Event::ToolExecStart { name, args, .. } => {
+                println!("[事件] 开始执行工具 {name}: {args}");
+            }
+            Event::ToolExecEnd {
+                name,
+                success,
+                result,
+                error,
+                ..
+            } => {
+                let status = if success {
+                    "成功".to_string()
+                } else {
+                    format!("失败: {}", error.unwrap_or_default())
+                };
+                println!(
+                    "[事件] 工具 {name} 结束（{status}），结果 {} 字符",
+                    result.len()
+                );
+            }
+            Event::TokenUsage {
+                iteration,
+                usage,
+                duration,
+            } => {
+                println!("[事件] 第 {iteration} 轮用量: {usage:?}，耗时 {duration:?}");
+            }
+            Event::LoopEnd { iteration } => println!("[事件] 第 {iteration} 轮循环结束"),
+            _ => {}
+        })
+        .run()
+        .await?;
+
+    match &out {
+        Outcome::Answer { text, .. } => println!("\n回答: {text}"),
+        Outcome::Stopped {
+            request, detail, ..
+        } => match (request, detail) {
+            (Some(req), _) => println!("\n需要回答: {req:?}"),
+            (None, Some(reason)) => println!("\n中止: {reason}"),
+            (None, None) => println!("\n已停止"),
+        },
+    }
+
+    // 三种终局都携带完整上下文、用量与运行 ID。
+    println!("停止原因: {:?}", out.stop());
+    println!("运行 ID: {}", out.run_id());
+    println!("累计用量: {:?}", out.usage());
+    println!("消息条数: {}", out.messages().len());
+
+    // 内核不会自动移除终态条目；宿主按需读取后清理。
+    handle.done().await;
+    println!("登记表状态: {:?}", handle.status());
+    registry.unregister(run_id);
+
+    Ok(())
+}
 ```
 
-真机集成测试（不设 `RATOM_BASE_URL` 时各自跳过，不触网）：
+### 19.2 文件会话持久化：`FileSession` 完整实现
 
-```bash
-RATOM_BASE_URL=http://localhost:11434/v1 cargo test --test live
-RATOM_BASE_URL=http://localhost:11434/v1 RATOM_MODEL=minicpm-v4.6:latest \
-  cargo test --features tools --test live_multi_agent -- --nocapture --test-threads=1
+```rust
+use std::error::Error;
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use ratom::{Agent, Bash, Error as RatomError, Identity, Message, Outcome, Session, SessionId};
+
+/// 一个文件会话：`get` 读全量、`append` 追一行。
+struct FileSession {
+    id: SessionId,
+    workdir: PathBuf,
+    sponsor: Identity,
+    responder: Identity,
+    messages: Vec<Message>,
+    path: PathBuf,
+}
+
+impl FileSession {
+    fn open(path: impl Into<PathBuf>) -> Result<Self, Box<dyn Error>> {
+        let path = path.into();
+        let workdir = std::env::current_dir()?;
+        Ok(Self {
+            id: SessionId::from_string("file-session"),
+            workdir,
+            sponsor: Identity::Human("user".into()),
+            responder: Identity::Agent("ratom".into()),
+            messages: load(&path)?,
+            path,
+        })
+    }
+}
+
+impl Session for FileSession {
+    fn id(&self) -> &SessionId {
+        &self.id
+    }
+
+    fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
+    fn sponsor(&self) -> &Identity {
+        &self.sponsor
+    }
+
+    fn responder(&self) -> &Identity {
+        &self.responder
+    }
+
+    fn append(&mut self, msg: &Message) -> Result<(), RatomError> {
+        // 思考内容不回传：落盘前剥离（在克隆上改，不动内核手里那条）。
+        let mut stored = msg.clone();
+        stored.reasoning = None;
+        let line = serde_json::to_string(&stored)
+            .map_err(|e| RatomError::State(format!("序列化消息失败: {e}")))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| RatomError::State(format!("打开会话文件失败: {e}")))?;
+        writeln!(file, "{line}").map_err(|e| RatomError::State(format!("写入会话失败: {e}")))?;
+        file.flush()
+            .map_err(|e| RatomError::State(format!("刷新会话失败: {e}")))?;
+        self.messages.push(stored);
+        Ok(())
+    }
+
+    fn get(&mut self) -> Result<Vec<Message>, RatomError> {
+        Ok(self.messages.clone())
+    }
+}
+
+/// 逐行读取会话文件；文件不存在视为空会话。
+fn load(path: &Path) -> Result<Vec<Message>, Box<dyn Error>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let mut messages = Vec::new();
+    for line in BufReader::new(std::fs::File::open(path)?).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        messages.push(serde_json::from_str(&line)?);
+    }
+    Ok(messages)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let mut session = FileSession::open("/tmp/chat.jsonl")?;
+    let has_system = session
+        .get()?
+        .first()
+        .is_some_and(|m| matches!(m.role, ratom::Role::System));
+
+    let mut agent = Agent::ask("你好，请用一句话介绍你自己").tool(Bash::new());
+    // 历史里已有 system 就不再设，避免重复。
+    if !has_system {
+        agent = agent.system("你是一个简洁的助手。");
+    }
+
+    let out = agent.run_with(&mut session).await?;
+
+    match out {
+        Outcome::Answer { text, usage, .. } => {
+            println!("{text}\n\n[用量] {usage:?}");
+        }
+        Outcome::Stopped {
+            request, detail, ..
+        } => match (request, detail) {
+            (Some(req), _) => println!("需要回答: {req:?}"),
+            (None, Some(reason)) => println!("中止: {reason}"),
+            (None, None) => println!("已停止"),
+        },
+    }
+    Ok(())
+}
 ```
+
+两条规则：落盘是 `Session::append` 的职责，不要用 `on_event` 持久化（逐条落盘等于逐条提交，失败轮会留下脏数据）；历史里已有 `system` 时不要再 `.system(...)`。

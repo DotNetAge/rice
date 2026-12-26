@@ -1629,7 +1629,7 @@ tool / hook / input / context
 6. **MSRV 1.88**：`rust-version` 取实测下限——`reqwest → url → icu_*` 的传递依赖要求 1.88，1.85 会在依赖解析阶段直接拒绝。
 7. **feature 分层而非拆包**：`openai` / `control` / `tools` 用 `cfg` 裁剪同一 crate 的公开面，不拆子 crate——依赖方向保持单向、调用面保持平铺；下游要更小的体积只需 `default-features = false` 后按需打开。
 8. **失败即上下文**：`Failure` 同时给出 `Error` 与中断时的快照，宿主不会因为一次失败丢掉整段会话；`From<Failure> for Error` 保留 `?` 的人体工学。
-9. **项目内技能与指南同源**：`.agents/skills/ratom-usage`、`ratom-tool-dev`、`ratom-hook-dev` 的 `references/` 分别对应 `docs/USAGE.md`、`TOOL_GUIDE.md`、`HOOK_GUIDE.md` 的裁剪版，随指南同步维护。
+9. **项目内技能与指南同源**：`skills/ratom-usage`、`ratom-tool-dev`、`ratom-hook-dev` 的 `references/` 分别对应 `docs/USAGE.md`、`TOOL_GUIDE.md`、`HOOK_GUIDE.md` 的裁剪版，随指南同步维护。
 10. **参考工具集以单个 `tools` feature 门控**（默认关闭）：9 个工具（文件 6、任务 2、提问 1）与 `Toolkit` 归 `tools`；技能工具与默认目录发现、MCP 清单解析归内核（§5.6）；`tools::error` 与 `Bash` 能力补齐不依赖第三方库、始终编译，避免冻结文案随 feature 变化。
 11. **重试在核内，按错误语义分档**（§3.4）：`Transient`（408/425/429/5xx/传输中断/超时）立刻重发，最多 2 次；`NeedsUser`（400/401/402/403/404/413/422 及其它未列 4xx）直接 `Failure` 交宿主弹窗；`Fatal` 终结。
 12. **文本载荷一律 `Arc<str>`**（§4.1）。

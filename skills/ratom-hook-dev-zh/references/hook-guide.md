@@ -1,37 +1,37 @@
 ---
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## 目录
-- 一、钩子能做什么、不能做什么 [L35-L53]
-- 二、执行模型 [L55-L103]
-  - 2.1 注册与排序 [L57-L61]
-  - 2.2 每轮时序 [L63-L85]
-  - 2.3 收尾与 LIFO [L87-L103]
-- 三、Trait 与入参 [L105-L150]
-  - 3.1 `BeforeLlm` [L124-L130]
-  - 3.2 `AfterLlm` [L132-L140]
-  - 3.3 `RunCx` [L142-L150]
-- 四、`HookResult` 四态 [L152-L184]
-  - 4.1 `Append` 的细节 [L161-L167]
-  - 4.2 `Abort` 与 `Fail` 的区别 [L169-L174]
-  - 4.3 `AbortReason` [L176-L184]
-- 五、完整示例 [L186-L332]
-  - 5.1 运行与实测输出 [L278-L332]
-- 六、典型模式 [L334-L414]
-  - 6.1 每轮注入规则（只注入一次） [L336-L347]
-  - 6.2 审计与指标 [L349-L371]
-  - 6.3 按策略中止 [L373-L384]
-  - 6.4 轮数/预算保护 [L386-L399]
-  - 6.5 LIFO 资源清理 [L401-L414]
-- 七、与事件的分工 [L416-L426]
-- 八、注意事项 [L428-L441]
-- 九、测试钩子 [L443-L467]
 
+- 一、钩子能做什么、不能做什么 [L36-L55]
+- 二、执行模型 [L56-L105]
+  - 2.1 注册与排序 [L58-L63]
+  - 2.2 每轮时序 [L64-L87]
+  - 2.3 收尾与 LIFO [L88-L105]
+- 三、Trait 与入参 [L106-L152]
+  - 3.1 `BeforeLlm` [L125-L132]
+  - 3.2 `AfterLlm` [L133-L142]
+  - 3.3 `RunCx` [L143-L152]
+- 四、`HookResult` 四态 [L153-L186]
+  - 4.1 `Append` 的细节 [L162-L169]
+  - 4.2 `Abort` 与 `Fail` 的区别 [L170-L176]
+  - 4.3 `AbortReason` [L177-L186]
+- 五、完整示例 [L187-L419]
+  - 5.1 运行与实测输出 [L362-L419]
+- 六、典型模式 [L420-L501]
+  - 6.1 每轮注入规则（只注入一次） [L422-L434]
+  - 6.2 审计与指标 [L435-L458]
+  - 6.3 按策略中止 [L459-L471]
+  - 6.4 轮数/预算保护 [L472-L486]
+  - 6.5 LIFO 资源清理 [L487-L501]
+- 七、与事件的分工 [L502-L513]
+- 八、注意事项 [L514-L528]
+- 九、测试钩子 [L529-L549]
 # 钩子开发指南
 
-说明 `LoopHook` 的执行时机、顺序、四种返回值语义、`AbortReason` 与收尾规则，并给出可运行示例与常见模式。配套示例为 `examples/hook_guide.rs`，基础示例为 `examples/hooks.rs`。
+说明 `LoopHook` 的执行时机、顺序、四种返回值语义、`AbortReason` 与收尾规则，并给出完整可运行示例与常见模式。
 
-相关文档：`docs/USAGE.md`（库使用）、[TOOL_GUIDE.md](TOOL_GUIDE.md)（工具开发）、[DESIGN.md](DESIGN.md)（设计）。
+相关文档（均在 ratom 仓库内）：`docs/USAGE.md`（库使用）、`docs/TOOL_GUIDE.md`（工具开发）、`docs/DESIGN.md`（设计）。
 
 ## 一、钩子能做什么、不能做什么
 
@@ -186,27 +186,43 @@ pub trait LoopHook: Send + Sync {
 
 ## 五、完整示例
 
-`examples/hook_guide.rs` 注册了三个钩子，priority 分别为 `-10`、`0`、`10`（完整可运行代码见该文件，含 `Mode` 定义与 `main`）：
+下面是一份完整可运行程序：三个钩子 priority 分别为 `-10`、`0`、`10`，`Mode` 控制正常 / 中止 / 失败三种运行方式：
 
 ```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use async_trait::async_trait;
 use ratom::{
-    AbortReason, AfterLlm, Agent, BeforeLlm, HookResult, LoopHook, Message, RunCx,
+    AbortReason, AfterLlm, Agent, BeforeLlm, Error, HookResult, LoopHook, Message, Outcome, RunCx,
 };
 
-struct PolicyHook { mode: Mode } // Mode: Normal / Abort / Fail
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    Abort,
+    Fail,
+}
+
+/// priority = -10：最先执行 BeforeLLM；中止/失败时由它触发。
+struct PolicyHook {
+    mode: Mode,
+}
 
 #[async_trait]
 impl LoopHook for PolicyHook {
-    fn priority(&self) -> i32 { -10 }
+    fn priority(&self) -> i32 {
+        -10
+    }
 
     async fn before_llm(&self, _cx: &RunCx, input: &BeforeLlm<'_>) -> HookResult {
-        println!("[策略钩子] BeforeLLM 第 {} 轮（priority=-10，最先执行）", input.iteration);
+        println!(
+            "[策略钩子] BeforeLLM 第 {} 轮（priority=-10，最先执行）",
+            input.iteration
+        );
         match self.mode {
             Mode::Abort => HookResult::Abort("策略演示：主动中止".into()),
-            Mode::Fail => HookResult::Fail(
-                std::io::Error::other("策略演示：钩子失败").into(),
-            ),
+            Mode::Fail => HookResult::Fail(std::io::Error::other("策略演示：钩子失败").into()),
             Mode::Normal => HookResult::Continue,
         }
     }
@@ -216,11 +232,16 @@ impl LoopHook for PolicyHook {
     }
 }
 
-struct ReminderHook { appended: Arc<AtomicUsize> }
+/// priority = 0：第 0 轮 BeforeLLM 追加一条提醒消息。
+struct ReminderHook {
+    appended: Arc<AtomicUsize>,
+}
 
 #[async_trait]
 impl LoopHook for ReminderHook {
-    fn priority(&self) -> i32 { 0 }
+    fn priority(&self) -> i32 {
+        0
+    }
 
     async fn before_llm(&self, _cx: &RunCx, input: &BeforeLlm<'_>) -> HookResult {
         if input.iteration == 0 {
@@ -236,16 +257,23 @@ impl LoopHook for ReminderHook {
     }
 }
 
-struct AuditHook { after_calls: Arc<AtomicUsize> }
+/// priority = 10：最后执行 BeforeLLM，审计每轮模型输出。
+struct AuditHook {
+    after_calls: Arc<AtomicUsize>,
+}
 
 #[async_trait]
 impl LoopHook for AuditHook {
-    fn priority(&self) -> i32 { 10 }
+    fn priority(&self) -> i32 {
+        10
+    }
 
     async fn before_llm(&self, _cx: &RunCx, input: &BeforeLlm<'_>) -> HookResult {
         println!(
             "[审计钩子] BeforeLLM 第 {} 轮：消息 {} 条，工具 {} 个",
-            input.iteration, input.messages.len(), input.tools.len()
+            input.iteration,
+            input.messages.len(),
+            input.tools.len()
         );
         HookResult::Continue
     }
@@ -268,25 +296,82 @@ impl LoopHook for AuditHook {
     }
 }
 
-let out = Agent::ask(question)
-    .hook(PolicyHook { mode })
-    .hook(ReminderHook { appended: appended.clone() })
-    .hook(AuditHook { after_calls: after_calls.clone() })
-    .run()
-    .await;
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut mode = Mode::Normal;
+    let mut words = Vec::new();
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--abort" => mode = Mode::Abort,
+            "--fail" => mode = Mode::Fail,
+            _ => words.push(arg),
+        }
+    }
+    let question = if words.is_empty() {
+        "用一句话介绍 Rust".to_string()
+    } else {
+        words.join(" ")
+    };
+
+    let appended = Arc::new(AtomicUsize::new(0));
+    let after_calls = Arc::new(AtomicUsize::new(0));
+
+    let result = Agent::ask(question)
+        .hook(PolicyHook { mode })
+        .hook(ReminderHook {
+            appended: appended.clone(),
+        })
+        .hook(AuditHook {
+            after_calls: after_calls.clone(),
+        })
+        .run()
+        .await;
+
+    match result {
+        Ok(out) => {
+            println!("终局: {:?}", out.stop());
+            match out {
+                Outcome::Answer { text, .. } => println!("回答: {text}"),
+                Outcome::Stopped {
+                    request, detail, ..
+                } => match (request, detail) {
+                    (Some(req), _) => println!("需要回答: {req:?}"),
+                    (None, Some(reason)) => println!("中止原因: {reason}"),
+                    (None, None) => println!("已停止"),
+                },
+            }
+        }
+        Err(e) => {
+            println!("运行错误: {e}");
+            if let Error::HookFailed(msg) = e.error() {
+                println!("钩子失败消息: {msg}");
+            }
+            println!("失败时携带的消息条数: {}", e.messages().len());
+        }
+    }
+
+    println!(
+        "Reminder 追加次数: {}，AfterLLM 调用次数: {}",
+        appended.load(Ordering::Relaxed),
+        after_calls.load(Ordering::Relaxed)
+    );
+    Ok(())
+}
 ```
 
 ### 5.1 运行与实测输出
 
+上述程序接受三个运行模式（前两个不访问网络）：
+
 ```bash
 # 不访问网络：BeforeLLM 直接中止，观察 LIFO 收尾
-cargo run --example hook_guide -- --abort
+cargo run -- --abort
 
 # 不访问网络：BeforeLLM 返回 Fail，观察 Err(Error::HookFailed) 与 LIFO 收尾
-cargo run --example hook_guide -- --fail
+cargo run -- --fail
 
 # 真实模型：观察 priority 排序、Append 生效与 AfterLLM 审计
-cargo run --example hook_guide -- "用一句话介绍 Rust"
+cargo run -- "用一句话介绍 Rust"
 ```
 
 `--abort` 实测输出：
@@ -460,9 +545,4 @@ let out = Agent::ask("hi")
 - 验证 `Fail`：`matches!(err, Error::HookFailed(_))`。
 - 验证 `max_iterations`：设置 `.max_iterations(1)`，让模型每轮都返回工具调用，确认 `abort` 收到 `AbortReason::MaxIterations` 且 `run()` 返回 `Error::MaxIterations`。
 
-`examples/hook_guide.rs` 的 `--abort` 与 `--fail` 模式不需要任何模型端点即可运行，可直接作为离线验证模板：
-
-```bash
-cargo run --example hook_guide -- --abort
-cargo run --example hook_guide -- --fail
-```
+第五节的完整程序带 `--abort` 与 `--fail` 模式，不需要任何模型端点即可离线验证排序、LIFO 收尾与 `HookFailed`；期望输出见 5.1。

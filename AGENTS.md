@@ -96,8 +96,8 @@ cargo check --target wasm32-unknown-unknown --lib --no-default-features --featur
 ```
 
 - 同一套门由 `.github/workflows/ci.yml` 在 push / PR 上自动执行（fmt / test / clippy / wasm / MSRV 1.88）；本地绿了不等于 CI 绿，CI 红必须修到绿再推。macOS 任务为信号不作阻塞门（GitHub hosted runner 容量问题与代码无关）。
-- 改指南或技能：`.agents/skills/ratom-*/references/` 与对应指南保持同步，重新生成其目录索引，并确认技能校验通过（`ok=true`、`issues=0`）。
-- 改公开 API / 文案 / 默认值 / 事件顺序：按序同步 `src/` → 测试 → `DESIGN.md` → `docs/USAGE.md`/`TOOL_GUIDE.md`/`HOOK_GUIDE.md` → `.agents/skills/ratom-*/references/` → `examples/`，README 首屏文案有涉及再同步 README，缺一即失败；涉及参考工具集或三处内核扩展时同时更新 `DESIGN-TOOLS.md`。
+- 改指南或技能：`skills/ratom-*/references/` 与对应指南保持同步，重新生成其目录索引，并确认技能校验通过（`ok=true`、`issues=0`）。
+- 改公开 API / 文案 / 默认值 / 事件顺序：按序同步 `src/` → 测试 → `DESIGN.md` → `docs/USAGE.md`/`TOOL_GUIDE.md`/`HOOK_GUIDE.md` → `skills/ratom-*/references/` → `examples/`，README 首屏文案有涉及再同步 README，缺一即失败；涉及参考工具集或三处内核扩展时同时更新 `DESIGN-TOOLS.md`。
 - README 文风铁则：README 是高星开源项目式的首屏（定义句 + badge + 链接行 + 演示 + 特色清单 + 一段上手代码 + 短节指针），完整参考表一律放 `docs/USAGE.md`；全文陈述句，直接明白，只陈述能力与事实；NEVER 使用修辞性对比句、口号、卖弄措辞；项目定义句「追求极致速度与性能、开箱即用的轻量化 Agent Harness」（英文 "A lightweight Agent Harness built for maximum speed and performance, ready to use out of the box"）与八条特色清单 MUST 逐字照抄用户定稿，NEVER 加粗改写、NEVER 追加佐证句或技术细节（用户给的是成品，不是素材）；README NEVER 写入不存在的能力（多 Agent 已移除，不得出现）；README 内示例输出 MUST 与 CLI/源码实际输出逐字一致。
 - 真实端点验证仅在显式设置 `RATOM_BASE_URL` 时执行（`cargo test --test live`、`cargo test --features tools --test live_multi_agent`、示例），NEVER 写入默认测试。多 Agent / 问人 / 取消这类跨进程行为 MUST 由 live 测试覆盖，不得只用 mock 单测宣称可用。
 - live 测试文件 MUST 按它用到的能力做文件级 / 单项 feature 门控（`tests/live_multi_agent.rs` 整体 `#![cfg(feature = "control")]`，`ask_user` 那项再加 `#[cfg(feature = "tools")]`）：否则在 `--no-default-features` 的 feature 组合下 `--all-targets` 编译失败。
@@ -116,8 +116,8 @@ cargo check --target wasm32-unknown-unknown --lib --no-default-features --featur
 | 改动对象 | 先读 |
 |---|---|
 | 内核 / 类型 / 协议 / 传输 / WASM | `DESIGN.md` |
-| 应用 / 模型配置 / 事件 / 问人与重起 / 会话 | `docs/USAGE.md`、`.agents/skills/ratom-usage/SKILL.md` |
-| 工具 / 自定义执行器 / Bash | `TOOL_GUIDE.md`、`.agents/skills/ratom-tool-dev/SKILL.md` |
-| 钩子 | `HOOK_GUIDE.md`、`.agents/skills/ratom-hook-dev/SKILL.md` |
+| 应用 / 模型配置 / 事件 / 问人与重起 / 会话 | `docs/USAGE.md`、`skills/ratom-usage/SKILL.md` |
+| 工具 / 自定义执行器 / Bash | `TOOL_GUIDE.md`、`skills/ratom-tool-dev/SKILL.md` |
+| 钩子 | `HOOK_GUIDE.md`、`skills/ratom-hook-dev/SKILL.md` |
 | CLI | `CLI.md`、`src/bin/ratom.rs` |
 | 参考工具集（`read`/`grep`/`task_write`/`ask_user` 等 10 个：9 个新增 + `bash`） | `DESIGN-TOOLS.md`、`TOOL_GUIDE.md` |

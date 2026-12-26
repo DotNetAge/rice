@@ -1,5 +1,5 @@
 ---
-name: ratom-hook-dev
+name: ratom-hook-dev-zh
 description: >
   为 ratom 编写循环钩子：实现 LoopHook、BeforeLLM / AfterLLM 注入与审计、
   选择 HookResult（Continue / Append / Abort / Fail）、理解 priority 升序与 abort LIFO 收尾、
@@ -23,7 +23,7 @@ metadata:
 - 按策略主动中止循环，或以错误终止循环
 - 在异常收尾时按 LIFO 顺序清理资源
 
-工具实现用 `ratom-tool-dev` 技能；库整体使用、事件与「停下来问人」用 `ratom-usage` 技能。
+工具实现用 `ratom-tool-dev-zh` 技能；库整体使用、事件与「停下来问人」用 `ratom-usage-zh` 技能。
 
 ## 核心决策路由
 
@@ -206,18 +206,8 @@ LIFO 资源清理：在 `BeforeLLM` 登记资源，在 `abort` 逆序释放；�
 
 ## 参考与验证
 
-- 完整时序、三钩子示例与实测输出、典型模式与测试：`references/hook-guide.md`
-- 项目示例：`examples/hook_guide.rs`（`--abort`、`--fail` 无需模型端点）、`examples/hooks.rs`
-- 改动后验证：
-
-```bash
-cargo run --example hook_guide -- --abort
-cargo run --example hook_guide -- --fail
-cargo run --example hook_guide -- "用一句话介绍 Rust"
-cargo test
-```
-
-`--abort` 观察 `abort` 收尾顺序为 priority 降序（LIFO）；`--fail` 观察 `运行错误: 钩子执行失败: ...` 与 `AbortReason::Error(...)`。
+- 完整时序、完整可运行程序与实测输出、典型模式与测试：`references/hook-guide.md`（完整程序见第五节）
+- 离线验证：把完整程序的 `Mode` 设为 `Abort` / `Fail`（`--abort` / `--fail` 运行模式）即可不访问网络观察 priority 排序、LIFO 收尾与 `Error::HookFailed`；期望输出见 references 5.1
 
 ## 纪律边界
 
