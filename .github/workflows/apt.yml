@@ -97,6 +97,15 @@ jobs:
           echo "--- 验签 ---"
           gpg --verify InRelease
 
+      - name: 生成源配置包
+        run: |
+          set -eu
+          # 放在签名之后：它不进索引，只是给用户一次注册源用的下载文件
+          python3 scripts/pack_repo_config.py pages
+          mv pages/ratom-archive_*_all.deb pages/ratom-archive.deb
+          dpkg-deb -f pages/ratom-archive.deb Package Version Architecture
+          dpkg-deb -c pages/ratom-archive.deb
+
       - name: 提交 gh-pages
         run: |
           set -eu

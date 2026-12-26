@@ -8,8 +8,8 @@
 
 ```bash
 # 方式零：Homebrew（macOS / Linuxbrew）或 APT（Debian / Ubuntu），装的是预编译二进制
-# APT 是 GPG 签名源，需先导入公钥并用 signed-by 绑定，命令见 README 的「安装」段
 brew install DotNetAge/ratom/ratom
+# APT 先装一次 ratom-archive.deb 注册签名源，之后就是普通 apt 命令，详见 README「安装」段
 
 # 方式一：安装为全局命令（安装到 ~/.cargo/bin/ratom）
 cargo install --path .
