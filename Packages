@@ -34,3 +34,39 @@ Description: A minimal, embeddable Agent Harness library
  A minimal, embeddable Agent Harness for Rust. Runs an agent loop
  against any OpenAI-compatible endpoint and ships with a ready-to-use `ratom` CLI.
 
+Package: ratom
+Version: 0.2.1-1
+Architecture: arm64
+Maintainer: Ray <csharp2002@hotmail.com>
+Installed-Size: 5507
+Depends: libc6 (>= 2.35), libgcc-s1
+Filename: pool/ratom_0.2.1-1_arm64.deb
+Size: 1552708
+MD5sum: fe8eca95ad87a9db916c9795730f1aeb
+SHA1: 826d38dd877bc3cf235c0236846af5b2b39299a9
+SHA256: 9a7ed02a9d52bc7cd63cf9cc4e10eff10b4fbfca432d81a1d9738d09fe82a3d2
+Section: utility
+Priority: optional
+Homepage: https://github.com/DotNetAge/ratom
+Description: A minimal, embeddable Agent Harness library
+ A minimal, embeddable Agent Harness for Rust. Runs an agent loop
+ against any OpenAI-compatible endpoint and ships with a ready-to-use `ratom` CLI.
+
+Package: ratom
+Version: 0.2.1-1
+Architecture: amd64
+Maintainer: Ray <csharp2002@hotmail.com>
+Installed-Size: 5780
+Depends: libc6 (>= 2.35), libgcc-s1
+Filename: pool/ratom_0.2.1-1_amd64.deb
+Size: 1685072
+MD5sum: 3648e2d2c0e3f5069dc261b3982f2f15
+SHA1: 7a842b585c52dd5267b24bfaac6dd28c0cf96d65
+SHA256: adb968a48eaba826d10985485fbfabcbd80f64f35cb48eaa8b8b17460d2f77be
+Section: utility
+Priority: optional
+Homepage: https://github.com/DotNetAge/ratom
+Description: A minimal, embeddable Agent Harness library
+ A minimal, embeddable Agent Harness for Rust. Runs an agent loop
+ against any OpenAI-compatible endpoint and ships with a ready-to-use `ratom` CLI.
+
