@@ -3,39 +3,39 @@ Hash: SHA512
 
 Architectures: amd64 arm64
 Codename: ratom
-Date: Sat, 26 Dec 2026 05:11:08 +0000
+Date: Sat, 26 Dec 2026 05:27:47 +0000
 Label: ratom
 Origin: DotNetAge
 Suite: stable
 MD5Sum:
  71c37a33bf12adb033863aac87f98eac             1304 Packages
- 48e073ff91c2b785f236250d405a1fce              601 Packages.gz
- 7832b94721abed3f9fac9c072c94ef4f              126 Release
+ 51782c03103675a11cd83523a897972e              601 Packages.gz
+ 24a6fcf3ab0882f8bc7c59915c01ff70              126 Release
 SHA1:
  0beb4085b09d61022d8ea9d2ff4f893f008a17a1             1304 Packages
- e936f891cc64e6be15890478805e93f56448a2c5              601 Packages.gz
- fcaee11272810fecd76e968a798e6feeedb361f9              126 Release
+ 0b405ea5969c6eb57a6b77258c9ad714f4b7d9bc              601 Packages.gz
+ 5b760e07836e625adef552d2836c279983b00808              126 Release
 SHA256:
  55f59b96eed35a41f8aa055d23e964b66dc0f340aae1171039229f9a5a290e0c             1304 Packages
- 19814385f6ee37154d5839c37d7df397197df44071d62642c951c448b90fff36              601 Packages.gz
- 3fef4e8ec038e8059a876a97eece017063a98bf17675b6a1e800f080b659a9ca              126 Release
+ c21ac155db704f4d91dd3d1f8101c67e8bbc2844fa7c6512e17058392c5d4bd7              601 Packages.gz
+ f28bfb90d55628f89eeebdea70d09ba290ffb2daf0ee9f177ee05e25042ad955              126 Release
 SHA512:
  857db102691a21853f82e50666e2854a617d440a05d156bc8124d49dcf72caa7779a25fbc4b28e9971c6f7abf121bcd5bbb4a6a20359139fd491c4a512474401             1304 Packages
- 7b69334a7765ca2841b5cd73c8723e40ff619f0374402737aad2edd2cdb8fac05bdbf7ca0797385293d076591541767aa50813041a360e8e6cf14bad743a03c6              601 Packages.gz
- f7305b426add0d0c3d7ecff239b123a42f595889f8052e7d172a594148ab5d18805b45a2207ccf2e02e037c40c688bced7f84a2b410be13f8dd54baf4949e43e              126 Release
+ 10a951d9ca03372a3aa91969aa0476391a2c1dae9ea06e8ab0305aca74f471f75ee0f1da9cad8a7607fc169d79658928599afa87b0d6e0d4fee7fe9eda6e04e4              601 Packages.gz
+ cbe6be802e41c6a1d72e6d61c4d7868b2d179cef7521ac4d9eef91d397771c68fdb7317fdb9d78bf047df9a6171d2e1c45419a6375c8678ea3f8a40cd26fe940              126 Release
 -----BEGIN PGP SIGNATURE-----
 
-iQIzBAEBCgAdFiEEE2cn4q3uPAK6wsMSab5vguHJriEFAmsvTGwACgkQab5vguHJ
-riGqVA/+KsX75+zw8njfVeFcLLj3R1ongb6Scy7/Wf8UEhgBqK43EjK45Ujs7USl
-6V61aR+naEekHd1c3mPtCwkoFZsGFfNvbEV0QVML7ZP7NGWPB+eTDeLX6osvNLDp
-ZKA6VZanI4zGp8xvhEeM9eKldWOuv3G680AcizyxHCePUDOV7F8soRTaaJV3L7+C
-3HRX+tIWTOZIubAoJ4sdoW70eSrOKINbmreoA4kfLRjB841G0QDPEA/5qRGkt4OO
-qx514OdSrF4tmeTbvaQBGkFYbjZrXnu7HpbNiQbPpedmsTQWMbx6RhDt3PNdV7NA
-bzH8f3w6WFFnM8xWfyQvPvGCyI13z+X4bocI4bD2na7l4CWhVPPBGn4dzIuRCQGc
-UJfFPMYrmu0vHT7cuV314BWfeJi9XtM2DCffBgg9j85xKXMay1iV0QjbUFdHb/UZ
-SxRfi2/DjnGpSfz1LTMOQ2itkCmfzIcCScyphTS+PS/g5x2BYfnHcfxmO6JDBZqZ
-PP8+W7E51e9WZG5lNGJGXoXIBfNqX82W1oDiwCqH8IvLF02BSKSKOOybGTzRpZuq
-j9rsxVhCCn8Qt0Qw3PLJU17bGlrOmD2E6gEZSsSid3S/L5fim5+vKHCOD6/5YoM/
-hlHX46MaUnRZsv7EjVjAba9N+9ip+u9oC3yjFoQezbCcd7Jg+YI=
-=joqT
+iQIzBAEBCgAdFiEEE2cn4q3uPAK6wsMSab5vguHJriEFAmsvUFMACgkQab5vguHJ
+riEHjw//QDG7XBkGsUs42tfbWC9uE+kAmuB9YJx6lV7TISvx6NkvAaQzAfLB/RGa
+Fw/rPMQsHaFAAlh/dtBlGDcNOyKALzD8aEEuZnX1oaDEhhS3NuvCUXTDfgOQNK7T
+gSGMyxeQscitfTgf+coPblmMK6zkRXvNQww/GTtJXrRrwbmQfo7j6a/NNRdlBiyp
+nXoRmsUn/EKC/FCc1KIJZHsNnmQcKxARhCbmwqCl6LQuZTFsXYrzoB4A9wswF9Wy
+/PtrFenyTyvOCRTIU/cNqgIjynC66OrSMMH04AlOQ8/Qnuu7RuPlX3qFfGSKAIpJ
+qfHkGzmVuBajyOqhICOAzNUXjotfM3iwsIwaclPPxLG91MuXGGspH7SF/psv2SGj
+g2Bt3PmkNTegmrYxqBRGPuWvFClQavJkqfwPwqTMfusNISINTXH2Tc/B6BCStjSZ
+Bx11iGbvwSFTRDWCLLb6lm4kc9YlpJQLJGPtayxrUm1qE7IvVo6UakPbpZKLlfnm
+uc3xgd3abaLAUwgO+1SZooxNrThKN7ZF7zuyVU2c8VBeKkPaJCoUAwBmFWNl9AKK
+ka9u3Wq5AwwoQMV2+ozx2k0ao1zNs1rPuXoKgkWVAgswdVRlOOnEZ4kOroDOaCvI
+BlKrnQoBk+lW/Tm3AKet+vupsSSUudGEXfxIEDZHS87F5UD9kyg=
+=AMl4
 -----END PGP SIGNATURE-----
