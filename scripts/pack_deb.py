@@ -92,6 +92,28 @@ def ar_archive(members: list[tuple[str, bytes]]) -> bytes:
     return out.getvalue()
 
 
+def data_entries(assets: list, binary: pathlib.Path) -> list[tuple[str, str, int]]:
+    """把 Cargo.toml 的 assets 展开成 (归档内路径, 本地源文件, 权限位)。
+
+    与 cargo-deb 的语义对齐：目标以 "/" 结尾表示目录，包名取其下的源文件名；
+    否则目标就是完整文件路径。这样文档装到哪只由 Cargo.toml 一份清单决定。
+
+    首项按约定是二进制，其源路径写的是 cargo 的 target/release/，这里换成
+    实际交叉编译产物 target/<triple>/release/ratom。
+    """
+    entries = []
+    for index, (src, dest, mode) in enumerate(assets):
+        if index == 0:
+            entries.append(("./" + dest.lstrip("./") + binary.name, str(binary), int(str(mode), 8)))
+            continue
+        source = pathlib.Path(src)
+        if not source.is_file():
+            sys.exit(f"assets 源文件不存在: {src}")
+        target = dest + source.name if dest.endswith("/") else dest
+        entries.append(("./" + target.lstrip("./"), src, int(str(mode), 8)))
+    return entries
+
+
 def main() -> None:
     if len(sys.argv) < 2:
         sys.exit("用法: pack_deb.py <target-triple> [输出目录]")
@@ -107,15 +129,7 @@ def main() -> None:
         sys.exit(f"找不到二进制: {binary}")
 
     deb_meta = pkg["metadata"]["deb"]
-    bin_dest = deb_meta["assets"][0][1]  # 例如 "usr/bin/"
-    docs = [
-        ("README.md", "usr/share/doc/ratom/README.md"),
-        ("README.zh-CN.md", "usr/share/doc/ratom/README.zh-CN.md"),
-        ("LICENSE", "usr/share/doc/ratom/copyright"),
-    ]
-
-    entries = [("./" + bin_dest.lstrip("./") + "ratom", str(binary), 0o755)]
-    entries += [("./" + dest, src, 0o644) for src, dest in docs]
+    entries = data_entries(deb_meta["assets"], binary)
     data_tar = tar_xz(entries)
 
     installed_kb = max(1, (binary.stat().st_size + 1023) // 1024)
