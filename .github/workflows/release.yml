@@ -148,3 +148,51 @@ jobs:
               --title "ratom ${version}" \
               --generate-notes
           fi
+
+  # 版本号取自 Cargo.toml，与 tag 不一致就不发：避免手滑打了 tag 却把别的版本推上 crates.io
+  crates:
+    name: 发布 crates.io
+    needs: release
+    # workflow_dispatch 是分支名，不是 tag；补包只能手动重跑本 job 或推修正 tag
+    if: needs.release.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: 校验 tag 与 Cargo.toml 版本一致
+        run: |
+          set -eu
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="${GITHUB_REF_NAME}"
+          if [ "$tag" != "v${version}" ]; then
+            echo "::error::tag ${tag} 与 Cargo.toml 的 ${version} 不一致，不进 crates.io"
+            exit 1
+          fi
+
+      # 手工发过一次后重跑工作流会撞「版本已存在」，先查稀疏索引
+      - name: 是否已发布
+        id: published
+        run: |
+          set -eu
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if curl -fsS "https://index.crates.io/ra/to/ratom" | grep -q "\"vers\":\"${version}\""; then
+            echo "ratom ${version} 已在索引里，跳过发布"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 缺 token 时报一句话而不是 cargo 的一串 401，便于判断是配置问题还是代码问题
+      - name: 发布
+        if: steps.published.outputs.skip != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::仓库缺少 Secret CARGO_REGISTRY_TOKEN（在 crates.io 的账号设置里生成发布用令牌，再写入本仓库的 Secrets）"
+            exit 1
+          fi
+          cargo publish
